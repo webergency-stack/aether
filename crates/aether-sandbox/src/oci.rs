@@ -109,11 +109,9 @@ pub fn run_cmd_args( program: &str, args: &[&str], is_dry_run: bool ) -> String
     }
 }
 
-pub fn parse_yaml( content: &str ) -> Option<serde_json::Value>
+pub fn parse_yaml( content: &str ) -> Option<webergency_stack_core::config::ConfigValue>
 {
-    let cv = webergency_stack_core::config::parse_yaml( content ).ok()?;
-    let json_str = webergency_stack_core::config::to_json_string( &cv );
-    serde_json::from_str( &json_str ).ok()
+    webergency_stack_core::config::parse_yaml( content ).ok()
 }
 
 pub fn get_current_timestamp() -> String {

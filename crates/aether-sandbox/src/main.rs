@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::signal;
 use aether_common::system;
+use webergency_stack_core::config::ConfigValue;
 
 mod dns;
 mod env;
@@ -175,17 +176,17 @@ async fn main()
         let content = fs::read_to_string( config_path ).unwrap_or_default();
         let extension = config_path.extension().and_then( |s| s.to_str() ).unwrap_or( "" );
         
-        let config: serde_json::Value = if( extension == "yaml" || extension == "yml" )
+        let config: ConfigValue = if( extension == "yaml" || extension == "yml" )
         {
-            parse_yaml( &content ).unwrap_or( serde_json::Value::Null )
+            parse_yaml( &content ).unwrap_or( ConfigValue::Null )
         }
         else
         {
-            serde_json::from_str( &content ).unwrap_or( serde_json::Value::Null )
+            webergency_stack_core::config::json::from_str( &content ).unwrap_or( ConfigValue::Null )
         };
 
         if !instance_id_arg.is_empty() {
-            let entry = config.get( &instance_id_arg ).unwrap_or( &serde_json::Value::Null );
+            let entry = config.get( &instance_id_arg ).unwrap_or( &ConfigValue::Null );
             if entry.is_null() {
                 eprintln!( "Error: instance ID '{}' not found in registry file '{}'.", instance_id_arg, config_path_str );
                 std::process::exit( 1 );
@@ -208,7 +209,7 @@ async fn main()
 
                 if let Some( limits_val ) = sb.get( "limits" )
                 {
-                    config_limits = serde_json::from_value( limits_val.clone() ).ok();
+                    config_limits = webergency_stack_core::config::json::from_value( limits_val ).ok();
                 }
 
                 if let Some( cmd_arr ) = sb.get( "command" ).and_then( |v| v.as_array() )
@@ -237,17 +238,17 @@ async fn main()
 
                 if let Some( vpn ) = sb.get( "vpn" )
                 {
-                    config_vpn = serde_json::from_value( vpn.clone() ).ok();
+                    config_vpn = webergency_stack_core::config::json::from_value( vpn ).ok();
                 }
 
                 if let Some( ing ) = sb.get( "ingress" )
                 {
-                    config_ingress = serde_json::from_value( ing.clone() ).ok();
+                    config_ingress = webergency_stack_core::config::json::from_value( ing ).ok();
                 }
 
                 if let Some( rep_val ) = sb.get( "replicas" )
                 {
-                    config_replicas = serde_json::from_value( rep_val.clone() ).ok();
+                    config_replicas = webergency_stack_core::config::json::from_value( rep_val ).ok();
                 }
 
                 if let Some( sids_val ) = sb.get( "replicaSandboxes" ).or_else( || sb.get( "replica_sandboxes" ) ).and_then( |v| v.as_array() )
@@ -301,12 +302,12 @@ async fn main()
 
                 if let Some( vpn ) = c.get( "vpn" )
                 {
-                    config_vpn = serde_json::from_value( vpn.clone() ).ok();
+                    config_vpn = webergency_stack_core::config::json::from_value( vpn ).ok();
                 }
 
                 if let Some( ing ) = c.get( "ingress" )
                 {
-                    config_ingress = serde_json::from_value( ing.clone() ).ok();
+                    config_ingress = webergency_stack_core::config::json::from_value( ing ).ok();
                 }
             }
             else
@@ -337,7 +338,7 @@ async fn main()
 
                 if let Some( vpn ) = config.get( "vpn" )
                 {
-                    config_vpn = serde_json::from_value( vpn.clone() ).ok();
+                    config_vpn = webergency_stack_core::config::json::from_value( vpn ).ok();
                 }
             }
 

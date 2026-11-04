@@ -252,7 +252,7 @@ pub fn reload_instance_allowlists_from_disk(
     let cfg_path = std::path::Path::new(config_path_str);
     if cfg_path.exists() {
         if let Ok(content) = fs::read_to_string(cfg_path) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
+            if let Ok(val) = webergency_stack_core::config::json::from_str::<webergency_stack_core::config::ConfigValue>(&content) {
                 if let Some(entry) = val.get(instance_id) {
                     if let Some(sb) = entry.get("sandbox") {
                         if let Some(doms) = sb.get("allowedDomains").and_then(|v| v.as_array()) {
@@ -276,7 +276,7 @@ pub fn reload_instance_allowlists_from_disk(
 
     if inst_config_path.exists() {
         if let Ok(content) = fs::read_to_string(&inst_config_path) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
+            if let Ok(val) = webergency_stack_core::config::json::from_str::<webergency_stack_core::config::ConfigValue>(&content) {
                 if let Some(doms) = val.get("allowedDomains").or_else(|| val.get("domains")).and_then(|v| v.as_array()) {
                     found_domains = Some(doms.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect());
                 }
