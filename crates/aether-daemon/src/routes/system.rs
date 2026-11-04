@@ -3,14 +3,12 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use axum::extract::{Query, State};
-use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
-use axum::response::IntoResponse;
-use axum::Json;
-use serde::{Deserialize, Serialize};
 use aether_common::system::System;
-use tokio_stream::StreamExt;
 use aether_common::{npm, system};
+use serde::{Deserialize, Serialize};
+use crate::web::{
+    header, IntoResponse, Json, Query, Request, Response, State, StatusCode,
+};
 use crate::auth::Caller;
 use crate::procfs::validate_allowed_service;
 use crate::state::{ActionResponse, DaemonEvent, DaemonState, UsageSample, broadcast_event, read_state};
@@ -118,17 +116,19 @@ pub(crate) fn read_last_lines_filtered(
 
 pub(crate) async fn create_log_stream(
     log_path: std::path::PathBuf,
-) -> Sse<impl tokio_stream::Stream<Item = Result<SseEvent, std::convert::Infallible>>> {
+) -> Response {
     create_log_stream_filtered(log_path, None).await
 }
 
 pub(crate) async fn create_log_stream_filtered(
     log_path: std::path::PathBuf,
     replica: Option<usize>,
-) -> Sse<impl tokio_stream::Stream<Item = Result<SseEvent, std::convert::Infallible>>> {
+) -> Response {
     use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 
-    let stream = async_stream::stream! {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+
+    tokio::spawn(async move {
         let mut last_offset = 0u64;
         let mut current_file: Option<tokio::fs::File> = tokio::fs::File::open(&log_path).await.ok();
 
@@ -147,7 +147,9 @@ pub(crate) async fn create_log_stream_filtered(
                             }
                         }
                         let data = serde_json::json!({ "line": line }).to_string();
-                        yield Ok(SseEvent::default().data(data));
+                        if tx.send(format!("data: {}\n\n", data).into_bytes()).await.is_err() {
+                            return;
+                        }
                     }
                 }
                 last_offset = file_len;
@@ -156,58 +158,65 @@ pub(crate) async fn create_log_stream_filtered(
 
         let mut interval = tokio::time::interval(Duration::from_millis(250));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut keepalive_timer = tokio::time::interval(Duration::from_secs(15));
+        keepalive_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
-            interval.tick().await;
-
-            if current_file.is_none() {
-                current_file = tokio::fs::File::open(&log_path).await.ok();
-            }
-
-            if let Some(ref mut file) = current_file {
-                if let Ok(meta) = file.metadata().await {
-                    let cur_len = meta.len();
-                    if cur_len < last_offset {
-                        last_offset = 0;
-                        let _ = file.seek(SeekFrom::Start(0)).await;
+            tokio::select! {
+                _ = keepalive_timer.tick() => {
+                    if tx.send(b": keepalive\n\n".to_vec()).await.is_err() {
+                        break;
                     }
-                    if cur_len > last_offset {
-                        let _ = file.seek(SeekFrom::Start(last_offset)).await;
-                        let to_read = std::cmp::min(cur_len - last_offset, 65536) as usize;
-                        let mut buf = vec![0u8; to_read];
-                        if let Ok(read_bytes) = file.read(&mut buf).await {
-                            if read_bytes > 0 {
-                                last_offset += read_bytes as u64;
-                                let text = String::from_utf8_lossy(&buf[..read_bytes]);
-                                for line in text.lines() {
-                                    if !line.is_empty() {
-                                        if let Some(r_idx) = replica {
-                                            if !matches_replica_filter(line, r_idx) {
-                                                continue;
+                }
+                _ = interval.tick() => {
+                    if current_file.is_none() {
+                        current_file = tokio::fs::File::open(&log_path).await.ok();
+                    }
+
+                    if let Some(ref mut file) = current_file {
+                        if let Ok(meta) = file.metadata().await {
+                            let cur_len = meta.len();
+                            if cur_len < last_offset {
+                                last_offset = 0;
+                                let _ = file.seek(SeekFrom::Start(0)).await;
+                            }
+                            if cur_len > last_offset {
+                                let _ = file.seek(SeekFrom::Start(last_offset)).await;
+                                let to_read = std::cmp::min(cur_len - last_offset, 65536) as usize;
+                                let mut buf = vec![0u8; to_read];
+                                if let Ok(read_bytes) = file.read(&mut buf).await {
+                                    if read_bytes > 0 {
+                                        last_offset += read_bytes as u64;
+                                        let text = String::from_utf8_lossy(&buf[..read_bytes]);
+                                        for line in text.lines() {
+                                            if !line.is_empty() {
+                                                if let Some(r_idx) = replica {
+                                                    if !matches_replica_filter(line, r_idx) {
+                                                        continue;
+                                                    }
+                                                }
+                                                let data = serde_json::json!({ "line": line }).to_string();
+                                                if tx.send(format!("data: {}\n\n", data).into_bytes()).await.is_err() {
+                                                    return;
+                                                }
                                             }
                                         }
-                                        let data = serde_json::json!({ "line": line }).to_string();
-                                        yield Ok(SseEvent::default().data(data));
                                     }
                                 }
                             }
+                        } else {
+                            current_file = None;
                         }
                     }
-                } else {
-                    current_file = None;
                 }
             }
         }
-    };
+    });
 
-    Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keepalive"),
-    )
+    Response::sse(rx)
 }
 
-pub async fn handle_dashboard_index() -> axum::response::Response {
+pub async fn handle_dashboard_index() -> Response {
     let dist = std::path::PathBuf::from(
         std::env::var("AETHER_DASHBOARD_DIST")
             .unwrap_or_else(|_| "aether-dashboard/dist".to_string()),
@@ -218,13 +227,13 @@ pub async fn handle_dashboard_index() -> axum::response::Response {
         .unwrap_or(Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing")))
     {
         return (
-            [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
             raw,
         )
             .into_response();
     }
     (
-        [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
         "<!doctype html><title>Aether</title><p>Sign in</p>",
     )
         .into_response()
@@ -232,7 +241,7 @@ pub async fn handle_dashboard_index() -> axum::response::Response {
 
 pub async fn handle_events_sse(
     State(state): State<Arc<RwLock<DaemonState>>>,
-) -> Sse<impl tokio_stream::Stream<Item = Result<SseEvent, std::convert::Infallible>>> {
+) -> Response {
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -244,7 +253,7 @@ pub async fn handle_events_sse(
             .store(now_secs, std::sync::atomic::Ordering::Relaxed);
     }
 
-    let rx = {
+    let mut rx = {
         let guard = read_state(&state);
         guard.event_tx.subscribe()
     };
@@ -253,30 +262,48 @@ pub async fn handle_events_sse(
         version: env!("CARGO_PKG_VERSION").to_string(),
         timestamp: now_secs,
     };
-    let init_stream = tokio_stream::once(Ok(
-        SseEvent::default().data(serde_json::to_string(&init_event).unwrap_or_default())
-    ));
 
-    let broadcast_stream = tokio_stream::wrappers::BroadcastStream::new(rx)
-        .filter_map(|res| res.ok())
-        .map(|event| {
-            let json = serde_json::to_string(&event).unwrap_or_default();
-            Ok(SseEvent::default().data(json))
-        });
+    let (tx, rx_mpsc) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
 
-    let stream = init_stream.chain(broadcast_stream);
+    tokio::spawn(async move {
+        let init_json = serde_json::to_string(&init_event).unwrap_or_default();
+        if tx.send(format!("data: {}\n\n", init_json).into_bytes()).await.is_err() {
+            return;
+        }
 
-    Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keepalive"),
-    )
+        let mut keepalive_timer = tokio::time::interval(Duration::from_secs(15));
+        keepalive_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                _ = keepalive_timer.tick() => {
+                    if tx.send(b": keepalive\n\n".to_vec()).await.is_err() {
+                        break;
+                    }
+                }
+                msg = rx.recv() => {
+                    match msg {
+                        Ok(event) => {
+                            let json = serde_json::to_string(&event).unwrap_or_default();
+                            if tx.send(format!("data: {}\n\n", json).into_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+
+    Response::sse(rx_mpsc)
 }
 
 pub async fn handle_state(
     State(state): State<Arc<RwLock<DaemonState>>>,
     Query(params): Query<StateQuery>,
-    req: axum::extract::Request,
+    req: Request,
 ) -> Json<serde_json::Value> {
     let is_readonly = req
         .extensions()
@@ -838,7 +865,7 @@ async fn execute_allowed_service_action(
     action: &'static str,
     audit_event: &'static str,
     name: &str,
-) -> axum::response::Response {
+) -> Response {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.starts_with('-') {
         let err_msg = if trimmed.is_empty() {
@@ -855,7 +882,7 @@ async fn execute_allowed_service_action(
             None,
         );
         return (
-            axum::http::StatusCode::BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
             Json(ActionResponse {
                 success: false,
                 error: Some(err_msg),
@@ -876,7 +903,7 @@ async fn execute_allowed_service_action(
                 None,
             );
             return (
-                axum::http::StatusCode::FORBIDDEN,
+                StatusCode::FORBIDDEN,
                 Json(ActionResponse {
                     success: false,
                     error: Some(err),
@@ -944,7 +971,7 @@ async fn execute_allowed_service_action(
             .into_response()
         }
         Err(e) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(ActionResponse {
                 success: false,
                 error: Some(format!("Join error: {}", e)),
@@ -956,24 +983,23 @@ async fn execute_allowed_service_action(
 
 pub async fn handle_service_start(
     Json(payload): Json<ServiceActionPayload>,
-) -> axum::response::Response {
+) -> Response {
     execute_allowed_service_action("start", "SERVICE_START", &payload.name).await
 }
 
 pub async fn handle_service_stop(
     Json(payload): Json<ServiceActionPayload>,
-) -> axum::response::Response {
+) -> Response {
     execute_allowed_service_action("stop", "SERVICE_STOP", &payload.name).await
 }
 
 pub async fn handle_service_restart(
     Json(payload): Json<ServiceActionPayload>,
-) -> axum::response::Response {
+) -> Response {
     execute_allowed_service_action("restart", "SERVICE_RESTART", &payload.name).await
 }
 
-pub async fn handle_daemon_logs_stream(
-) -> Sse<impl tokio_stream::Stream<Item = Result<SseEvent, std::convert::Infallible>>> {
+pub async fn handle_daemon_logs_stream() -> Response {
     let log_path = std::path::PathBuf::from("/var/log/aether/daemon.log");
     create_log_stream(log_path).await
 }

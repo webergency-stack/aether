@@ -2,12 +2,9 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::Duration;
-use axum::extract::{Path as AxumPath, Query};
-use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
-use axum::response::IntoResponse;
-use axum::Json;
-use serde::{Deserialize, Serialize};
 use aether_common::system;
+use serde::{Deserialize, Serialize};
+use crate::web::{IntoResponse, Json, Path as AxumPath, Query, Response, StatusCode};
 
 #[derive(Deserialize, Serialize, Debug)]
 pub struct UpdateAllowlistPayload {
@@ -31,7 +28,7 @@ pub struct AllowlistResponse {
 
 pub async fn handle_get_allowlist(
     AxumPath(id): AxumPath<String>,
-) -> axum::response::Response {
+) -> Response {
     let id = match crate::routes::instances::resolve_valid_instance_id(&id) {
         Ok(id) => id,
         Err((status, err)) => {
@@ -104,7 +101,7 @@ pub async fn handle_get_allowlist(
     match res {
         Ok(resp) => Json(resp).into_response(),
         Err(e) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(AllowlistResponse {
                 success: false,
                 allowed_domains: Vec::new(),
@@ -118,7 +115,7 @@ pub async fn handle_get_allowlist(
 
 pub async fn handle_update_allowlist(
     Json(payload): Json<UpdateAllowlistPayload>,
-) -> axum::response::Response {
+) -> Response {
     let id = match crate::routes::instances::resolve_valid_instance_id(&payload.id) {
         Ok(id) => id,
         Err((status, err)) => {
@@ -140,7 +137,7 @@ pub async fn handle_update_allowlist(
         let inst_dir = instances_path.join(&id);
         if !inst_dir.exists() {
             return (
-                axum::http::StatusCode::NOT_FOUND,
+                StatusCode::NOT_FOUND,
                 AllowlistResponse {
                     success: false,
                     allowed_domains: Vec::new(),
@@ -203,7 +200,7 @@ pub async fn handle_update_allowlist(
                 }
                 if let Err(err) = system::parse_destination_target(&trimmed) {
                     return (
-                        axum::http::StatusCode::BAD_REQUEST,
+                        StatusCode::BAD_REQUEST,
                         AllowlistResponse {
                             success: false,
                             allowed_domains: current_domains,
@@ -253,7 +250,7 @@ pub async fn handle_update_allowlist(
         let pretty = serde_json::to_string_pretty(&config_json).unwrap();
         if let Err(e) = std::fs::write(&config_path, &pretty) {
             return (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::INTERNAL_SERVER_ERROR,
                 AllowlistResponse {
                     success: false,
                     allowed_domains: current_domains,
@@ -309,7 +306,7 @@ pub async fn handle_update_allowlist(
         );
 
         (
-            axum::http::StatusCode::OK,
+            StatusCode::OK,
             AllowlistResponse {
                 success: true,
                 allowed_domains: current_domains,
@@ -323,7 +320,7 @@ pub async fn handle_update_allowlist(
     match res {
         Ok((status, resp)) => (status, Json(resp)).into_response(),
         Err(e) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(AllowlistResponse {
                 success: false,
                 allowed_domains: Vec::new(),
@@ -449,7 +446,7 @@ fn read_last_egress_lines(
 pub async fn handle_instance_egress_get(
     AxumPath(id): AxumPath<String>,
     Query(query): Query<EgressQuery>,
-) -> axum::response::Response {
+) -> Response {
     let resolved_id = match crate::routes::instances::resolve_valid_instance_id(&id) {
         Ok(id) => id,
         Err((status, err)) => {
@@ -507,7 +504,7 @@ pub async fn handle_instance_egress_get(
         })
         .into_response(),
         Err(e) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(EgressResponse {
                 success: false,
                 error: Some(format!("Join error: {}", e)),
@@ -522,7 +519,7 @@ pub async fn handle_instance_egress_get(
 pub async fn handle_instance_egress_stream(
     AxumPath(id): AxumPath<String>,
     Query(query): Query<EgressStreamQuery>,
-) -> axum::response::Response {
+) -> Response {
     let resolved_id = match crate::routes::instances::resolve_valid_instance_id(&id) {
         Ok(id) => id,
         Err((status, err)) => {
@@ -545,80 +542,124 @@ pub async fn handle_instance_egress_stream(
 async fn create_egress_stream_filtered(
     log_path: std::path::PathBuf,
     filter: Option<String>,
-) -> Sse<impl tokio_stream::Stream<Item = Result<SseEvent, std::convert::Infallible>>> {
+) -> Response
+{
     use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 
-    let stream = async_stream::stream! {
-        let mut last_offset = 0u64;
-        let mut current_file: Option<tokio::fs::File> = tokio::fs::File::open(&log_path).await.ok();
+    let ( tx, rx ) = tokio::sync::mpsc::channel::<Vec<u8>>( 64 );
 
-        if let Some(ref mut file) = current_file {
-            if let Ok(metadata) = file.metadata().await {
+    tokio::spawn( async move {
+        let mut last_offset = 0u64;
+        let mut current_file: Option<tokio::fs::File> = tokio::fs::File::open( &log_path ).await.ok();
+
+        if let Some( ref mut file ) = current_file
+        {
+            if let Ok( metadata ) = file.metadata().await
+            {
                 let file_len = metadata.len();
-                let seek_start = if file_len > 16384 { file_len - 16384 } else { 0 };
-                let _ = file.seek(SeekFrom::Start(seek_start)).await;
-                let mut buf = vec![0u8; (file_len - seek_start) as usize];
-                if file.read_exact(&mut buf).await.is_ok() {
-                    let content = String::from_utf8_lossy(&buf);
-                    for line in content.lines() {
-                        if !matches_egress_filter(line, filter.as_deref()) {
+                let seek_start = if( file_len > 16384 ){ file_len - 16384 } else { 0 };
+                let _ = file.seek( SeekFrom::Start( seek_start ) ).await;
+                let mut buf = vec![0u8; ( file_len - seek_start ) as usize];
+
+                if( file.read_exact( &mut buf ).await.is_ok() )
+                {
+                    let content = String::from_utf8_lossy( &buf );
+
+                    for line in content.lines()
+                    {
+                        if( !matches_egress_filter( line, filter.as_deref() ) )
+                        {
                             continue;
                         }
-                        let data = serde_json::json!({ "line": line }).to_string();
-                        yield Ok(SseEvent::default().data(data));
+
+                        let data = serde_json::json!( { "line": line } ).to_string();
+
+                        if( tx.send( format!( "data: {}\n\n", data ).into_bytes() ).await.is_err() )
+                        {
+                            return;
+                        }
                     }
                 }
+
                 last_offset = file_len;
             }
         }
 
-        let mut interval = tokio::time::interval(Duration::from_millis(250));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut interval = tokio::time::interval( Duration::from_millis( 250 ) );
+        interval.set_missed_tick_behavior( tokio::time::MissedTickBehavior::Skip );
+        let mut keepalive_timer = tokio::time::interval( Duration::from_secs( 15 ) );
+        keepalive_timer.set_missed_tick_behavior( tokio::time::MissedTickBehavior::Skip );
 
-        loop {
-            interval.tick().await;
-
-            if current_file.is_none() {
-                current_file = tokio::fs::File::open(&log_path).await.ok();
-            }
-
-            if let Some(ref mut file) = current_file {
-                if let Ok(meta) = file.metadata().await {
-                    let cur_len = meta.len();
-                    if cur_len < last_offset {
-                        last_offset = 0;
-                        let _ = file.seek(SeekFrom::Start(0)).await;
+        loop
+        {
+            tokio::select! {
+                _ = keepalive_timer.tick() => {
+                    if( tx.send( b": keepalive\n\n".to_vec() ).await.is_err() )
+                    {
+                        break;
                     }
-                    if cur_len > last_offset {
-                        let _ = file.seek(SeekFrom::Start(last_offset)).await;
-                        let to_read = std::cmp::min(cur_len - last_offset, 65536) as usize;
-                        let mut buf = vec![0u8; to_read];
-                        if let Ok(read_bytes) = file.read(&mut buf).await {
-                            if read_bytes > 0 {
-                                last_offset += read_bytes as u64;
-                                let text = String::from_utf8_lossy(&buf[..read_bytes]);
-                                for line in text.lines() {
-                                    if !line.is_empty() {
-                                        if !matches_egress_filter(line, filter.as_deref()) {
-                                            continue;
+                }
+                _ = interval.tick() => {
+                    if( current_file.is_none() )
+                    {
+                        current_file = tokio::fs::File::open( &log_path ).await.ok();
+                    }
+
+                    if let Some( ref mut file ) = current_file
+                    {
+                        if let Ok( meta ) = file.metadata().await
+                        {
+                            let cur_len = meta.len();
+
+                            if( cur_len < last_offset )
+                            {
+                                last_offset = 0;
+                                let _ = file.seek( SeekFrom::Start( 0 ) ).await;
+                            }
+
+                            if( cur_len > last_offset )
+                            {
+                                let _ = file.seek( SeekFrom::Start( last_offset ) ).await;
+                                let to_read = std::cmp::min( cur_len - last_offset, 65536 ) as usize;
+                                let mut buf = vec![0u8; to_read];
+
+                                if let Ok( read_bytes ) = file.read( &mut buf ).await
+                                {
+                                    if( read_bytes > 0 )
+                                    {
+                                        last_offset += read_bytes as u64;
+                                        let text = String::from_utf8_lossy( &buf[..read_bytes] );
+
+                                        for line in text.lines()
+                                        {
+                                            if( !line.is_empty() )
+                                            {
+                                                if( !matches_egress_filter( line, filter.as_deref() ) )
+                                                {
+                                                    continue;
+                                                }
+
+                                                let data = serde_json::json!( { "line": line } ).to_string();
+
+                                                if( tx.send( format!( "data: {}\n\n", data ).into_bytes() ).await.is_err() )
+                                                {
+                                                    return;
+                                                }
+                                            }
                                         }
-                                        let data = serde_json::json!({ "line": line }).to_string();
-                                        yield Ok(SseEvent::default().data(data));
                                     }
                                 }
                             }
                         }
+                        else
+                        {
+                            current_file = None;
+                        }
                     }
-                } else {
-                    current_file = None;
                 }
             }
         }
-    };
+    } );
 
-    Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keepalive"),
-    )
+    Response::sse( rx )
 }

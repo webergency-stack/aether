@@ -3,10 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-use axum::routing::{get, post};
-use axum::{middleware, Router};
 use aether_common::system::System;
-use tower_http::cors::{Any, CorsLayer};
+use crate::web::routing::{get, post};
+use crate::web::{middleware, Any, CorsLayer, Router, ServeDir};
 
 use aether_common::system;
 use mimalloc::MiMalloc;
@@ -16,6 +15,7 @@ pub mod monitor;
 pub mod procfs;
 pub mod routes;
 pub mod state;
+pub mod web;
 
 use crate::auth::auth_middleware;
 use crate::monitor::{
@@ -254,11 +254,11 @@ async fn async_main() {
         "Aether Daemon (Rust) running at http://{}",
         daemon_config.api_bind
     );
-    axum::serve(listener, app).await.unwrap();
+    crate::web::serve(listener, app).await.unwrap();
 }
 
 pub fn build_app(state: Arc<RwLock<DaemonState>>) -> Router {
-    let allowed_origins = [
+    let allowed_origins: [crate::web::HeaderValue; 4] = [
         "http://localhost:8585".parse().unwrap(),
         "http://127.0.0.1:8585".parse().unwrap(),
         "http://localhost:5173".parse().unwrap(),
@@ -367,7 +367,7 @@ pub fn build_app(state: Arc<RwLock<DaemonState>>) -> Router {
         .route("/", get(handle_dashboard_index))
         .nest_service(
             "/assets",
-            tower_http::services::ServeDir::new(
+            ServeDir::new(
                 std::env::var("AETHER_DASHBOARD_DIST")
                     .unwrap_or_else(|_| "aether-dashboard/dist".to_string())
                     + "/assets",
@@ -385,7 +385,6 @@ mod tests {
     use crate::state::{
         DaemonEvent, is_instance_updating, mark_instance_updating, unmark_instance_updating,
     };
-    use tower::util::ServiceExt;
 
     #[test]
     fn test_daemon_event_serialization() {
@@ -519,8 +518,8 @@ mod tests {
         origin: bool,
         bearer: Option<&str>,
         body: Option<&str>,
-    ) -> axum::response::Response {
-        let mut builder = axum::http::Request::builder().method(method).uri(uri);
+    ) -> crate::web::Response {
+        let mut builder = crate::web::Request::builder().method(method).uri(uri);
         if let Some(cookie) = cookie {
             builder = builder.header("cookie", format!("aether_session={cookie}"));
         }
@@ -536,15 +535,15 @@ mod tests {
             builder = builder.header("content-type", "application/json");
         }
         let req = builder
-            .body(axum::body::Body::from(body.unwrap_or("").to_string()))
+            .body(body.unwrap_or("").as_bytes().to_vec())
             .unwrap();
         app.oneshot(req).await.unwrap()
     }
 
-    fn cookie_of(res: &axum::response::Response) -> String {
+    fn cookie_of(res: &crate::web::Response) -> String {
         let raw = res
             .headers()
-            .get(axum::http::header::SET_COOKIE)
+            .get(crate::web::header::SET_COOKIE)
             .unwrap()
             .to_str()
             .unwrap();
@@ -559,14 +558,14 @@ mod tests {
     async fn no_identity_refuses_status_and_start() {
         let app = build_app(access_state(None));
         let status = call(app, "GET", "/api/state", None, false, None, None).await;
-        assert_eq!(status.status(), axum::http::StatusCode::UNAUTHORIZED);
+        assert_eq!(status.status(), crate::web::StatusCode::UNAUTHORIZED);
         let app = build_app(access_state(None));
         let start = call(app, "POST", "/api/start", None, false, None, Some("{}")).await;
-        assert_eq!(start.status(), axum::http::StatusCode::UNAUTHORIZED);
+        assert_eq!(start.status(), crate::web::StatusCode::UNAUTHORIZED);
         let app = build_app(access_state(None));
         let page = call(app, "GET", "/", None, false, None, None).await;
-        assert_eq!(page.status(), axum::http::StatusCode::OK);
-        let page_body = axum::body::to_bytes(page.into_body(), 1024 * 1024)
+        assert_eq!(page.status(), crate::web::StatusCode::OK);
+        let page_body = crate::web::body::to_bytes(page.into_body(), 1024 * 1024)
             .await
             .unwrap();
         let page_text = String::from_utf8(page_body.to_vec()).unwrap();
@@ -600,8 +599,8 @@ mod tests {
         let cookie = cookie_of(&signed);
         let app = build_app(state.clone());
         let health = call(app, "GET", "/api/state", Some(&cookie), false, None, None).await;
-        assert_eq!(health.status(), axum::http::StatusCode::OK);
-        let bytes = axum::body::to_bytes(health.into_body(), 1024 * 1024)
+        assert_eq!(health.status(), crate::web::StatusCode::OK);
+        let bytes = crate::web::body::to_bytes(health.into_body(), 1024 * 1024)
             .await
             .unwrap();
         let text = String::from_utf8(bytes.to_vec()).unwrap();
@@ -610,8 +609,8 @@ mod tests {
         assert!(!text.contains("secret-env"));
         let app = build_app(state.clone());
         let backups_res = call(app, "GET", "/api/backups", Some(&cookie), false, None, None).await;
-        assert_eq!(backups_res.status(), axum::http::StatusCode::OK);
-        let backups_bytes = axum::body::to_bytes(backups_res.into_body(), 1024 * 1024)
+        assert_eq!(backups_res.status(), crate::web::StatusCode::OK);
+        let backups_bytes = crate::web::body::to_bytes(backups_res.into_body(), 1024 * 1024)
             .await
             .unwrap();
         let backups_text = String::from_utf8(backups_bytes.to_vec()).unwrap();
@@ -628,10 +627,10 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(secret.status(), axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(secret.status(), crate::web::StatusCode::FORBIDDEN);
         let app = build_app(state.clone());
         let stop = call(app, "POST", "/api/stop", Some(&cookie), true, None, Some("{}")).await;
-        assert_eq!(stop.status(), axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(stop.status(), crate::web::StatusCode::FORBIDDEN);
 
         // Readonly is also blocked from log and SSE streams (R8)
         for blocked_uri in [
@@ -643,7 +642,7 @@ mod tests {
             let res = call(app, "GET", blocked_uri, Some(&cookie), false, None, None).await;
             assert_eq!(
                 res.status(),
-                axum::http::StatusCode::FORBIDDEN,
+                crate::web::StatusCode::FORBIDDEN,
                 "Expected 403 for Readonly on {}",
                 blocked_uri
             );
@@ -659,7 +658,7 @@ mod tests {
             Some(r#"{"id":"app1"}"#),
         )
         .await;
-        assert_eq!(post_logs.status(), axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(post_logs.status(), crate::web::StatusCode::FORBIDDEN);
 
         let app = build_app(state);
         let sign_out = call(
@@ -672,7 +671,7 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(sign_out.status(), axum::http::StatusCode::OK);
+        assert_eq!(sign_out.status(), crate::web::StatusCode::OK);
     }
 
     #[tokio::test]
@@ -707,7 +706,7 @@ mod tests {
             Some(r#"{"name":"look","password":"correct-horse","role":"readonly"}"#),
         )
         .await;
-        assert_eq!(missing_csrf.status(), axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(missing_csrf.status(), crate::web::StatusCode::FORBIDDEN);
         let app = build_app(state.clone());
         let created = call(
             app,
@@ -719,11 +718,11 @@ mod tests {
             Some(r#"{"name":"look","password":"correct-horse","role":"readonly"}"#),
         )
         .await;
-        assert_eq!(created.status(), axum::http::StatusCode::OK);
+        assert_eq!(created.status(), crate::web::StatusCode::OK);
         let app = build_app(state);
         let stop = call(app, "POST", "/api/stop", Some(&cookie), true, None, Some("{}")).await;
-        assert_ne!(stop.status(), axum::http::StatusCode::UNAUTHORIZED);
-        assert_ne!(stop.status(), axum::http::StatusCode::FORBIDDEN);
+        assert_ne!(stop.status(), crate::web::StatusCode::UNAUTHORIZED);
+        assert_ne!(stop.status(), crate::web::StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -752,7 +751,7 @@ mod tests {
             Some(r#"{"name":"ada","password":"correct-horse","role":"edit"}"#),
         )
         .await;
-        assert_eq!(created.status(), axum::http::StatusCode::OK);
+        assert_eq!(created.status(), crate::web::StatusCode::OK);
     }
 
     #[tokio::test]
@@ -772,7 +771,7 @@ mod tests {
             .unwrap();
         let app = build_app(state);
         let status = call(app, "GET", "/api/state", Some(&id), false, None, None).await;
-        assert_eq!(status.status(), axum::http::StatusCode::UNAUTHORIZED);
+        assert_eq!(status.status(), crate::web::StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
@@ -801,7 +800,7 @@ mod tests {
             Some(r#"{"name":"look","password":"correct-horse","role":"readonly"}"#),
         )
         .await;
-        assert_eq!(created.status(), axum::http::StatusCode::OK);
+        assert_eq!(created.status(), crate::web::StatusCode::OK);
     }
 
     #[test]
@@ -850,7 +849,7 @@ mod tests {
                 Some(r#"{"name":"ada","password":"wrong-password"}"#),
             )
             .await;
-            assert_eq!(res.status(), axum::http::StatusCode::UNAUTHORIZED);
+            assert_eq!(res.status(), crate::web::StatusCode::UNAUTHORIZED);
         }
 
         let app = build_app(state);
@@ -866,7 +865,7 @@ mod tests {
         .await;
         assert_eq!(
             eleventh.status(),
-            axum::http::StatusCode::TOO_MANY_REQUESTS
+            crate::web::StatusCode::TOO_MANY_REQUESTS
         );
     }
 
@@ -890,7 +889,7 @@ mod tests {
             Some(r#"{"name":"sshd"}"#),
         )
         .await;
-        assert_eq!(sshd_res.status(), axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(sshd_res.status(), crate::web::StatusCode::FORBIDDEN);
 
         let app = build_app(state);
         let flag_res = call(
@@ -903,7 +902,7 @@ mod tests {
             Some(r#"{"name":"--help"}"#),
         )
         .await;
-        assert_eq!(flag_res.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(flag_res.status(), crate::web::StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -920,7 +919,7 @@ mod tests {
             Some(r#"{"pid":1}"#),
         )
         .await;
-        assert_eq!(res_pid1.status(), axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(res_pid1.status(), crate::web::StatusCode::FORBIDDEN);
 
         let app = build_app(state);
         let res_unrelated = call(
@@ -933,7 +932,7 @@ mod tests {
             Some(r#"{"pid":999999}"#),
         )
         .await;
-        assert_eq!(res_unrelated.status(), axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(res_unrelated.status(), crate::web::StatusCode::FORBIDDEN);
     }
 
     #[test]
@@ -1018,7 +1017,7 @@ mod tests {
             Some(r#"{"id":"../../etc/nginx"}"#),
         )
         .await;
-        assert_eq!(remove_traversal.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(remove_traversal.status(), crate::web::StatusCode::BAD_REQUEST);
 
         let app = build_app(state.clone());
         let unknown_raw = call(
@@ -1031,7 +1030,7 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(unknown_raw.status(), axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(unknown_raw.status(), crate::web::StatusCode::NOT_FOUND);
 
         let app = build_app(state);
         let override_start = call(
@@ -1044,7 +1043,7 @@ mod tests {
             Some(r#"{"id":"my-app","image":"evil:latest","command":["sh","-c","id"]}"#),
         )
         .await;
-        assert_eq!(override_start.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(override_start.status(), crate::web::StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -1061,7 +1060,7 @@ mod tests {
             Some(r#"{"id":"app","outputPath":"/etc/cron.d/pwn"}"#),
         )
         .await;
-        assert_eq!(backup_outside.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(backup_outside.status(), crate::web::StatusCode::BAD_REQUEST);
 
         let app = build_app(state);
         let restore_outside = call(
@@ -1074,7 +1073,7 @@ mod tests {
             Some(r#"{"backupPath":"/root/.ssh/id_rsa"}"#),
         )
         .await;
-        assert_eq!(restore_outside.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(restore_outside.status(), crate::web::StatusCode::BAD_REQUEST);
     }
 
     #[test]

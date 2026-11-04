@@ -7,13 +7,6 @@ edition = "2024"
 webergency-stack-core = { workspace = true }
 aether-common = { workspace = true }
 tokio = { workspace = true }
-axum = "0.7"
 serde = { workspace = true }
 serde_json = { workspace = true }
-tower-http = { version = "0.5", features = ["cors", "fs"] }
-tokio-stream = { version = "0.1", features = ["sync"] }
-async-stream = "0.3"
 mimalloc = { version = "0.1", default-features = false }
-
-[dev-dependencies]
-tower = "0.5"

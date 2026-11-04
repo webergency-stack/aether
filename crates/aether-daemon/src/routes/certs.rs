@@ -1,150 +1,165 @@
-use axum::response::IntoResponse;
-use axum::Json;
+#![allow(unused_parens)]
+
 use serde::Deserialize;
 use aether_common::system;
 use crate::state::ActionResponse;
+use crate::web::{IntoResponse, Json, Response, StatusCode};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CertInstancePayload {
+pub struct CertInstancePayload
+{
     pub id: String,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ClearCertPayload {
+pub struct ClearCertPayload
+{
     pub name: String,
 }
 
 pub async fn handle_generate_certs(
-    Json(payload): Json<CertInstancePayload>,
-) -> axum::response::Response {
-    let id = match crate::routes::instances::resolve_valid_instance_id(&payload.id) {
-        Ok(id) => id,
-        Err((status, err)) => {
+    Json( payload ): Json<CertInstancePayload>,
+) -> Response
+{
+    let id = match crate::routes::instances::resolve_valid_instance_id( &payload.id )
+    {
+        Ok( id ) => id,
+        Err( ( status, err ) ) =>
+        {
             return (
                 status,
-                Json(ActionResponse {
+                Json( ActionResponse {
                     success: false,
-                    error: Some(err),
-                }),
+                    error: Some( err ),
+                } ),
             )
                 .into_response();
         }
     };
 
-    let res = tokio::task::spawn_blocking(move || system::generate_instance_certs(&id)).await;
+    let res = tokio::task::spawn_blocking( move || system::generate_instance_certs( &id ) ).await;
 
-    match res {
-        Ok(true) => Json(ActionResponse {
+    match res
+    {
+        Ok( true ) => Json( ActionResponse {
             success: true,
             error: None,
-        })
+        } )
         .into_response(),
-        Ok(false) => Json(ActionResponse {
+        Ok( false ) => Json( ActionResponse {
             success: false,
-            error: Some("Some certificates failed to generate".to_string()),
-        })
+            error: Some( "Some certificates failed to generate".to_string() ),
+        } )
         .into_response(),
-        Err(e) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ActionResponse {
+        Err( e ) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json( ActionResponse {
                 success: false,
-                error: Some(format!("Join error: {}", e)),
-            }),
+                error: Some( format!( "Join error: {}", e ) ),
+            } ),
         )
             .into_response(),
     }
 }
 
 pub async fn handle_clear_certificate(
-    Json(payload): Json<ClearCertPayload>,
-) -> axum::response::Response {
-    if payload.name.is_empty() {
+    Json( payload ): Json<ClearCertPayload>,
+) -> Response
+{
+    if( payload.name.is_empty() )
+    {
         return (
-            axum::http::StatusCode::BAD_REQUEST,
-            Json(ActionResponse {
+            StatusCode::BAD_REQUEST,
+            Json( ActionResponse {
                 success: false,
-                error: Some("Certificate name cannot be empty".to_string()),
-            }),
+                error: Some( "Certificate name cannot be empty".to_string() ),
+            } ),
         )
             .into_response();
     }
 
-    if let Err(err) = system::validate_safe_identifier(&payload.name) {
+    if let Err( err ) = system::validate_safe_identifier( &payload.name )
+    {
         return (
-            axum::http::StatusCode::BAD_REQUEST,
-            Json(ActionResponse {
+            StatusCode::BAD_REQUEST,
+            Json( ActionResponse {
                 success: false,
-                error: Some(err),
-            }),
+                error: Some( err ),
+            } ),
         )
             .into_response();
     }
 
     let name = payload.name.clone();
     let name_for_task = name.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let cert_path = format!("/etc/letsencrypt/live/{}/cert.pem", name_for_task);
-        if !std::path::Path::new(&cert_path).exists() {
-            return Err(format!("Certificate '{}' does not exist", name_for_task));
+    let res = tokio::task::spawn_blocking( move || {
+        let cert_path = format!( "/etc/letsencrypt/live/{}/cert.pem", name_for_task );
+
+        if( !std::path::Path::new( &cert_path ).exists() )
+        {
+            return Err( format!( "Certificate '{}' does not exist", name_for_task ) );
         }
 
-        let domains = match system::parse_cert_domains(&cert_path) {
-            Some(d) => d,
+        let domains = match system::parse_cert_domains( &cert_path )
+        {
+            Some( d ) => d,
             None => vec![name_for_task.clone()],
         };
 
-        if let Some((inst_name, matched_domain)) =
-            system::check_cert_in_use_by_enabled_instance(&domains)
+        if let Some( ( inst_name, matched_domain ) ) = system::check_cert_in_use_by_enabled_instance( &domains )
         {
-            return Err(format!(
+            return Err( format!(
                 "Cannot delete certificate: domain '{}' is currently in use by enabled instance '{}'.",
                 matched_domain, inst_name
-            ));
+            ) );
         }
 
-        system::delete_certificate(&name_for_task)
-    })
+        system::delete_certificate( &name_for_task )
+    } )
     .await;
 
-    match res {
-        Ok(Ok(())) => {
+    match res
+    {
+        Ok( Ok( () ) ) =>
+        {
             system::log_audit(
                 "CERTIFICATE_CLEAR",
                 "client",
-                Some(&name),
+                Some( &name ),
                 "SUCCESS",
                 None,
                 None,
             );
-            Json(ActionResponse {
+            Json( ActionResponse {
                 success: true,
                 error: None,
-            })
+            } )
             .into_response()
         }
-        Ok(Err(e)) => {
+        Ok( Err( e ) ) =>
+        {
             system::log_audit(
                 "CERTIFICATE_CLEAR",
                 "client",
-                Some(&name),
+                Some( &name ),
                 "FAILURE",
-                Some(&e),
+                Some( &e ),
                 None,
             );
-            Json(ActionResponse {
+            Json( ActionResponse {
                 success: false,
-                error: Some(e),
-            })
+                error: Some( e ),
+            } )
             .into_response()
         }
-        Err(e) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ActionResponse {
+        Err( e ) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json( ActionResponse {
                 success: false,
-                error: Some(format!("Join error: {}", e)),
-            }),
+                error: Some( format!( "Join error: {}", e ) ),
+            } ),
         )
             .into_response(),
     }

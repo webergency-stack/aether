@@ -1,9 +1,7 @@
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use axum::extract::{Path as AxumPath, Query, State};
-use axum::response::IntoResponse;
-use axum::Json;
+use crate::web::{IntoResponse, Json, Path as AxumPath, Query, Response, State, StatusCode};
 use serde::{Deserialize, Serialize};
 use aether_common::system;
 use crate::procfs::{collect_managed_pids, is_aether_managed_pid};
@@ -19,19 +17,19 @@ use crate::state::{
 
 pub(crate) fn resolve_valid_instance_id(
     raw_id: &str,
-) -> Result<String, (axum::http::StatusCode, String)> {
+) -> Result<String, (StatusCode, String)> {
     let trimmed = raw_id.trim();
     if trimmed.is_empty() {
         return Err((
-            axum::http::StatusCode::BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
             "Instance ID cannot be empty".to_string(),
         ));
     }
     if let Err(err) = system::validate_safe_identifier(trimmed) {
-        return Err((axum::http::StatusCode::BAD_REQUEST, err));
+        return Err((StatusCode::BAD_REQUEST, err));
     }
     system::resolve_registered_instance_id(trimmed)
-        .map_err(|err| (axum::http::StatusCode::NOT_FOUND, err))
+        .map_err(|err| (StatusCode::NOT_FOUND, err))
 }
 
 #[derive(Deserialize)]
@@ -59,10 +57,10 @@ pub struct PidPayload {
 pub async fn handle_start(
     State(state): State<Arc<RwLock<DaemonState>>>,
     Json(payload): Json<StartPayload>,
-) -> axum::response::Response {
+) -> Response {
     if payload.id.trim().is_empty() {
         return (
-            axum::http::StatusCode::BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
             Json(StartInstanceResponse {
                 success: false,
                 error: Some("Instance ID cannot be empty".to_string()),
@@ -86,7 +84,7 @@ pub async fn handle_start(
         .unwrap_or(false);
     if has_image_override || has_command_override {
         return (
-            axum::http::StatusCode::BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
             Json(StartInstanceResponse {
                 success: false,
                 error: Some(
@@ -138,7 +136,7 @@ pub async fn handle_start(
             (img, cmd)
         } else {
             return (
-                axum::http::StatusCode::NOT_FOUND,
+                StatusCode::NOT_FOUND,
                 Json(StartInstanceResponse {
                     success: false,
                     error: Some(format!("Instance '{}' not found in registry", payload.id)),
@@ -234,7 +232,7 @@ pub async fn handle_start(
 pub async fn handle_stop(
     State(state): State<Arc<RwLock<DaemonState>>>,
     Json(payload): Json<PidPayload>,
-) -> axum::response::Response {
+) -> Response {
     let raw_id = payload
         .instance_id
         .clone()
@@ -294,7 +292,7 @@ pub async fn handle_stop(
                 Some(serde_json::json!({ "pid": payload.pid })),
             );
             return (
-                axum::http::StatusCode::FORBIDDEN,
+                StatusCode::FORBIDDEN,
                 Json(ActionResponse {
                     success: false,
                     error: Some(err_msg),
@@ -446,10 +444,10 @@ pub async fn handle_stop(
 pub async fn handle_kill(
     State(_state): State<Arc<RwLock<DaemonState>>>,
     Json(payload): Json<PidPayload>,
-) -> axum::response::Response {
+) -> Response {
     if payload.pid == 0 {
         return (
-            axum::http::StatusCode::BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
             Json(ActionResponse {
                 success: false,
                 error: Some("Invalid pid".to_string()),
@@ -498,7 +496,7 @@ pub async fn handle_kill(
                 Some(serde_json::json!({ "pid": pid })),
             );
             (
-                axum::http::StatusCode::FORBIDDEN,
+                StatusCode::FORBIDDEN,
                 Json(ActionResponse {
                     success: false,
                     error: Some(err_msg),
@@ -507,7 +505,7 @@ pub async fn handle_kill(
                 .into_response()
         }
         Err(e) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(ActionResponse {
                 success: false,
                 error: Some(format!("Join error: {}", e)),
@@ -519,7 +517,7 @@ pub async fn handle_kill(
 
 pub async fn handle_get_instance_config_raw(
     AxumPath(id): AxumPath<String>,
-) -> axum::response::Response {
+) -> Response {
     let id = match resolve_valid_instance_id(&id) {
         Ok(id) => id,
         Err((status, err)) => {
@@ -563,7 +561,7 @@ pub async fn handle_get_instance_config_raw(
     match res {
         Ok(resp) => Json(resp).into_response(),
         Err(e) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(GetRawConfigResponse {
                 success: false,
                 content: None,
@@ -577,7 +575,7 @@ pub async fn handle_get_instance_config_raw(
 pub async fn handle_post_instance_config_raw(
     AxumPath(id): AxumPath<String>,
     Json(payload): Json<SaveRawConfigPayload>,
-) -> axum::response::Response {
+) -> Response {
     let id = match resolve_valid_instance_id(&id) {
         Ok(id) => id,
         Err((status, err)) => {
@@ -596,7 +594,7 @@ pub async fn handle_post_instance_config_raw(
         Ok(val) => val,
         Err(e) => {
             return (
-                axum::http::StatusCode::BAD_REQUEST,
+                StatusCode::BAD_REQUEST,
                 Json(ActionResponse {
                     success: false,
                     error: Some(format!("Invalid JSON syntax: {}", e)),
@@ -619,7 +617,7 @@ pub async fn handle_post_instance_config_raw(
         let path = instances_path.join(&id).join("config.json");
         if !path.exists() {
             return (
-                axum::http::StatusCode::NOT_FOUND,
+                StatusCode::NOT_FOUND,
                 ActionResponse {
                     success: false,
                     error: Some(format!("Config path for instance '{}' does not exist", id)),
@@ -629,14 +627,14 @@ pub async fn handle_post_instance_config_raw(
         match std::fs::write(&path, &sanitized_content) {
             Ok(_) => match system::resolve_instance_sandbox_config(&id) {
                 Ok(_) => (
-                    axum::http::StatusCode::OK,
+                    StatusCode::OK,
                     ActionResponse {
                         success: true,
                         error: None,
                     },
                 ),
                 Err(e) => (
-                    axum::http::StatusCode::BAD_REQUEST,
+                    StatusCode::BAD_REQUEST,
                     ActionResponse {
                         success: false,
                         error: Some(e),
@@ -644,7 +642,7 @@ pub async fn handle_post_instance_config_raw(
                 ),
             },
             Err(e) => (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::INTERNAL_SERVER_ERROR,
                 ActionResponse {
                     success: false,
                     error: Some(format!("Failed to write config: {}", e)),
@@ -657,7 +655,7 @@ pub async fn handle_post_instance_config_raw(
     match res {
         Ok((status, resp)) => (status, Json(resp)).into_response(),
         Err(e) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(ActionResponse {
                 success: false,
                 error: Some(format!("Join error: {}", e)),
@@ -669,7 +667,7 @@ pub async fn handle_post_instance_config_raw(
 
 pub async fn handle_get_instance_env_raw(
     AxumPath(id): AxumPath<String>,
-) -> axum::response::Response {
+) -> Response {
     let id = match resolve_valid_instance_id(&id) {
         Ok(id) => id,
         Err((status, err)) => {
@@ -705,7 +703,7 @@ pub async fn handle_get_instance_env_raw(
     match res {
         Ok(resp) => Json(resp).into_response(),
         Err(e) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(GetRawConfigResponse {
                 success: false,
                 content: None,
@@ -719,7 +717,7 @@ pub async fn handle_get_instance_env_raw(
 pub async fn handle_post_instance_env_raw(
     AxumPath(id): AxumPath<String>,
     Json(payload): Json<SaveRawConfigPayload>,
-) -> axum::response::Response {
+) -> Response {
     let id = match resolve_valid_instance_id(&id) {
         Ok(id) => id,
         Err((status, err)) => {
@@ -758,7 +756,7 @@ pub async fn handle_post_instance_env_raw(
     match res {
         Ok(resp) => Json(resp).into_response(),
         Err(e) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(ActionResponse {
                 success: false,
                 error: Some(format!("Join error: {}", e)),
@@ -770,7 +768,7 @@ pub async fn handle_post_instance_env_raw(
 
 pub async fn handle_get_instance_env_example_raw(
     AxumPath(id): AxumPath<String>,
-) -> axum::response::Response {
+) -> Response {
     let id = match resolve_valid_instance_id(&id) {
         Ok(id) => id,
         Err((status, err)) => {
@@ -814,7 +812,7 @@ pub async fn handle_get_instance_env_example_raw(
     match res {
         Ok(resp) => Json(resp).into_response(),
         Err(e) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(GetRawConfigResponse {
                 success: false,
                 content: None,
@@ -846,10 +844,10 @@ pub struct CreateInstanceResponse {
 pub async fn handle_create_instance(
     State(state): State<Arc<RwLock<DaemonState>>>,
     Json(payload): Json<CreateInstancePayload>,
-) -> axum::response::Response {
+) -> Response {
     if payload.package.is_empty() || payload.id.is_empty() {
         return (
-            axum::http::StatusCode::BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
             Json(CreateInstanceResponse {
                 success: false,
                 id: None,
@@ -861,7 +859,7 @@ pub async fn handle_create_instance(
 
     if let Err(err) = system::validate_safe_identifier(&payload.id) {
         return (
-            axum::http::StatusCode::BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
             Json(CreateInstanceResponse {
                 success: false,
                 id: None,
@@ -937,7 +935,7 @@ pub async fn handle_create_instance(
             .into_response()
         }
         Err(e) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(CreateInstanceResponse {
                 success: false,
                 id: None,
@@ -957,10 +955,10 @@ pub struct UpdatePreviewPayload {
 
 pub async fn handle_update_preview(
     Json(payload): Json<UpdatePreviewPayload>,
-) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+) -> (StatusCode, Json<serde_json::Value>) {
     if payload.id.is_empty() || payload.version.is_empty() {
         return (
-            axum::http::StatusCode::BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "success": false,
                 "error": "Instance ID and version cannot be empty"
@@ -987,18 +985,18 @@ pub async fn handle_update_preview(
 
     match res {
         Ok(Ok(preview)) => (
-            axum::http::StatusCode::OK,
+            StatusCode::OK,
             Json(serde_json::to_value(preview).unwrap_or(serde_json::json!({}))),
         ),
         Ok(Err(e)) => (
-            axum::http::StatusCode::BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "success": false,
                 "error": e
             })),
         ),
         Err(e) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({
                 "success": false,
                 "error": format!("Join error: {}", e)
@@ -1032,11 +1030,11 @@ pub struct ResolveVersionResponse {
 
 pub async fn handle_resolve_version(
     Json(payload): Json<ResolveVersionPayload>,
-) -> (axum::http::StatusCode, Json<ResolveVersionResponse>) {
+) -> (StatusCode, Json<ResolveVersionResponse>) {
     if let Some(ref raw_id) = payload.id {
         if let Err(err) = system::validate_safe_identifier(raw_id) {
             return (
-                axum::http::StatusCode::BAD_REQUEST,
+                StatusCode::BAD_REQUEST,
                 Json(ResolveVersionResponse {
                     success: false,
                     version: None,
@@ -1076,7 +1074,7 @@ pub async fn handle_resolve_version(
 
     match res {
         Ok(Ok((pkg, v))) => (
-            axum::http::StatusCode::OK,
+            StatusCode::OK,
             Json(ResolveVersionResponse {
                 success: true,
                 version: Some(v),
@@ -1085,7 +1083,7 @@ pub async fn handle_resolve_version(
             }),
         ),
         Ok(Err(e)) => (
-            axum::http::StatusCode::BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
             Json(ResolveVersionResponse {
                 success: false,
                 version: None,
@@ -1094,7 +1092,7 @@ pub async fn handle_resolve_version(
             }),
         ),
         Err(e) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(ResolveVersionResponse {
                 success: false,
                 version: None,
@@ -1125,10 +1123,10 @@ pub async fn handle_update_instance(
     State(state): State<Arc<RwLock<DaemonState>>>,
     Query(query): Query<UpdateQuery>,
     Json(payload): Json<UpdateInstancePayload>,
-) -> axum::response::Response {
+) -> Response {
     if payload.id.is_empty() || payload.version.is_empty() {
         return (
-            axum::http::StatusCode::BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
             Json(ActionResponse {
                 success: false,
                 error: Some("Instance ID and version cannot be empty".to_string()),
@@ -1153,7 +1151,7 @@ pub async fn handle_update_instance(
 
     if let Err(err) = system::validate_safe_identifier(&payload.version) {
         return (
-            axum::http::StatusCode::BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
             Json(ActionResponse {
                 success: false,
                 error: Some(format!("Invalid version identifier: {}", err)),
@@ -1172,7 +1170,7 @@ pub async fn handle_update_instance(
         Ok(Ok(v)) => v,
         Ok(Err(e)) => {
             return (
-                axum::http::StatusCode::BAD_REQUEST,
+                StatusCode::BAD_REQUEST,
                 Json(ActionResponse {
                     success: false,
                     error: Some(format!("Failed to resolve version: {}", e)),
@@ -1182,7 +1180,7 @@ pub async fn handle_update_instance(
         }
         Err(e) => {
             return (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ActionResponse {
                     success: false,
                     error: Some(format!("Join error: {}", e)),
@@ -1226,7 +1224,7 @@ pub async fn handle_update_instance(
     let is_streaming = query.stream.unwrap_or(false);
 
     if is_streaming {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let id_task = id.clone();
         let ver_task = version.clone();
         let state_task = state.clone();
@@ -1345,19 +1343,7 @@ pub async fn handle_update_instance(
             }
         });
 
-        let stream = async_stream::stream! {
-            while let Some(line) = rx.recv().await {
-                yield Ok::<_, std::io::Error>(format!("{}\n", line));
-            }
-        };
-
-        let body = axum::body::Body::from_stream(stream);
-        axum::response::Response::builder()
-            .status(axum::http::StatusCode::OK)
-            .header(axum::http::header::CONTENT_TYPE, "application/x-ndjson")
-            .header(axum::http::header::CACHE_CONTROL, "no-cache")
-            .body(body)
-            .unwrap()
+        Response::ndjson_lines(rx)
     } else {
         let id_task = id.clone();
         let ver_task = version.clone();
@@ -1476,7 +1462,7 @@ pub async fn handle_update_instance(
                     },
                 );
                 (
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    StatusCode::INTERNAL_SERVER_ERROR,
                     Json(ActionResponse {
                         success: false,
                         error: Some(err_msg),
@@ -1497,7 +1483,7 @@ pub struct RemoveInstancePayload {
 pub async fn handle_remove_instance(
     State(state): State<Arc<RwLock<DaemonState>>>,
     Json(payload): Json<RemoveInstancePayload>,
-) -> axum::response::Response {
+) -> Response {
     let id = match resolve_valid_instance_id(&payload.id) {
         Ok(id) => id,
         Err((status, err)) => {
@@ -1557,7 +1543,7 @@ pub async fn handle_remove_instance(
             .into_response()
         }
         Err(e) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(ActionResponse {
                 success: false,
                 error: Some(format!("Join error: {}", e)),
@@ -1577,7 +1563,7 @@ async fn set_instance_enabled(
     state: Arc<RwLock<DaemonState>>,
     raw_id: &str,
     enabled: bool,
-) -> axum::response::Response {
+) -> Response {
     let id = match resolve_valid_instance_id(raw_id) {
         Ok(id) => id,
         Err((status, err)) => {
@@ -1622,7 +1608,7 @@ async fn set_instance_enabled(
         })
         .into_response(),
         Err(e) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(ActionResponse {
                 success: false,
                 error: Some(format!("Join error: {}", e)),
@@ -1635,14 +1621,14 @@ async fn set_instance_enabled(
 pub async fn handle_enable_instance(
     State(state): State<Arc<RwLock<DaemonState>>>,
     Json(payload): Json<InstanceActionPayload>,
-) -> axum::response::Response {
+) -> Response {
     set_instance_enabled(state, &payload.id, true).await
 }
 
 pub async fn handle_disable_instance(
     State(state): State<Arc<RwLock<DaemonState>>>,
     Json(payload): Json<InstanceActionPayload>,
-) -> axum::response::Response {
+) -> Response {
     set_instance_enabled(state, &payload.id, false).await
 }
 
@@ -1667,7 +1653,7 @@ pub async fn handle_restart_instance(
     State(state): State<Arc<RwLock<DaemonState>>>,
     Query(query): Query<RestartQuery>,
     Json(payload): Json<RestartInstancePayload>,
-) -> axum::response::Response {
+) -> Response {
     let id = match resolve_valid_instance_id(&payload.id) {
         Ok(id) => id,
         Err((status, err)) => {
@@ -1687,7 +1673,7 @@ pub async fn handle_restart_instance(
         Some(e) => e.clone(),
         None => {
             return (
-                axum::http::StatusCode::NOT_FOUND,
+                StatusCode::NOT_FOUND,
                 Json(ActionResponse {
                     success: false,
                     error: Some(format!("Instance '{}' not found in registry", id)),
@@ -1784,7 +1770,7 @@ pub async fn handle_restart_instance(
         );
 
         if query.stream.unwrap_or(false) {
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
             let id_task = id.clone();
             let image_task = image.clone();
             let state_task = state.clone();
@@ -1934,19 +1920,7 @@ pub async fn handle_restart_instance(
                 }
             });
 
-            let stream = async_stream::stream! {
-                while let Some(line) = rx.recv().await {
-                    yield Ok::<_, std::io::Error>(format!("{}\n", line));
-                }
-            };
-
-            let body = axum::body::Body::from_stream(stream);
-            return axum::response::Response::builder()
-                .status(axum::http::StatusCode::OK)
-                .header(axum::http::header::CONTENT_TYPE, "application/x-ndjson")
-                .header(axum::http::header::CACHE_CONTROL, "no-cache")
-                .body(body)
-                .unwrap();
+            return Response::ndjson_lines(rx);
         }
 
         let id_for_task = id.clone();
@@ -2177,10 +2151,10 @@ pub async fn handle_scale_instance(
     State(state): State<Arc<RwLock<DaemonState>>>,
     Query(query): Query<ScaleQuery>,
     Json(payload): Json<ScaleInstancePayload>,
-) -> axum::response::Response {
+) -> Response {
     if payload.count < 1 || payload.count > 32 {
         return (
-            axum::http::StatusCode::BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
             Json(ActionResponse {
                 success: false,
                 error: Some("Replica count must be between 1 and 32".to_string()),
@@ -2208,7 +2182,7 @@ pub async fn handle_scale_instance(
         Some(e) => e,
         None => {
             return (
-                axum::http::StatusCode::NOT_FOUND,
+                StatusCode::NOT_FOUND,
                 Json(ActionResponse {
                     success: false,
                     error: Some(format!("Instance '{}' not found in registry", id)),
@@ -2222,7 +2196,7 @@ pub async fn handle_scale_instance(
         Some(s) => s,
         None => {
             return (
-                axum::http::StatusCode::BAD_REQUEST,
+                StatusCode::BAD_REQUEST,
                 Json(ActionResponse {
                     success: false,
                     error: Some(format!("Instance '{}' has no sandbox configuration", id)),
@@ -2237,7 +2211,7 @@ pub async fn handle_scale_instance(
             let lower = m.to_lowercase();
             if lower != "process" && lower != "pod" {
                 return (
-                    axum::http::StatusCode::BAD_REQUEST,
+                    StatusCode::BAD_REQUEST,
                     Json(ActionResponse {
                         success: false,
                         error: Some(format!(
@@ -2322,20 +2296,16 @@ pub async fn handle_scale_instance(
         );
         sync_instance_state(&state).await;
         if query.stream.unwrap_or(false) {
-            let stream = async_stream::stream! {
-                yield Ok::<_, std::io::Error>(format!("{}\n", serde_json::json!({
-                    "stage": "Completed",
-                    "message": format!("Scaled stopped instance '{}' to {} replicas (mode: {})", id, payload.count, mode),
-                    "percent": 100
-                })));
-                yield Ok::<_, std::io::Error>(format!("{}\n", serde_json::json!({ "success": true })));
-            };
-            return axum::response::Response::builder()
-                .status(axum::http::StatusCode::OK)
-                .header(axum::http::header::CONTENT_TYPE, "application/x-ndjson")
-                .header(axum::http::header::CACHE_CONTROL, "no-cache")
-                .body(axum::body::Body::from_stream(stream))
-                .unwrap();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let line1 = serde_json::json!({
+                "stage": "Completed",
+                "message": format!("Scaled stopped instance '{}' to {} replicas (mode: {})", id, payload.count, mode),
+                "percent": 100
+            }).to_string();
+            let line2 = serde_json::json!({ "success": true }).to_string();
+            let _ = tx.send(line1);
+            let _ = tx.send(line2);
+            return Response::ndjson_lines(rx);
         } else {
             return Json(ActionResponse {
                 success: true,
@@ -2373,7 +2343,7 @@ pub async fn handle_scale_instance(
     let is_streaming = query.stream.unwrap_or(false);
 
     if is_streaming {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let id_task = id.clone();
         let image_task = image.clone();
         let state_task = state.clone();
@@ -2529,19 +2499,7 @@ pub async fn handle_scale_instance(
             }
         });
 
-        let stream = async_stream::stream! {
-            while let Some(line) = rx.recv().await {
-                yield Ok::<_, std::io::Error>(format!("{}\n", line));
-            }
-        };
-
-        let body = axum::body::Body::from_stream(stream);
-        axum::response::Response::builder()
-            .status(axum::http::StatusCode::OK)
-            .header(axum::http::header::CONTENT_TYPE, "application/x-ndjson")
-            .header(axum::http::header::CACHE_CONTROL, "no-cache")
-            .body(body)
-            .unwrap()
+        Response::ndjson_lines(rx)
     } else {
         let id_for_task = id.clone();
         let image_for_task = image.clone();
@@ -2670,7 +2628,7 @@ pub struct ActionResponseWithLogs {
 
 pub async fn handle_instance_logs(
     Json(payload): Json<InstanceLogsPayload>,
-) -> axum::response::Response {
+) -> Response {
     let id = match resolve_valid_instance_id(&payload.id) {
         Ok(id) => id,
         Err((status, err)) => {
@@ -2717,7 +2675,7 @@ pub async fn handle_instance_logs(
         })
         .into_response(),
         Err(e) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(ActionResponseWithLogs {
                 success: false,
                 error: Some(format!("Join error: {}", e)),
@@ -2736,7 +2694,7 @@ pub struct LogsStreamQuery {
 pub async fn handle_instance_logs_stream(
     AxumPath(id): AxumPath<String>,
     Query(query): Query<LogsStreamQuery>,
-) -> axum::response::Response {
+) -> Response {
     let resolved_id = match resolve_valid_instance_id(&id) {
         Ok(id) => id,
         Err((status, err)) => {
@@ -2779,7 +2737,7 @@ pub struct BackupResponse {
 
 pub async fn handle_instance_backup(
     Json(payload): Json<BackupPayload>,
-) -> axum::response::Response {
+) -> Response {
     if let Some(ref out_p) = payload.output_path {
         if !out_p.trim().is_empty() {
             if let Err(err) = system::resolve_managed_backup_path(Path::new(out_p)) {
@@ -2792,7 +2750,7 @@ pub async fn handle_instance_backup(
                     Some(serde_json::json!({ "outputPath": out_p })),
                 );
                 return (
-                    axum::http::StatusCode::BAD_REQUEST,
+                    StatusCode::BAD_REQUEST,
                     Json(BackupResponse {
                         success: false,
                         path: None,
@@ -2862,7 +2820,7 @@ pub async fn handle_instance_backup(
                 None,
             );
             (
-                axum::http::StatusCode::BAD_REQUEST,
+                StatusCode::BAD_REQUEST,
                 Json(BackupResponse {
                     success: false,
                     path: None,
@@ -2873,7 +2831,7 @@ pub async fn handle_instance_backup(
                 .into_response()
         }
         Err(e) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(BackupResponse {
                 success: false,
                 path: None,
@@ -2905,10 +2863,10 @@ pub struct RestoreResponse {
 
 pub async fn handle_instance_restore(
     Json(payload): Json<RestorePayload>,
-) -> axum::response::Response {
+) -> Response {
     if payload.backup_path.trim().is_empty() {
         return (
-            axum::http::StatusCode::BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
             Json(RestoreResponse {
                 success: false,
                 instance_id: None,
@@ -2928,7 +2886,7 @@ pub async fn handle_instance_restore(
             Some(serde_json::json!({ "backupPath": payload.backup_path })),
         );
         return (
-            axum::http::StatusCode::BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
             Json(RestoreResponse {
                 success: false,
                 instance_id: None,
@@ -2973,7 +2931,7 @@ pub async fn handle_instance_restore(
                 Some(serde_json::json!({ "backupPath": b_path })),
             );
             (
-                axum::http::StatusCode::BAD_REQUEST,
+                StatusCode::BAD_REQUEST,
                 Json(RestoreResponse {
                     success: false,
                     instance_id: None,
@@ -2983,7 +2941,7 @@ pub async fn handle_instance_restore(
                 .into_response()
         }
         Err(e) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(RestoreResponse {
                 success: false,
                 instance_id: None,
@@ -3004,7 +2962,7 @@ pub struct ListBackupsResponse
     pub error: Option<String>,
 }
 
-pub async fn handle_list_backups() -> axum::response::Response
+pub async fn handle_list_backups() -> Response
 {
     let res = tokio::task::spawn_blocking( system::list_managed_backups ).await;
 
@@ -3017,7 +2975,7 @@ pub async fn handle_list_backups() -> axum::response::Response
         } )
         .into_response(),
         Ok( Err( e ) ) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json( ListBackupsResponse {
                 success: false,
                 backups: Vec::new(),
@@ -3026,7 +2984,7 @@ pub async fn handle_list_backups() -> axum::response::Response
         )
             .into_response(),
         Err( e ) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json( ListBackupsResponse {
                 success: false,
                 backups: Vec::new(),
