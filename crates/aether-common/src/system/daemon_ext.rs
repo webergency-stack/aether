@@ -1,0 +1,804 @@
+use serde::{Serialize, Deserialize};
+use crate::system::registry::{load_instance_registry, save_instance_registry, InstanceEvents};
+use crate::system::config::{get_instances_path, VpnSandboxConfig};
+use crate::system::metrics::{ProcessInfo, ConnectionInfo, get_process_connections, get_pod_resource_usage};
+use crate::system::container::{sanitize_image_name, start_pod};
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplicaInfo {
+    pub index: usize,
+    pub mode: String,
+    pub slot: Option<u32>,
+    pub ip: String,
+    pub port: u16,
+    pub container_name: String,
+    pub status: String,
+    pub pid: Option<u32>,
+    pub cpu: f64,
+    pub rss: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health_status: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceInfo {
+    pub id: String,
+    pub name: Option<String>,
+    pub package: Option<String>,
+    pub version: String,
+    pub status: String,
+    pub pid: Option<u32>,
+    pub image: String,
+    pub command: Vec<String>,
+    pub domains: Vec<String>,
+    pub ips: Vec<String>,
+    #[serde(rename = "logPath")]
+    pub log_path: String,
+    #[serde(rename = "sandboxId")]
+    pub sandbox_id: Option<u32>,
+    pub cpu: f64,
+    pub mem: f64,
+    pub rss: u64,
+    #[serde(rename = "startedAt", alias = "started_at", skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uptime: Option<u64>,
+    pub vpn: Option<VpnSandboxConfig>,
+    pub enabled: bool,
+    pub events: Option<InstanceEvents>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ports: Option<std::collections::HashMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restart_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restart_policy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consecutive_failures: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backoff_until: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replicas: Option<crate::system::manifest::ReplicasConfig>,
+    #[serde(rename = "replicaSandboxes", alias = "replica_sandboxes", skip_serializing_if = "Option::is_none")]
+    pub replica_sandboxes: Option<Vec<u32>>,
+    #[serde(rename = "replicaDetails", alias = "replica_details", skip_serializing_if = "Option::is_none")]
+    pub replica_details: Option<Vec<ReplicaInfo>>,
+}
+
+pub async fn list_instances(processes: &[ProcessInfo]) -> Vec<InstanceInfo> {
+    let instances_path = get_instances_path();
+    let registry = load_instance_registry();
+    let mut instances = Vec::new();
+
+    let fast_procs;
+    let proc_slice = if processes.is_empty() {
+        fast_procs = crate::system::metrics::find_instance_processes_fast();
+        &fast_procs[..]
+    } else {
+        processes
+    };
+
+    for (id, entry) in registry {
+        let instance_dir = instances_path.join(&id);
+        if !instance_dir.exists() { continue; }
+
+        let name = Some(entry.name.clone());
+        let package = Some(entry.package.clone());
+        let version = entry.version.clone();
+        let image = format!("aether-{}:{}", sanitize_image_name(&entry.package), version);
+
+        let command = entry
+            .sandbox
+            .as_ref()
+            .map(|s| {
+                if s.command.is_empty() {
+                    vec!["bash".to_string()]
+                } else {
+                    s.command.clone()
+                }
+            })
+            .unwrap_or_else(|| vec!["bash".to_string()]);
+        let domains = entry.sandbox.as_ref().map(|s| s.allowed_domains.clone()).unwrap_or_default();
+        let ips = entry.sandbox.as_ref().map(|s| s.allowed_ips.clone()).unwrap_or_default();
+        let vpn = entry.sandbox.as_ref().and_then(|s| s.vpn.clone());
+        let sandbox_id = entry.sandbox.as_ref().map(|s| s.id);
+
+        let log_path = instance_dir.join("instance.log").to_string_lossy().to_string();
+
+        let mut matching_procs: Vec<&ProcessInfo> = proc_slice.iter().filter(|p| {
+            crate::system::container::matches_instance_process(&p.command, &id, None)
+        }).collect();
+
+        // Prefer supervisor aether-sandbox first to prevent PID flapping between conmon and aether-sandbox
+        matching_procs.sort_by_key(|p| if p.command.contains("aether-sandbox") { 0 } else { 1 });
+
+        let (status, pid) = if let Some(first_proc) = matching_procs.first() {
+            ("RUNNING".to_string(), Some(first_proc.pid))
+        } else if entry.enabled && crate::system::container::is_container_running(&id) {
+            let container_pid = crate::system::container::get_container_pid(&id);
+            ("RUNNING".to_string(), container_pid)
+        } else {
+            ("STOPPED".to_string(), None)
+        };
+
+        let mut cpu = 0.0;
+        let mut mem = 0.0;
+        let mut rss = 0;
+
+        if !matching_procs.is_empty() {
+            let root_pids: Vec<u32> = matching_procs.iter().map(|p| p.pid).collect();
+            let usage = crate::system::metrics::get_pod_resource_usage_multiple(&root_pids, proc_slice);
+            cpu = usage.0;
+            mem = usage.1;
+            rss = usage.2;
+        } else if let Some(p) = pid {
+            let usage = get_pod_resource_usage(p, proc_slice);
+            cpu = usage.0;
+            mem = usage.1;
+            rss = usage.2;
+        }
+
+        let started_at = if status == "RUNNING" {
+            if let Some(ref started_str) = entry.events.started {
+                Some(started_str.clone())
+            } else if let Some(first_proc) = matching_procs.first() {
+                if let Some(ref sa) = first_proc.started_at {
+                    Some(sa.clone())
+                } else {
+                    Some(crate::system::utils::get_current_iso_time())
+                }
+            } else {
+                Some(crate::system::utils::get_current_iso_time())
+            }
+        } else {
+            None
+        };
+
+        let replicas = entry.sandbox.as_ref().and_then(|s| s.replicas.clone());
+        let replica_sandboxes = entry.sandbox.as_ref().and_then(|s| s.replica_sandboxes.clone());
+        let replica_details = if let Some(ref rep) = replicas {
+            let count = rep.count;
+            let step = rep.port_step;
+            let base_port = entry.sandbox.as_ref().and_then(|s| {
+                s.health_check.as_ref().and_then(|hc| hc.port).or_else(|| {
+                    s.ports.keys().next().and_then(|k| k.parse::<u16>().ok())
+                })
+            }).unwrap_or(80);
+
+            let mut details = Vec::new();
+            for idx in 0..count as usize {
+                let port = base_port + (idx as u16 * step);
+                let (slot, ip) = if rep.mode == "pod" {
+                    let s_id = replica_sandboxes.as_ref().and_then(|arr| arr.get(idx).copied()).unwrap_or(sandbox_id.unwrap_or(1) + idx as u32);
+                    let (_, pod_ip) = crate::system::utils::get_sandbox_ips(s_id);
+                    (Some(s_id), pod_ip)
+                } else {
+                    let s_id = sandbox_id.unwrap_or(1);
+                    let (_, pod_ip) = crate::system::utils::get_sandbox_ips(s_id);
+                    (Some(s_id), pod_ip)
+                };
+
+                let mut rep_pid = None;
+                let mut rep_cpu = 0.0;
+                let mut rep_rss = 0u64;
+                let mut rep_running = false;
+                let mut found_cname = None;
+
+                let target_proc = matching_procs.iter().find(|p| {
+                    if rep.mode == "process" {
+                        let token_match = p.command.contains(&format!("aether-{}-{}", id, idx))
+                            || p.command.contains(&format!("aether-{}_next-{}", id, idx))
+                            || p.command.contains(&format!("WORKER_ID={}", idx))
+                            || p.command.contains(&format!("PORT={}", port));
+                        if token_match {
+                            if p.command.contains(&format!("aether-{}_next-{}", id, idx)) {
+                                found_cname = Some(format!("aether-{}_next-{}", id, idx));
+                            } else {
+                                found_cname = Some(format!("aether-{}-{}", id, idx));
+                            }
+                            return true;
+                        }
+                    } else {
+                        let token_match = p.command.contains(&format!("aether-{}_{}", id, idx))
+                            || p.command.contains(&format!("aether-{}_next_{}", id, idx))
+                            || p.command.contains(&format!("--suffix {}", idx))
+                            || p.command.contains(&format!("--suffix next_{}", idx));
+                        if token_match {
+                            if p.command.contains(&format!("next_{}", idx)) {
+                                found_cname = Some(format!("aether-{}_next_{}", id, idx));
+                            } else {
+                                found_cname = Some(format!("aether-{}_{}", id, idx));
+                            }
+                            return true;
+                        }
+                    }
+                    false
+                });
+
+                let cname = found_cname.unwrap_or_else(|| {
+                    if rep.mode == "process" {
+                        format!("aether-{}-{}", id, idx)
+                    } else {
+                        format!("aether-{}_{}", id, idx)
+                    }
+                });
+
+                if let Some(tp) = target_proc {
+                    rep_running = true;
+                    rep_pid = Some(tp.pid);
+                    let usage = get_pod_resource_usage(tp.pid, proc_slice);
+                    rep_cpu = usage.0;
+                    rep_rss = usage.2;
+                } else if status == "RUNNING" && rep.mode == "process" {
+                    rep_running = true;
+                }
+
+                let rep_status = if rep_running {
+                    "RUNNING".to_string()
+                } else if status == "RUNNING" {
+                    "STARTING".to_string()
+                } else {
+                    "STOPPED".to_string()
+                };
+
+                let rep_health = if rep_status == "STOPPED" {
+                    Some("UNHEALTHY".to_string())
+                } else {
+                    entry.replica_health.as_ref()
+                        .and_then(|m| m.get(&idx.to_string()).cloned())
+                        .or_else(|| {
+                            if rep.count <= 1 {
+                                entry.health_status.clone()
+                            } else {
+                                None
+                            }
+                        })
+                };
+
+                details.push(ReplicaInfo {
+                    index: idx,
+                    mode: rep.mode.clone(),
+                    slot,
+                    ip,
+                    port,
+                    container_name: cname,
+                    status: rep_status,
+                    pid: rep_pid,
+                    cpu: rep_cpu,
+                    rss: rep_rss,
+                    health_status: rep_health,
+                });
+            }
+            Some(details)
+        } else {
+            None
+        };
+
+        instances.push(InstanceInfo {
+            id: id.clone(),
+            name,
+            package,
+            version,
+            status,
+            pid,
+            image,
+            command,
+            domains,
+            ips,
+            log_path,
+            sandbox_id,
+            cpu,
+            mem,
+            rss,
+            started_at,
+            uptime: None,
+            vpn,
+            enabled: entry.enabled,
+            events: Some(entry.events.clone()),
+            ports: entry.sandbox.as_ref().map(|s| s.ports.clone()),
+            restart_count: entry.restart_count,
+            restart_policy: entry.restart_policy.clone(),
+            consecutive_failures: entry.consecutive_failures,
+            backoff_until: entry.backoff_until,
+            health_status: entry.health_status.clone(),
+            replicas,
+            replica_sandboxes,
+            replica_details,
+        });
+    }
+    // Sort by instance name for stable, deterministic ordering
+    instances.sort_by(|a, b| {
+        let name_a = a.name.as_deref().unwrap_or(&a.id).to_lowercase();
+        let name_b = b.name.as_deref().unwrap_or(&b.id).to_lowercase();
+        name_a.cmp(&name_b)
+    });
+    instances
+}
+
+pub fn start_enabled_instances() {
+    let mut registry = load_instance_registry();
+    let running_procs = crate::system::metrics::find_instance_processes_fast();
+    let mut reg_modified = false;
+
+    // First pass: auto-heal any instances that were running before daemon reboot/update but had enabled == false
+    for (_id, entry) in registry.iter_mut() {
+        if !entry.enabled && entry.events.started.is_some() && entry.events.stopped.is_none() {
+            entry.enabled = true;
+            reg_modified = true;
+        }
+    }
+
+    if reg_modified {
+        save_instance_registry(&registry);
+    }
+
+    // Second pass: start any enabled instances that are not currently running
+    for (id, entry) in &registry {
+        if entry.enabled {
+            let is_already_running = running_procs.iter().any(|p| {
+                crate::system::container::matches_instance_process(&p.command, id, None)
+            }) || crate::system::container::is_container_running(id);
+            if is_already_running {
+                continue;
+            }
+
+            if let Some(sandbox) = &entry.sandbox {
+                let image = format!("aether-{}:{}", sanitize_image_name(&entry.package), entry.version);
+                let command = if sandbox.command.is_empty() {
+                    vec!["bash".to_string()]
+                } else {
+                    sandbox.command.clone()
+                };
+                println!("[DAEMON BOOT] Auto-starting enabled instance '{}' ({}:{})...", id, entry.package, entry.version);
+                start_pod(id, &image, &command);
+            }
+        }
+    }
+}
+
+pub fn startup_cleanup() {
+    let registry = load_instance_registry();
+    let active_ids: Vec<String> = registry.keys().cloned().collect();
+
+    // Clean up dead/orphaned network namespaces
+    if let Ok(output) = std::process::Command::new("ip").args(["netns", "list"]).output() {
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            let ns_name = line.split_whitespace().next().unwrap_or("");
+            if ns_name.starts_with("aether_ns_") {
+                let id = &ns_name["aether_ns_".len()..];
+                if !active_ids.iter().any(|active_id| active_id == id) {
+                    let _ = std::process::Command::new("ip").args(["netns", "delete", ns_name]).status();
+                }
+            }
+        }
+    }
+
+    // Clean up dead/orphaned veth interfaces on host
+    if let Ok(output) = std::process::Command::new("ip").args(["link", "show"]).output() {
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            if line.contains("veth_h") {
+                if let Some(pos) = line.find("veth_h") {
+                    let rest = &line[pos..];
+                    let veth_name = rest.split([':', '@', ' ']).next().unwrap_or("");
+                    if !veth_name.is_empty() {
+                        let is_active = active_ids.iter().any(|active_id| veth_name.contains(active_id.as_str()));
+                        if !is_active {
+                            let _ = std::process::Command::new("ip").args(["link", "delete", veth_name]).status();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Clean up orphaned nftables tables
+    if let Ok( tables ) = crate::system::nftables::list_aether_nft_tables() {
+        for table in tables {
+            if let Some( id ) = table.strip_prefix( "aether_pod_" ) {
+                if !active_ids.iter().any( |active_id| active_id == id ) {
+                    let _ = crate::system::nftables::teardown_nftables_pod( id );
+                }
+            }
+        }
+    }
+}
+
+pub fn setup_system_logrotate() {
+    let logrotate_conf = r#"/var/lib/aether/instances/*/*.log /var/log/aether/*.log {
+    daily
+    missingok
+    rotate 7
+    size 50M
+    compress
+    delaycompress
+    notifempty
+    copytruncate
+}
+"#;
+
+    let target = std::path::Path::new("/etc/logrotate.d/aether");
+    if let Some(parent) = target.parent() {
+        if parent.exists() {
+            if let Err(e) = std::fs::write(target, logrotate_conf) {
+                eprintln!("Warning: Failed to write /etc/logrotate.d/aether: {}", e);
+            } else {
+                println!("Host logrotate configured at /etc/logrotate.d/aether");
+            }
+        }
+    }
+}
+
+/// True once `elapsed_secs` has reached the 12-hour certificate renewal interval.
+pub fn certificate_renewal_due(elapsed_secs: u64) -> bool {
+    elapsed_secs >= 12 * 60 * 60
+}
+
+pub fn renew_certificates_and_reload() -> Result<bool, String> {
+    let output = std::process::Command::new("certbot")
+        .args(["renew", "--non-interactive"])
+        .output();
+
+    match output {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if out.status.success() {
+                // If certificates were renewed, reload nginx after nginx -t
+                if stdout.contains("Congratulations") || stdout.contains("renewed") {
+                    println!("[TLS RENEWAL] Certificates renewed successfully. Testing Nginx config...");
+                    let test = std::process::Command::new("nginx").args(["-t"]).output();
+                    if let Ok(test_out) = test {
+                        if test_out.status.success() {
+                            let _ = std::process::Command::new("nginx").args(["-s", "reload"]).status();
+                            println!("[TLS RENEWAL] Nginx reloaded successfully.");
+                            return Ok(true);
+                        } else {
+                            let test_err = String::from_utf8_lossy(&test_out.stderr);
+                            eprintln!("[TLS RENEWAL] nginx -t failed after renewal: {}", test_err);
+                            return Err(format!("nginx -t failed: {}", test_err));
+                        }
+                    }
+                }
+                Ok(false)
+            } else {
+                eprintln!("[TLS RENEWAL] certbot renew failed: {}{}", stdout, stderr);
+                Err(format!("certbot renew failed: {}", stderr))
+            }
+        }
+        Err(e) => Err(format!("Failed to execute certbot renew: {}", e)),
+    }
+}
+
+pub async fn get_pod_connections(pid: u32, processes: &[ProcessInfo]) -> Vec<ConnectionInfo> {
+    // Sandbox pid connections + children connections
+    let _pids = vec![pid];
+    for _p in processes {
+        // We lack ppid in ProcessInfo, but `get_process_connections` will pull what we need natively 
+        // if we just check the main pid, or we can just fetch all and filter by sandbox pid later.
+        // For now, let's just get the main process connections.
+    }
+    get_process_connections(pid)
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct CertificateInfo {
+    pub name: String,
+    pub expiration: String,
+    pub domains: Vec<String>,
+}
+
+static CERT_PARSE_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (std::time::SystemTime, String, Vec<String>)>>> = std::sync::OnceLock::new();
+
+fn get_cert_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, (std::time::SystemTime, String, Vec<String>)>> {
+    CERT_PARSE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub fn list_certificates() -> Vec<CertificateInfo> {
+    if let Ok(mut guard) = get_cert_cache().lock() {
+        guard.retain(|path, _| std::path::Path::new(path).exists());
+    }
+
+    let mut certs = Vec::new();
+    let live_dir = std::path::Path::new("/etc/letsencrypt/live");
+    if let Ok(entries) = std::fs::read_dir(live_dir) {
+        for entry in entries.flatten() {
+            if let Ok(file_type) = entry.file_type() {
+                if file_type.is_dir() {
+                    if let Some(dir_name) = entry.file_name().to_str() {
+                        if dir_name == "README" {
+                            continue;
+                        }
+                        let cert_path = live_dir.join(dir_name).join("cert.pem");
+                        if cert_path.exists() {
+                            let mtime = std::fs::metadata(&cert_path).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+                            let cert_path_str = cert_path.to_string_lossy().to_string();
+
+                            let cached = {
+                                if let Ok(guard) = get_cert_cache().lock() {
+                                    guard.get(&cert_path_str).filter(|(cached_mtime, _, _)| *cached_mtime == mtime).cloned()
+                                } else {
+                                    None
+                                }
+                            };
+
+                            let (expiration, domains) = if let Some((_, exp, doms)) = cached {
+                                (exp, doms)
+                            } else if let Some((exp, doms)) = parse_cert_info(&cert_path_str) {
+                                if let Ok(mut guard) = get_cert_cache().lock() {
+                                    guard.insert(cert_path_str, (mtime, exp.clone(), doms.clone()));
+                                }
+                                (exp, doms)
+                            } else {
+                                continue;
+                            };
+
+                            certs.push(CertificateInfo {
+                                name: dir_name.to_string(),
+                                expiration,
+                                domains,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    certs
+}
+
+fn parse_cert_info(cert_path: &str) -> Option<(String, Vec<String>)> {
+    let output = std::process::Command::new("openssl")
+        .args(["x509", "-in", cert_path, "-text", "-noout"])
+        .output();
+    
+    if let Ok(out) = output {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut expiration = String::new();
+        let mut domains = Vec::new();
+        
+        let mut lines = text.lines();
+        while let Some(line) = lines.next() {
+            let line_trimmed = line.trim();
+            if line_trimmed.contains("Not After :") {
+                if let Some(pos) = line_trimmed.find("Not After :") {
+                    expiration = line_trimmed[pos + 11..].trim().to_string();
+                }
+            } else if line_trimmed.contains("Not After:") {
+                if let Some(pos) = line_trimmed.find("Not After:") {
+                    expiration = line_trimmed[pos + 10..].trim().to_string();
+                }
+            }
+            
+            if line_trimmed.contains("X509v3 Subject Alternative Name") {
+                if let Some(next_line) = lines.next() {
+                    let nl_trimmed = next_line.trim();
+                    for part in nl_trimmed.split(',') {
+                        let p = part.trim();
+                        if p.to_lowercase().starts_with("dns:") {
+                            domains.push(p[4..].trim().to_string());
+                        }
+                    }
+                }
+            }
+        }
+        
+        if domains.is_empty() {
+            for line in text.lines() {
+                let line_trimmed = line.trim();
+                if line_trimmed.starts_with("Subject:") {
+                    let subject_lower = line_trimmed.to_lowercase();
+                    if let Some(pos) = subject_lower.find("cn =") {
+                        let cn = line_trimmed[pos + 4..].split(',').next().unwrap_or("").trim().to_string();
+                        if !cn.is_empty() {
+                            domains.push(cn);
+                        }
+                    } else if let Some(pos) = subject_lower.find("cn=") {
+                        let cn = line_trimmed[pos + 3..].split(',').next().unwrap_or("").trim().to_string();
+                        if !cn.is_empty() {
+                            domains.push(cn);
+                        }
+                    }
+                }
+            }
+        }
+        
+        let expiration_cleaned = if !expiration.is_empty() {
+            let mut cleaned_date = expiration.clone();
+            while cleaned_date.contains("  ") {
+                cleaned_date = cleaned_date.replace("  ", " ");
+            }
+            if let Ok(dt) = chrono::DateTime::parse_from_str(&format!("{} +0000", cleaned_date.replace("GMT", "").replace("UTC", "").trim()), "%b %d %H:%M:%S %Y %z") {
+                dt.format("%Y-%m-%d %H:%M").to_string()
+            } else if let Ok(dt) = chrono::DateTime::parse_from_str(&format!("{} +0000", cleaned_date.replace("GMT", "").replace("UTC", "").trim()), "%b %e %H:%M:%S %Y %z") {
+                dt.format("%Y-%m-%d %H:%M").to_string()
+            } else {
+                expiration
+            }
+        } else {
+            "Unknown".to_string()
+        };
+        
+        return Some((expiration_cleaned, domains));
+    }
+    None
+}
+
+pub fn parse_cert_domains(cert_path: &str) -> Option<Vec<String>> {
+    parse_cert_info(cert_path).map(|(_, domains)| domains)
+}
+
+pub fn check_cert_in_use_by_enabled_instance(cert_domains: &[String]) -> Option<(String, String)> {
+    let registry = load_instance_registry();
+    for (id, entry) in registry {
+        if entry.enabled {
+            let inst_domains = crate::system::utils::get_instance_https_domains(&id);
+            for inst_d in &inst_domains {
+                for cert_d in cert_domains {
+                    if crate::system::utils::match_domain_pattern(inst_d, cert_d) 
+                        || crate::system::utils::match_domain_pattern(cert_d, inst_d) {
+                        return Some((entry.name.clone(), inst_d.clone()));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn delete_certificate(cert_name: &str) -> Result<(), String> {
+    crate::system::utils::validate_safe_identifier(cert_name)?;
+    let output = std::process::Command::new("certbot")
+        .args(["delete", "--cert-name", cert_name, "--non-interactive"])
+        .output();
+        
+    match output {
+        Ok(out) => {
+            if out.status.success() {
+                Ok(())
+            } else {
+                let err_msg = String::from_utf8_lossy(&out.stderr).to_string();
+                Err(format!("Certbot failed: {}", err_msg))
+            }
+        }
+        Err(e) => Err(format!("Failed to execute certbot: {}", e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_backoff_calculation_sequence() {
+        let compute_backoff = |consecutive: u32| -> u64 {
+            if consecutive >= 5 {
+                60
+            } else {
+                std::cmp::min(1u64 << consecutive.saturating_sub(1), 60)
+            }
+        };
+
+        assert_eq!(compute_backoff(1), 1);
+        assert_eq!(compute_backoff(2), 2);
+        assert_eq!(compute_backoff(3), 4);
+        assert_eq!(compute_backoff(4), 8);
+        assert_eq!(compute_backoff(5), 60);
+        assert_eq!(compute_backoff(10), 60);
+    }
+
+    #[test]
+    fn test_instance_info_serialization_with_health_and_restart() {
+        let info = InstanceInfo {
+            id: "inst-test-123".to_string(),
+            name: Some("test-api".to_string()),
+            package: Some("express-app".to_string()),
+            version: "1.0.0".to_string(),
+            status: "RUNNING".to_string(),
+            pid: Some(12345),
+            image: "aether-express-app:1.0.0".to_string(),
+            command: vec!["node".to_string(), "index.js".to_string()],
+            domains: vec!["api.example.com".to_string()],
+            ips: vec!["1.2.3.4".to_string()],
+            log_path: "/var/lib/aether/instances/inst-test-123/instance.log".to_string(),
+            sandbox_id: Some(42),
+            cpu: 0.5,
+            mem: 2.1,
+            rss: 4096000,
+            started_at: Some("2026-09-04T11:25:11Z".to_string()),
+            uptime: None,
+            vpn: None,
+            enabled: true,
+            events: None,
+            ports: None,
+            restart_count: Some(2),
+            restart_policy: Some("on-failure".to_string()),
+            consecutive_failures: Some(1),
+            backoff_until: Some(1700000060),
+            health_status: Some("HEALTHY".to_string()),
+            replicas: None,
+            replica_sandboxes: None,
+            replica_details: None,
+        };
+
+        let json = serde_json::to_string(&info).expect("Failed to serialize InstanceInfo");
+        assert!(json.contains("\"startedAt\":\"2026-09-04T11:25:11Z\""));
+        assert!(!json.contains("\"uptime\""));
+        assert!(json.contains("\"restartPolicy\":\"on-failure\""));
+        assert!(json.contains("\"healthStatus\":\"HEALTHY\""));
+        assert!(json.contains("\"consecutiveFailures\":1"));
+        assert!(json.contains("\"backoffUntil\":1700000060"));
+    }
+
+    #[test]
+    fn test_auto_heal_running_instance_sets_enabled_true() {
+        let mut entry = crate::system::registry::InstanceEntry {
+            name: "test-pod".to_string(),
+            package: "test-pkg".to_string(),
+            version: "1.0.0".to_string(),
+            enabled: false,
+            events: crate::system::registry::InstanceEvents {
+                created: "2026-09-04T10:00:00Z".to_string(),
+                updated: "2026-09-04T10:00:00Z".to_string(),
+                started: Some("2026-09-04T10:01:00Z".to_string()),
+                stopped: None,
+            },
+            sandbox: None,
+            restart_count: None,
+            last_restart_secs: None,
+            restart_policy: None,
+            consecutive_failures: None,
+            backoff_until: None,
+            health_status: None,
+            replica_health: None,
+        };
+
+        if !entry.enabled && entry.events.started.is_some() && entry.events.stopped.is_none() {
+            entry.enabled = true;
+        }
+
+        assert!(entry.enabled);
+    }
+
+    #[test]
+    fn test_replica_info_serialization_with_health_status() {
+        let rep = ReplicaInfo {
+            index: 0,
+            mode: "process".to_string(),
+            slot: Some(2),
+            ip: "10.200.2.2".to_string(),
+            port: 8080,
+            container_name: "aether-test-0".to_string(),
+            status: "RUNNING".to_string(),
+            pid: Some(1234),
+            cpu: 1.2,
+            rss: 1048576,
+            health_status: Some("HEALTHY".to_string()),
+        };
+        let json = serde_json::to_string(&rep).expect("Failed to serialize ReplicaInfo");
+        assert!(json.contains("\"healthStatus\":\"HEALTHY\""));
+        assert!(json.contains("\"containerName\":\"aether-test-0\""));
+    }
+
+    #[test]
+    fn test_certificate_renewal_due_at_twelve_hours() {
+        assert!(!certificate_renewal_due(11 * 60 * 60));
+        assert!(certificate_renewal_due(12 * 60 * 60));
+    }
+
+    #[test]
+    fn test_installer_pulls_tls_tools_and_waits_for_nginx() {
+        let installer = include_str!("../../../../dev/package-installer.sh");
+        assert!(installer.contains("podman nftables iproute2 tar gzip nginx certbot python3-certbot-nginx openssl logrotate"));
+        assert!(installer.contains("podman nftables iproute-tc tar gzip nginx certbot python3-certbot-nginx openssl logrotate"));
+        assert!(installer.contains("After=network.target nginx.service"));
+        assert!(installer.contains("Wants=nginx.service"));
+    }
+}
+
+

@@ -1,0 +1,65 @@
+# Aether Configuration Specification
+# 
+# This file lists all possible configuration settings for the Aether system.
+# Copy this file to /etc/aether/aether.yml to apply your customizations.
+
+# ==============================================================================
+# 1. Daemon Configuration
+# ==============================================================================
+
+# The container runtime tool that aether uses to run sandboxed pods.
+# Supported values:
+#   - podman (Recommended - daemonless, rootless container tool)
+#   - docker (Standard docker client daemon engine)
+# Default: podman
+runtime: podman
+
+# The address and port that the Aether Daemon API server binds to.
+# Default: 127.0.0.1:8585
+api_bind: 127.0.0.1:8585
+
+# The directory where the daemon compiles and executes sandboxed pod configuration instances,
+# containing pod.json descriptors, credentials, and console logs.
+# Default: /var/lib/aether/instances
+instances_path: /var/lib/aether/instances
+
+# The WireGuard interface on the host to route VPN traffic through.
+# Default: wg0
+# vpn_interface: wg0
+
+
+# ==============================================================================
+# 2. Resource Constraints & Limits
+# ==============================================================================
+
+# Default CPU limit for instances that do not set their own (1.0 = 1 full core).
+# Omit the key to use the built-in default of 1.0.
+# Set null to leave instances uncapped.
+cpu_limit: 1.0
+
+# Default memory limit for instances that do not set their own.
+# Omit the key to use the built-in default of 512m.
+# Set null to leave instances uncapped.
+memory_limit: 512m
+
+
+# ==============================================================================
+# 3. Scope-Specific Private NPM Registries (npm)
+# ==============================================================================
+
+# Configure private registries (URLs, auth tokens) and map organization scopes to them.
+# The daemon uses these credentials when performing sandbox actions or dependency lookups.
+#
+# npm:
+#   registries:
+#     github:
+#       url: "https://npm.pkg.github.com"
+#       token: "ghp_1234567890abcdef"
+#     npmjs:
+#       url: "https://registry.npmjs.org"
+#       token: "npm_token_abcdef123456"
+#
+#   organizations:
+#     default: "npmjs"
+#     "@my-org": "github"
+#     "@ramp-global": "github"

@@ -1,0 +1,1072 @@
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use sysinfo::System;
+use aether_common::system;
+use crate::state::{
+    DaemonEvent, DaemonState, UsageSample, any_instance_updating, broadcast_event,
+    compute_packages_from_instances, is_instance_updating, read_state, sync_instance_state,
+    write_state,
+};
+
+pub async fn handle_fast_crash_event(inst_id: &str, state: &Arc<RwLock<DaemonState>>) {
+    // If this specific instance is updating, ignore crash restart (rollout manages container lifecycle)
+    if is_instance_updating(state, inst_id) {
+        return;
+    }
+
+    {
+        let mut s = write_state(state);
+        if s.restarting_instances.contains(inst_id) {
+            println!(
+                "[CRASH MONITOR] Ignoring container exit for '{}' during intentional restart.",
+                inst_id
+            );
+            return;
+        }
+        let now = std::time::Instant::now();
+        if let Some(last) = s.last_crash_restart.get(inst_id) {
+            if *last > now || now.duration_since(*last) < Duration::from_millis(2000) {
+                return;
+            }
+        }
+        s.last_crash_restart.insert(inst_id.to_string(), now);
+    }
+
+    let mut reg = system::load_instance_registry();
+    let entry = match reg.get_mut(inst_id) {
+        Some(e) => e,
+        None => return,
+    };
+
+    if !entry.enabled || entry.events.stopped.is_some() {
+        return;
+    }
+
+    let policy = entry.restart_policy.as_deref().unwrap_or("on-failure");
+    if policy == "no" || policy == "never" {
+        return;
+    }
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    let backoff_until = entry.backoff_until.unwrap_or(0);
+    if now_secs < backoff_until {
+        println!(
+            "[CRASH RESTART] Pod '{}' died but backoff is active until {}s (remaining: {}s).",
+            inst_id,
+            backoff_until,
+            backoff_until.saturating_sub(now_secs)
+        );
+        return;
+    }
+
+    let mut still_running = false;
+    for _ in 0..6 {
+        let procs = system::metrics::find_instance_processes_fast();
+        still_running = procs.iter().any(|p| {
+            system::container::matches_instance_process(&p.command, inst_id, None)
+        });
+        if !still_running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    if still_running {
+        println!(
+            "[CRASH MONITOR] Container exited for '{}', but other instance processes are still active. Ignoring.",
+            inst_id
+        );
+        return;
+    }
+
+    let consecutive = entry.consecutive_failures.unwrap_or(0) + 1;
+    let restart_count = entry.restart_count.unwrap_or(0) + 1;
+
+    let backoff_secs = if consecutive >= 5 {
+        entry.health_status = Some("CRASH_LOOP_BACKOFF".to_string());
+        broadcast_event(
+            state,
+            DaemonEvent::InstanceHealthChanged {
+                id: inst_id.to_string(),
+                health_status: "CRASH_LOOP_BACKOFF".to_string(),
+                message: Some("Reached 5 rapid failures".to_string()),
+            },
+        );
+        println!(
+            "[CRASH RESTART] Pod '{}' reached 5 rapid failures. Entering CRASH_LOOP_BACKOFF (60s delay).",
+            inst_id
+        );
+        60
+    } else {
+        std::cmp::min(1u64 << consecutive.saturating_sub(1), 60)
+    };
+
+    let image = format!(
+        "aether-{}:{}",
+        system::sanitize_image_name(&entry.package),
+        entry.version
+    );
+    let cmd_parts: Vec<String> = entry
+        .sandbox
+        .as_ref()
+        .map(|s| {
+            if s.command.is_empty() {
+                vec!["bash".to_string()]
+            } else {
+                s.command.clone()
+            }
+        })
+        .unwrap_or_else(|| vec!["bash".to_string()]);
+
+    println!(
+        "[CRASH RESTART] Pod '{}' died. Instant fast-path restarting #{} (failures: {}) with {}s backoff...",
+        inst_id, restart_count, consecutive, backoff_secs
+    );
+    broadcast_event(
+        state,
+        DaemonEvent::InstanceStatusChanged {
+            id: inst_id.to_string(),
+            status: "RESTARTING".to_string(),
+            pid: None,
+            started_at: None,
+            uptime: None,
+        },
+    );
+
+    let inst_id_owned = inst_id.to_string();
+    let restarted = tokio::task::spawn_blocking(move || {
+        system::restart_pod_on_crash(
+            &inst_id_owned,
+            &image,
+            &cmd_parts,
+            consecutive,
+            restart_count,
+            backoff_secs,
+        )
+    })
+    .await
+    .unwrap_or(false);
+
+    if restarted {
+        sync_instance_state(state).await;
+    }
+}
+
+pub fn start_container_event_monitor(state: Arc<RwLock<DaemonState>>) {
+    tokio::spawn(async move {
+        loop {
+            let config = system::load_daemon_config();
+            let runtime = if config.runtime == "docker" {
+                "docker"
+            } else {
+                "podman"
+            };
+
+            let mut cmd = tokio::process::Command::new(runtime);
+            cmd.args([
+                "events",
+                "--filter",
+                "type=container",
+                "--filter",
+                "event=died",
+                "--filter",
+                "event=die",
+                "--format",
+                "{{json .}}",
+            ]);
+            cmd.stdout(std::process::Stdio::piped());
+            cmd.stderr(std::process::Stdio::null());
+            cmd.kill_on_drop(true);
+
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!(
+                        "[EVENTS] Failed to spawn container event listener ({}): {}. Retrying in 3s...",
+                        runtime, e
+                    );
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    continue;
+                }
+            };
+
+            let stdout = match child.stdout.take() {
+                Some(s) => s,
+                None => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    continue;
+                }
+            };
+
+            use tokio::io::AsyncBufReadExt;
+            let reader = tokio::io::BufReader::new(stdout);
+            let mut lines = reader.lines();
+
+            println!("[EVENTS] Container event stream active ({})", runtime);
+
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    let name = val
+                        .get("Name")
+                        .and_then(|n| n.as_str())
+                        .or_else(|| {
+                            val.get("Actor")
+                                .and_then(|a| a.get("Attributes"))
+                                .and_then(|attr| attr.get("name"))
+                                .and_then(|n| n.as_str())
+                        });
+
+                    if let Some(raw_name) = name {
+                        if let Some((inst_id, _suffix)) =
+                            system::container::extract_instance_id_from_container_name(raw_name)
+                        {
+                            let status = val
+                                .get("Status")
+                                .and_then(|s| s.as_str())
+                                .or_else(|| val.get("Action").and_then(|a| a.as_str()))
+                                .unwrap_or("");
+
+                            if status == "died" || status == "die" {
+                                handle_fast_crash_event(&inst_id, &state).await;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+
+            eprintln!("[EVENTS] Event stream closed. Reconnecting in 2s...");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+pub fn start_kmsg_egress_listener(instances_path: std::path::PathBuf) {
+    tokio::task::spawn_blocking(move || {
+        use std::fs::File;
+        use std::io::{BufRead, Seek, SeekFrom, Write};
+
+        let mut file = match File::open("/dev/kmsg") {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!(
+                    "[Egress Monitor] Cannot open /dev/kmsg: {}. Direct IP logging from kernel will be disabled.",
+                    e
+                );
+                return;
+            }
+        };
+
+        let _ = file.seek(SeekFrom::End(0));
+        let reader = std::io::BufReader::new(file);
+
+        for line_res in reader.lines() {
+            let line = match line_res {
+                Ok(l) => l,
+                Err(_) => continue,
+            };
+
+            if let Some(ev) = system::parse_kernel_egress_log(&line) {
+                if system::validate_safe_identifier(&ev.instance_id).is_err() {
+                    continue;
+                }
+                let inst_egress_log = instances_path.join(&ev.instance_id).join("egress.log");
+                let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                let entry_line = ev.to_egress_log_line(&ts);
+
+                if let Ok(mut out_f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .append(true)
+                    .open(&inst_egress_log)
+                {
+                    let _ = writeln!(out_f, "{}", entry_line);
+                }
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn start_kmsg_egress_listener(_instances_path: std::path::PathBuf) {}
+
+pub fn start_background_monitor(
+    state_clone: Arc<RwLock<DaemonState>>,
+    hostname_for_loop: String,
+    os_name_for_loop: String,
+    os_version_for_loop: String,
+    has_podman: bool,
+    has_docker: bool,
+) {
+    tokio::spawn(async move {
+        let mut sys = System::new();
+        let mut iter_count: u32 = 0;
+        let mut service_tick: u32 = 0;
+        let mut conn_tick: u32 = 0;
+        let mut disk_tick: u32 = 0;
+        let mut restart_tick: u32 = 0;
+        let mut health_check_tick: u32 = 0;
+        let mut last_tls_renewal = std::time::Instant::now();
+        let mut log_rotation_tick: u32 = 0;
+        let mut cert_tick: u32 = 0;
+        let mut cached_services: Vec<system::ServiceInfo> = Vec::new();
+        let mut cached_disks: Vec<system::DiskInfo> = Vec::new();
+        let mut cached_certs: Vec<system::CertificateInfo> = Vec::new();
+        let health_agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(2))
+            .build();
+        let mut previous_instance_statuses: HashMap<String, (String, Option<u32>)> = HashMap::new();
+        let mut missed_ticks: HashMap<String, u32> = HashMap::new();
+        let mut metrics_tick: u32 = 0;
+
+        loop {
+            // Reap only explicitly tracked detached sandbox PIDs (R18)
+            system::reap_tracked_sandbox_pids();
+
+            iter_count += 1;
+            if iter_count >= 120 {
+                drop(sys);
+                sys = System::new();
+                iter_count = 0;
+            }
+
+            sys.refresh_cpu_usage();
+            sys.refresh_memory();
+
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let last_active = {
+                let s = read_state(&state_clone);
+                s.last_client_active
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            };
+            let client_attached = now_secs.saturating_sub(last_active) <= 10;
+            let is_any_updating = any_instance_updating(&state_clone);
+            let client_wants_services = {
+                let s = read_state(&state_clone);
+                s.client_wants_services
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            };
+            let client_wants_processes = {
+                let s = read_state(&state_clone);
+                s.client_wants_processes
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            };
+
+            let last_processes = if client_attached && client_wants_processes {
+                sys.refresh_processes();
+                let list = system::get_process_list(&mut sys);
+                Arc::new(list)
+            } else {
+                let fast_procs = system::find_instance_processes_fast();
+                let cores = sys.cpus().len() as f64;
+                let cpu_divisor = if cores > 0.0 { cores } else { 1.0 };
+                let total_mem = sys.total_memory();
+                let mut procs = Vec::with_capacity(fast_procs.len());
+                for mut p in fast_procs {
+                    let pid_val = sysinfo::Pid::from_u32(p.pid);
+                    if sys.refresh_process(pid_val) {
+                        if let Some(sp) = sys.process(pid_val) {
+                            p.cpu = sp.cpu_usage() as f64 / cpu_divisor;
+                            p.mem = if total_mem > 0 {
+                                (sp.memory() as f64 / total_mem as f64) * 100.0
+                            } else {
+                                0.0
+                            };
+                            p.rss = sp.memory() / 1024;
+                            p.started_at =
+                                chrono::DateTime::from_timestamp(sp.start_time() as i64, 0)
+                                    .map(|dt| dt.to_rfc3339());
+                            p.uptime = None;
+                        }
+                    }
+                    procs.push(p);
+                }
+                Arc::new(procs)
+            };
+
+            let cpu_percentages: Vec<f64> =
+                sys.cpus().iter().map(|c| c.cpu_usage() as f64).collect();
+            let memory_stats = system::get_memory_stats(&sys);
+            let instances = system::list_instances(&last_processes).await;
+
+            for inst in &instances {
+                let current = (inst.status.clone(), inst.pid);
+                if let Some(prev) = previous_instance_statuses.get(&inst.id) {
+                    if *prev != current {
+                        broadcast_event(
+                            &state_clone,
+                            DaemonEvent::InstanceStatusChanged {
+                                id: inst.id.clone(),
+                                status: inst.status.clone(),
+                                pid: inst.pid,
+                                started_at: inst.started_at.clone(),
+                                uptime: inst.uptime,
+                            },
+                        );
+                    }
+                }
+                previous_instance_statuses.insert(inst.id.clone(), current);
+            }
+            previous_instance_statuses.retain(|id, _| instances.iter().any(|i| i.id == *id));
+
+            metrics_tick += 1;
+            if metrics_tick >= 2 {
+                metrics_tick = 0;
+                broadcast_event(
+                    &state_clone,
+                    DaemonEvent::SystemMetricsTick {
+                        cpu_percentages: cpu_percentages.clone(),
+                        ram_used: memory_stats.used,
+                        ram_total: memory_stats.total,
+                    },
+                );
+            }
+
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let cutoff = now.saturating_sub(15 * 60 * 1000);
+
+            let load = System::load_average();
+            let load_average = vec![load.one, load.five, load.fifteen];
+            let uptime = System::uptime();
+
+            let disk_threshold = if client_attached { 15 } else { 300 };
+            disk_tick += 1;
+            if disk_tick >= disk_threshold {
+                cached_disks = tokio::task::spawn_blocking(system::get_disk_list)
+                    .await
+                    .unwrap_or_default();
+                disk_tick = 0;
+            }
+
+            let should_watch_services = is_any_updating || (client_attached && client_wants_services);
+            if should_watch_services {
+                let service_threshold = if client_attached { 10 } else { 300 };
+                service_tick += 1;
+                if service_tick >= service_threshold || cached_services.is_empty() {
+                    cached_services = system::get_systemctl_services(&sys);
+                    service_tick = 0;
+                }
+            } else {
+                service_tick = 0;
+            }
+
+            conn_tick += 1;
+            let mut all_instance_conns = HashMap::new();
+            if conn_tick >= 3 {
+                conn_tick = 0;
+                for instance in &instances {
+                    if let Some(instance_pid) = instance.pid {
+                        if instance.status == "RUNNING" {
+                            let current_conns =
+                                system::get_pod_connections(instance_pid, &last_processes).await;
+                            all_instance_conns.insert(instance.id.clone(), current_conns);
+                        }
+                    }
+                }
+            }
+
+            cert_tick += 1;
+            if cert_tick >= 5 || cached_certs.is_empty() {
+                cert_tick = 0;
+                cached_certs = tokio::task::spawn_blocking(system::list_certificates)
+                    .await
+                    .unwrap_or_default();
+            }
+
+            // 1. Periodic Reconciliation Safety Net (every 3 seconds)
+            restart_tick += 1;
+            if restart_tick >= 3 {
+                restart_tick = 0;
+                let mut reg = system::load_instance_registry();
+                let mut reg_changed = false;
+
+                for (inst_id, entry) in reg.iter_mut() {
+                    // Per-instance update check (R20)
+                    if is_instance_updating(&state_clone, inst_id) {
+                        continue;
+                    }
+
+                    if entry.enabled && entry.events.started.is_some() && entry.events.stopped.is_none()
+                    {
+                        let policy = entry.restart_policy.as_deref().unwrap_or("on-failure");
+                        if policy == "no" || policy == "never" {
+                            continue;
+                        }
+                        let is_running = instances
+                            .iter()
+                            .any(|i| i.id == *inst_id && i.status == "RUNNING");
+                        let sandbox_alive = is_running
+                            || last_processes.iter().any(|p| {
+                                system::container::matches_instance_process(
+                                    &p.command, inst_id, None,
+                                )
+                            });
+
+                        if sandbox_alive || system::container::is_container_running(inst_id) {
+                            missed_ticks.remove(inst_id);
+                            let last_restart = entry.last_restart_secs.unwrap_or(0);
+                            if entry.consecutive_failures.unwrap_or(0) > 0
+                                && last_restart > 0
+                                && now_secs.saturating_sub(last_restart) > 300
+                            {
+                                entry.consecutive_failures = Some(0);
+                                reg_changed = true;
+                            }
+                            continue;
+                        }
+
+                        let is_restarting = {
+                            let s = read_state(&state_clone);
+                            s.restarting_instances.contains(inst_id)
+                        };
+                        if is_restarting {
+                            continue;
+                        }
+
+                        let missed = missed_ticks.entry(inst_id.clone()).or_insert(0);
+                        *missed += 1;
+                        if *missed < 2 {
+                            continue;
+                        }
+
+                        let consecutive = entry.consecutive_failures.unwrap_or(0);
+                        let backoff_until = entry.backoff_until.unwrap_or(0);
+
+                        if now_secs >= backoff_until {
+                            let next_consecutive = consecutive + 1;
+                            let next_restart_count = entry.restart_count.unwrap_or(0) + 1;
+
+                            let backoff_secs = if next_consecutive >= 5 {
+                                entry.health_status = Some("CRASH_LOOP_BACKOFF".to_string());
+                                broadcast_event(
+                                    &state_clone,
+                                    DaemonEvent::InstanceHealthChanged {
+                                        id: inst_id.clone(),
+                                        health_status: "CRASH_LOOP_BACKOFF".to_string(),
+                                        message: Some("Reached 5 rapid failures".to_string()),
+                                    },
+                                );
+                                println!(
+                                    "[CRASH RESTART] Pod '{}' reached 5 rapid failures. Entering CRASH_LOOP_BACKOFF (60s delay).",
+                                    inst_id
+                                );
+                                60
+                            } else {
+                                std::cmp::min(1u64 << next_consecutive.saturating_sub(1), 60)
+                            };
+
+                            missed_ticks.remove(inst_id);
+
+                            let image = format!(
+                                "aether-{}:{}",
+                                system::sanitize_image_name(&entry.package),
+                                entry.version
+                            );
+                            let cmd_parts: Vec<String> = entry
+                                .sandbox
+                                .as_ref()
+                                .map(|s| {
+                                    if s.command.is_empty() {
+                                        vec!["bash".to_string()]
+                                    } else {
+                                        s.command.clone()
+                                    }
+                                })
+                                .unwrap_or_else(|| vec!["bash".to_string()]);
+
+                            println!(
+                                "[CRASH RESTART] Pod '{}' missed in events. Reconciler fallback restarting #{} (failures: {}) with {}s backoff...",
+                                inst_id, next_restart_count, next_consecutive, backoff_secs
+                            );
+                            broadcast_event(
+                                &state_clone,
+                                DaemonEvent::InstanceStatusChanged {
+                                    id: inst_id.clone(),
+                                    status: "RESTARTING".to_string(),
+                                    pid: None,
+                                    started_at: None,
+                                    uptime: None,
+                                },
+                            );
+                            let inst_id_owned = inst_id.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                system::restart_pod_on_crash(
+                                    &inst_id_owned,
+                                    &image,
+                                    &cmd_parts,
+                                    next_consecutive,
+                                    next_restart_count,
+                                    backoff_secs,
+                                )
+                            })
+                            .await;
+                        }
+                    }
+                }
+
+                if reg_changed {
+                    system::save_instance_registry(&reg);
+                }
+            }
+
+            // 2. Health Check Engine (every 3 seconds)
+            health_check_tick += 1;
+            if health_check_tick >= 3 {
+                health_check_tick = 0;
+                let mut reg = system::load_instance_registry();
+                let mut reg_changed = false;
+                let mut nginx_sync_ids: Vec<String> = Vec::new();
+
+                for (inst_id, entry) in reg.iter_mut() {
+                    if entry.enabled && entry.events.started.is_some() && entry.events.stopped.is_none()
+                    {
+                        if let Some(ref sb) = entry.sandbox {
+                            if let Some(ref hc) = sb.health_check {
+                                let base_port = hc
+                                    .port
+                                    .or_else(|| {
+                                        sb.ports.keys().next().and_then(|k| k.parse::<u16>().ok())
+                                    })
+                                    .unwrap_or(80);
+                                let timeout = std::cmp::max(hc.timeout_seconds, 1) as u64;
+                                let expected_status = hc.expected_status;
+                                let (_, container_ip) = system::get_sandbox_ips(sb.id);
+
+                                let replica_targets: Vec<(usize, String)> =
+                                    if let Some(ref rep) = sb.replicas {
+                                        let count = std::cmp::max(rep.count, 1) as usize;
+                                        let step = rep.port_step;
+                                        if count > 1 && rep.mode == "pod" {
+                                            (0..count)
+                                                .map(|idx| {
+                                                    let s_id = sb
+                                                        .replica_sandboxes
+                                                        .as_ref()
+                                                        .and_then(|sbxs| sbxs.get(idx).copied())
+                                                        .unwrap_or(sb.id + idx as u32);
+                                                    let (_, pod_ip) = system::get_sandbox_ips(s_id);
+                                                    let port = base_port + (idx as u16 * step);
+                                                    (idx, format!("http://{}:{}{}", pod_ip, port, hc.path))
+                                                })
+                                                .collect()
+                                        } else if count > 1 && rep.mode == "process" {
+                                            (0..count)
+                                                .map(|idx| {
+                                                    let port = base_port + (idx as u16 * step);
+                                                    (
+                                                        idx,
+                                                        format!(
+                                                            "http://{}:{}{}",
+                                                            container_ip, port, hc.path
+                                                        ),
+                                                    )
+                                                })
+                                                .collect()
+                                        } else {
+                                            vec![(
+                                                0,
+                                                format!(
+                                                    "http://{}:{}{}",
+                                                    container_ip, base_port, hc.path
+                                                ),
+                                            )]
+                                        }
+                                    } else {
+                                        vec![(
+                                            0,
+                                            format!(
+                                                "http://{}:{}{}",
+                                                container_ip, base_port, hc.path
+                                            ),
+                                        )]
+                                    };
+
+                                let probe_agent = health_agent.clone();
+                                let probe_results: Vec<(usize, bool)> =
+                                    tokio::task::spawn_blocking(move || {
+                                        replica_targets
+                                            .into_iter()
+                                            .map(|(idx, url)| {
+                                                let status = probe_agent
+                                                    .get(&url)
+                                                    .timeout(Duration::from_secs(timeout))
+                                                    .call()
+                                                    .map(|res| res.status())
+                                                    .unwrap_or(0);
+                                                (idx, status == expected_status)
+                                            })
+                                            .collect()
+                                    })
+                                    .await
+                                    .unwrap_or_default();
+
+                                let total_reps = probe_results.len();
+                                let healthy_reps =
+                                    probe_results.iter().filter(|(_, ok)| *ok).count();
+
+                                let mut rep_map = entry.replica_health.clone().unwrap_or_default();
+                                let mut rep_health_changed = false;
+                                for (idx, ok) in &probe_results {
+                                    let status_str = if *ok { "HEALTHY" } else { "UNHEALTHY" };
+                                    let old =
+                                        rep_map.insert(idx.to_string(), status_str.to_string());
+                                    if old.as_deref() != Some(status_str) {
+                                        rep_health_changed = true;
+                                    }
+                                }
+                                entry.replica_health = Some(rep_map);
+
+                                let new_status = if total_reps == 0 {
+                                    "UNHEALTHY".to_string()
+                                } else if healthy_reps == total_reps {
+                                    "HEALTHY".to_string()
+                                } else if healthy_reps > 0 {
+                                    format!("DEGRADED ({}/{})", healthy_reps, total_reps)
+                                } else {
+                                    "UNHEALTHY".to_string()
+                                };
+
+                                if entry.health_status.as_deref() != Some(&new_status)
+                                    || rep_health_changed
+                                {
+                                    if entry.health_status.as_deref() != Some(&new_status) {
+                                        entry.health_status = Some(new_status.clone());
+                                        broadcast_event(
+                                            &state_clone,
+                                            DaemonEvent::InstanceHealthChanged {
+                                                id: inst_id.clone(),
+                                                health_status: new_status,
+                                                message: None,
+                                            },
+                                        );
+                                    }
+                                    if rep_health_changed {
+                                        nginx_sync_ids.push(inst_id.clone());
+                                    }
+                                    reg_changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if reg_changed {
+                    system::save_instance_registry(&reg);
+                }
+                for inst_id in nginx_sync_ids {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        system::sync_nginx_upstream_health(&inst_id);
+                    })
+                    .await;
+                }
+            }
+
+            // 3. Periodic TLS Certificate Renewal Check
+            if system::certificate_renewal_due(last_tls_renewal.elapsed().as_secs()) {
+                last_tls_renewal = std::time::Instant::now();
+                tokio::task::spawn_blocking(|| {
+                    let _ = system::renew_certificates_and_reload();
+                });
+            }
+
+            // 4. Log Rotation Check (every 60 seconds)
+            log_rotation_tick += 1;
+            if log_rotation_tick >= 60 {
+                log_rotation_tick = 0;
+                let max_log_bytes = 20 * 1024 * 1024;
+                let max_log_files = 5;
+
+                tokio::task::spawn_blocking(move || {
+                    let daemon_log = std::path::Path::new("/var/log/aether/daemon.log");
+                    let _ = system::rotate_log_if_needed(daemon_log, max_log_bytes, max_log_files);
+
+                    let log_dir = std::path::Path::new("/var/log/aether");
+                    if let Ok(entries) = std::fs::read_dir(log_dir) {
+                        for entry in entries.flatten() {
+                            let path = entry.path();
+                            if path.extension().and_then(|e| e.to_str()) == Some("log") {
+                                let _ = system::rotate_log_if_needed(
+                                    &path,
+                                    max_log_bytes,
+                                    max_log_files,
+                                );
+                            }
+                        }
+                    }
+
+                    let inst_dir = system::get_instances_path();
+                    if let Ok(entries) = std::fs::read_dir(inst_dir) {
+                        for entry in entries.flatten() {
+                            let p = entry.path();
+                            if p.is_dir() {
+                                let _ = system::rotate_log_if_needed(
+                                    &p.join("instance.log"),
+                                    max_log_bytes,
+                                    max_log_files,
+                                );
+                                let _ = system::rotate_log_if_needed(
+                                    &p.join("aether.log"),
+                                    max_log_bytes,
+                                    max_log_files,
+                                );
+                                let _ = system::rotate_log_if_needed(
+                                    &p.join("egress.log"),
+                                    max_log_bytes,
+                                    max_log_files,
+                                );
+                            }
+                        }
+                    }
+                });
+            }
+
+            let config_for_loop = system::load_daemon_config();
+
+            {
+                let mut state_write = write_state(&state_clone);
+
+                for instance in &instances {
+                    let history = state_write
+                        .instance_history
+                        .entry(instance.id.clone())
+                        .or_default();
+
+                    history.push(UsageSample {
+                        timestamp: now,
+                        cpu: instance.cpu,
+                        rss: instance.rss,
+                    });
+
+                    history.retain(|s| s.timestamp >= cutoff);
+                    if history.len() > 100 {
+                        let drain_count = history.len() - 100;
+                        history.drain(..drain_count);
+                    }
+
+                    if instance.status == "RUNNING" && instance.pid.is_some() {
+                        if let Some(fresh_conns) = all_instance_conns.remove(&instance.id) {
+                            let prev_conns = state_write
+                                .previous_connections
+                                .get(&instance.id)
+                                .cloned()
+                                .unwrap_or_default();
+
+                            let match_conn =
+                                |a: &system::ConnectionInfo, b: &system::ConnectionInfo| {
+                                    a.protocol == b.protocol
+                                        && a.local == b.local
+                                        && a.remote == b.remote
+                                };
+
+                            let started: Vec<system::ConnectionInfo> = fresh_conns
+                                .iter()
+                                .filter(|c| !prev_conns.iter().any(|p| match_conn(c, p)))
+                                .cloned()
+                                .collect();
+
+                            let stopped: Vec<system::ConnectionInfo> = prev_conns
+                                .iter()
+                                .filter(|p| !fresh_conns.iter().any(|c| match_conn(c, p)))
+                                .cloned()
+                                .collect();
+
+                            if !started.is_empty() || !stopped.is_empty() {
+                                let history_log = state_write
+                                    .instance_network_history
+                                    .entry(instance.id.clone())
+                                    .or_default();
+                                let seconds = (SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_secs()
+                                    % 86400) as u32;
+                                let hours = seconds / 3600;
+                                let minutes = (seconds % 3600) / 60;
+                                let secs = seconds % 60;
+                                let time_str = format!("{:02}:{:02}:{:02}", hours, minutes, secs);
+
+                                for c in started {
+                                    let detail = if !c.remote.is_empty() && c.remote != "N/A" {
+                                        format!("{}->{}", c.local, c.remote)
+                                    } else {
+                                        format!("{} (LISTEN)", c.local)
+                                    };
+                                    history_log.push(format!(
+                                        "[{}] \x1b[32mSTARTED\x1b[0m: {} {}",
+                                        time_str,
+                                        c.protocol.to_uppercase(),
+                                        detail
+                                    ));
+                                }
+
+                                for c in stopped {
+                                    let detail = if !c.remote.is_empty() && c.remote != "N/A" {
+                                        format!("{}->{}", c.local, c.remote)
+                                    } else {
+                                        format!("{} (LISTEN)", c.local)
+                                    };
+                                    history_log.push(format!(
+                                        "[{}] \x1b[31mSTOPPED\x1b[0m: {} {}",
+                                        time_str,
+                                        c.protocol.to_uppercase(),
+                                        detail
+                                    ));
+                                }
+
+                                if history_log.len() > 100 {
+                                    let drain_count = history_log.len() - 100;
+                                    history_log.drain(..drain_count);
+                                }
+                            }
+
+                            state_write
+                                .previous_connections
+                                .insert(instance.id.clone(), fresh_conns);
+                        }
+                    } else {
+                        state_write.previous_connections.remove(&instance.id);
+                    }
+                }
+                let active_ids: std::collections::HashSet<String> =
+                    instances.iter().map(|i| i.id.clone()).collect();
+                state_write
+                    .instance_history
+                    .retain(|id, _| active_ids.contains(id));
+                state_write
+                    .instance_network_history
+                    .retain(|id, _| active_ids.contains(id));
+                state_write
+                    .previous_connections
+                    .retain(|id, _| active_ids.contains(id));
+
+                let packages = compute_packages_from_instances(&instances);
+
+                let mut snapshot = serde_json::Map::new();
+                snapshot.insert(
+                    "hostname".into(),
+                    serde_json::Value::String(hostname_for_loop.clone()),
+                );
+                snapshot.insert(
+                    "osName".into(),
+                    serde_json::Value::String(os_name_for_loop.clone()),
+                );
+                snapshot.insert(
+                    "osVersion".into(),
+                    serde_json::Value::String(os_version_for_loop.clone()),
+                );
+                snapshot.insert("hasPodman".into(), serde_json::Value::Bool(has_podman));
+                snapshot.insert("hasDocker".into(), serde_json::Value::Bool(has_docker));
+                snapshot.insert(
+                    "configuredRuntime".into(),
+                    serde_json::to_value(&config_for_loop.runtime).unwrap_or_default(),
+                );
+                snapshot.insert(
+                    "apiBind".into(),
+                    serde_json::to_value(&config_for_loop.api_bind).unwrap_or_default(),
+                );
+                snapshot.insert(
+                    "instancesPath".into(),
+                    serde_json::to_value(&config_for_loop.instances_path).unwrap_or_default(),
+                );
+                snapshot.insert(
+                    "cpuLimit".into(),
+                    serde_json::to_value(&config_for_loop.cpu_limit).unwrap_or_default(),
+                );
+                snapshot.insert(
+                    "memoryLimit".into(),
+                    serde_json::to_value(&config_for_loop.memory_limit).unwrap_or_default(),
+                );
+                snapshot.insert(
+                    "npm".into(),
+                    serde_json::to_value(&config_for_loop.npm).unwrap_or_default(),
+                );
+                snapshot.insert(
+                    "cpuPercentages".into(),
+                    serde_json::to_value(&cpu_percentages).unwrap_or_default(),
+                );
+                snapshot.insert(
+                    "memoryStats".into(),
+                    serde_json::to_value(&memory_stats).unwrap_or_default(),
+                );
+                let procs_to_serialize = if client_wants_processes {
+                    &*last_processes
+                } else {
+                    &[] as &[system::ProcessInfo]
+                };
+                snapshot.insert(
+                    "processes".into(),
+                    serde_json::to_value(procs_to_serialize).unwrap_or_default(),
+                );
+                snapshot.insert(
+                    "instances".into(),
+                    serde_json::to_value(&instances).unwrap_or_default(),
+                );
+                snapshot.insert(
+                    "services".into(),
+                    serde_json::to_value(&cached_services).unwrap_or_default(),
+                );
+                snapshot.insert(
+                    "disks".into(),
+                    serde_json::to_value(&cached_disks).unwrap_or_default(),
+                );
+                snapshot.insert(
+                    "loadAverage".into(),
+                    serde_json::to_value(&load_average).unwrap_or_default(),
+                );
+                let host_boot_time =
+                    chrono::Utc::now() - chrono::Duration::seconds(uptime as i64);
+                let host_started_at = host_boot_time.to_rfc3339();
+                snapshot.insert(
+                    "startedAt".into(),
+                    serde_json::to_value(&host_started_at).unwrap_or_default(),
+                );
+                snapshot.insert(
+                    "packages".into(),
+                    serde_json::to_value(&packages).unwrap_or_default(),
+                );
+                snapshot.insert(
+                    "certificates".into(),
+                    serde_json::to_value(&cached_certs).unwrap_or_default(),
+                );
+                snapshot.insert(
+                    "selectedConnections".into(),
+                    serde_json::Value::Array(vec![]),
+                );
+                snapshot.insert("instanceLogLines".into(), serde_json::Value::Array(vec![]));
+                snapshot.insert("aetherLogLines".into(), serde_json::Value::Array(vec![]));
+                snapshot.insert("instanceHistory".into(), serde_json::Value::Array(vec![]));
+                snapshot.insert(
+                    "instanceNetworkHistory".into(),
+                    serde_json::Value::Array(vec![]),
+                );
+
+                state_write.instances = Arc::new(instances);
+                state_write.cached_snapshot = Arc::new(snapshot);
+            }
+
+            let sleep_ms = if client_attached { 1000 } else { 2500 };
+            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+        }
+    });
+}

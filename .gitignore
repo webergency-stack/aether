@@ -1,0 +1,9 @@
+target/
+**/*.rs.bk
+*.swp
+.DS_Store
+.env
+.npmrc
+release/aether-daemon
+release/aether-sandbox
+release/aether-bundler

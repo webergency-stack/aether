@@ -1,0 +1,1038 @@
+use std::fs;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use axum::extract::{Query, State};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::IntoResponse;
+use axum::Json;
+use serde::{Deserialize, Serialize};
+use sysinfo::System;
+use tokio_stream::StreamExt;
+use aether_common::{npm, system};
+use crate::auth::Caller;
+use crate::procfs::validate_allowed_service;
+use crate::state::{ActionResponse, DaemonEvent, DaemonState, UsageSample, broadcast_event, read_state};
+
+#[derive(Deserialize)]
+pub struct StateQuery {
+    #[serde(rename = "viewMode")]
+    pub view_mode: Option<String>,
+    #[serde(rename = "selectedInstance")]
+    pub selected_instance: Option<String>,
+    #[serde(rename = "selectedPid")]
+    pub selected_pid: Option<u32>,
+    #[serde(rename = "selectedService")]
+    pub selected_service: Option<String>,
+    #[serde(rename = "logLinesCount")]
+    pub log_lines_count: Option<usize>,
+}
+
+pub(crate) fn matches_replica_filter(line: &str, replica_idx: usize) -> bool {
+    let w_tag = format!("[Worker {}]", replica_idx);
+    let r_tag = format!("[Replica {}]", replica_idx);
+    line.contains(&w_tag) || line.contains(&r_tag)
+}
+
+pub(crate) fn read_last_lines(path: &Path, num_lines: usize) -> std::io::Result<Vec<String>> {
+    read_last_lines_filtered(path, num_lines, None)
+}
+
+pub(crate) fn read_last_lines_filtered(
+    path: &Path,
+    num_lines: usize,
+    replica: Option<usize>,
+) -> std::io::Result<Vec<String>> {
+    let mut file = fs::File::open(path)?;
+    let file_size = file.metadata()?.len();
+    if file_size == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut buffer = Vec::new();
+    let mut pos = file_size;
+    let mut newlines = 0;
+    let chunk_size = 4096;
+    let mut current_chunk = vec![0; chunk_size];
+
+    let max_buffer = if replica.is_some() {
+        2 * 1024 * 1024
+    } else {
+        512 * 1024
+    };
+    let line_budget = if replica.is_some() {
+        num_lines * 10
+    } else {
+        num_lines
+    };
+
+    loop {
+        let read_size = if pos < chunk_size as u64 {
+            pos as usize
+        } else {
+            chunk_size
+        };
+
+        pos -= read_size as u64;
+        file.seek(SeekFrom::Start(pos))?;
+        file.read_exact(&mut current_chunk[..read_size])?;
+
+        for i in (0..read_size).rev() {
+            let b = current_chunk[i];
+            buffer.push(b);
+            if b == b'\n' {
+                newlines += 1;
+                if newlines > line_budget {
+                    buffer.pop();
+                    break;
+                }
+            }
+        }
+
+        if newlines > line_budget || pos == 0 || buffer.len() >= max_buffer {
+            break;
+        }
+    }
+
+    buffer.reverse();
+    let content = String::from_utf8_lossy(&buffer);
+    let mut lines: Vec<String> = content
+        .lines()
+        .filter(|line| {
+            if let Some(r_idx) = replica {
+                matches_replica_filter(line, r_idx)
+            } else {
+                true
+            }
+        })
+        .map(|s| s.to_string())
+        .collect();
+
+    if lines.len() > num_lines {
+        let start = lines.len() - num_lines;
+        lines = lines[start..].to_vec();
+    }
+    Ok(lines)
+}
+
+pub(crate) async fn create_log_stream(
+    log_path: std::path::PathBuf,
+) -> Sse<impl tokio_stream::Stream<Item = Result<SseEvent, std::convert::Infallible>>> {
+    create_log_stream_filtered(log_path, None).await
+}
+
+pub(crate) async fn create_log_stream_filtered(
+    log_path: std::path::PathBuf,
+    replica: Option<usize>,
+) -> Sse<impl tokio_stream::Stream<Item = Result<SseEvent, std::convert::Infallible>>> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
+
+    let stream = async_stream::stream! {
+        let mut last_offset = 0u64;
+        let mut current_file: Option<tokio::fs::File> = tokio::fs::File::open(&log_path).await.ok();
+
+        if let Some(ref mut file) = current_file {
+            if let Ok(metadata) = file.metadata().await {
+                let file_len = metadata.len();
+                let seek_start = if file_len > 16384 { file_len - 16384 } else { 0 };
+                let _ = file.seek(SeekFrom::Start(seek_start)).await;
+                let mut buf = vec![0u8; (file_len - seek_start) as usize];
+                if file.read_exact(&mut buf).await.is_ok() {
+                    let content = String::from_utf8_lossy(&buf);
+                    for line in content.lines() {
+                        if let Some(r_idx) = replica {
+                            if !matches_replica_filter(line, r_idx) {
+                                continue;
+                            }
+                        }
+                        let data = serde_json::json!({ "line": line }).to_string();
+                        yield Ok(SseEvent::default().data(data));
+                    }
+                }
+                last_offset = file_len;
+            }
+        }
+
+        let mut interval = tokio::time::interval(Duration::from_millis(250));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            interval.tick().await;
+
+            if current_file.is_none() {
+                current_file = tokio::fs::File::open(&log_path).await.ok();
+            }
+
+            if let Some(ref mut file) = current_file {
+                if let Ok(meta) = file.metadata().await {
+                    let cur_len = meta.len();
+                    if cur_len < last_offset {
+                        last_offset = 0;
+                        let _ = file.seek(SeekFrom::Start(0)).await;
+                    }
+                    if cur_len > last_offset {
+                        let _ = file.seek(SeekFrom::Start(last_offset)).await;
+                        let to_read = std::cmp::min(cur_len - last_offset, 65536) as usize;
+                        let mut buf = vec![0u8; to_read];
+                        if let Ok(read_bytes) = file.read(&mut buf).await {
+                            if read_bytes > 0 {
+                                last_offset += read_bytes as u64;
+                                let text = String::from_utf8_lossy(&buf[..read_bytes]);
+                                for line in text.lines() {
+                                    if !line.is_empty() {
+                                        if let Some(r_idx) = replica {
+                                            if !matches_replica_filter(line, r_idx) {
+                                                continue;
+                                            }
+                                        }
+                                        let data = serde_json::json!({ "line": line }).to_string();
+                                        yield Ok(SseEvent::default().data(data));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    current_file = None;
+                }
+            }
+        }
+    };
+
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    )
+}
+
+pub async fn handle_dashboard_index() -> axum::response::Response {
+    let dist = std::path::PathBuf::from(
+        std::env::var("AETHER_DASHBOARD_DIST")
+            .unwrap_or_else(|_| "aether-dashboard/dist".to_string()),
+    );
+    let index = dist.join("index.html");
+    if let Ok(raw) = tokio::task::spawn_blocking(move || std::fs::read_to_string(&index))
+        .await
+        .unwrap_or(Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing")))
+    {
+        return (
+            [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            raw,
+        )
+            .into_response();
+    }
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        "<!doctype html><title>Aether</title><p>Sign in</p>",
+    )
+        .into_response()
+}
+
+pub async fn handle_events_sse(
+    State(state): State<Arc<RwLock<DaemonState>>>,
+) -> Sse<impl tokio_stream::Stream<Item = Result<SseEvent, std::convert::Infallible>>> {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    {
+        let state_read = read_state(&state);
+        state_read
+            .last_client_active
+            .store(now_secs, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    let rx = {
+        let guard = read_state(&state);
+        guard.event_tx.subscribe()
+    };
+
+    let init_event = DaemonEvent::Connected {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        timestamp: now_secs,
+    };
+    let init_stream = tokio_stream::once(Ok(
+        SseEvent::default().data(serde_json::to_string(&init_event).unwrap_or_default())
+    ));
+
+    let broadcast_stream = tokio_stream::wrappers::BroadcastStream::new(rx)
+        .filter_map(|res| res.ok())
+        .map(|event| {
+            let json = serde_json::to_string(&event).unwrap_or_default();
+            Ok(SseEvent::default().data(json))
+        });
+
+    let stream = init_stream.chain(broadcast_stream);
+
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    )
+}
+
+pub async fn handle_state(
+    State(state): State<Arc<RwLock<DaemonState>>>,
+    Query(params): Query<StateQuery>,
+    req: axum::extract::Request,
+) -> Json<serde_json::Value> {
+    let is_readonly = req
+        .extensions()
+        .get::<Caller>()
+        .map(|c| c.is_readonly())
+        .unwrap_or(false);
+
+    let view_mode = params.view_mode.unwrap_or_else(|| "processes".to_string());
+    let selected_instance = params.selected_instance.unwrap_or_default();
+    let selected_pid = params.selected_pid.unwrap_or(0);
+    let selected_service = params.selected_service.unwrap_or_default();
+    let log_lines_count = params.log_lines_count.unwrap_or(30);
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let (snapshot, mut selected_connections, instance_history, instance_network_history, found_log_path) = {
+        let state_read = read_state(&state);
+        state_read
+            .last_client_active
+            .store(now_secs, std::sync::atomic::Ordering::Relaxed);
+        state_read
+            .client_wants_services
+            .store(view_mode == "services", std::sync::atomic::Ordering::Relaxed);
+        state_read
+            .client_wants_processes
+            .store(view_mode == "processes", std::sync::atomic::Ordering::Relaxed);
+
+        let snapshot = state_read.cached_snapshot.clone();
+        let instances_arc = state_read.instances.clone();
+        let mut selected_connections: Vec<system::ConnectionInfo> = Vec::new();
+        let mut instance_history: Vec<UsageSample> = Vec::new();
+        let mut instance_network_history: Vec<String> = Vec::new();
+        let mut found_log_path: Option<String> = None;
+
+        if (view_mode == "instances" || view_mode == "pods") && !selected_instance.is_empty() {
+            if let Some(instance) = instances_arc.iter().find(|p| p.id == selected_instance) {
+                if instance.status == "RUNNING" {
+                    selected_connections = state_read
+                        .previous_connections
+                        .get(&instance.id)
+                        .cloned()
+                        .unwrap_or_default();
+                }
+
+                instance_history = state_read
+                    .instance_history
+                    .get(&instance.id)
+                    .cloned()
+                    .unwrap_or_default();
+                instance_network_history = state_read
+                    .instance_network_history
+                    .get(&instance.id)
+                    .cloned()
+                    .unwrap_or_default();
+
+                found_log_path = Some(instance.log_path.clone());
+            }
+        }
+
+        (
+            snapshot,
+            selected_connections,
+            instance_history,
+            instance_network_history,
+            found_log_path,
+        )
+    };
+
+    let mut instance_log_lines: Vec<String> = Vec::new();
+    let mut aether_log_lines: Vec<String> = Vec::new();
+
+    if (view_mode == "instances" || view_mode == "pods") && !selected_instance.is_empty() {
+        if let Some(log_path_str) = found_log_path {
+            if !is_readonly && log_lines_count > 0 {
+                let (inst_lines, aether_lines) = tokio::task::spawn_blocking(move || {
+                    let log_p = Path::new(&log_path_str);
+                    let inst_lines = if log_p.exists() {
+                        read_last_lines(log_p, log_lines_count)
+                            .unwrap_or_else(|_| vec!["Error reading instance logs.".to_string()])
+                    } else {
+                        vec!["No instance log output available yet.".to_string()]
+                    };
+
+                    let aether_p = log_p.with_file_name("aether.log");
+                    let aether_lines = if aether_p.exists() {
+                        read_last_lines(&aether_p, log_lines_count)
+                            .unwrap_or_else(|_| vec!["Error reading aether logs.".to_string()])
+                    } else {
+                        vec!["No aether log output available yet.".to_string()]
+                    };
+                    (inst_lines, aether_lines)
+                })
+                .await
+                .unwrap_or_default();
+
+                instance_log_lines = inst_lines;
+                aether_log_lines = aether_lines;
+            }
+        } else if !is_readonly && log_lines_count > 0 {
+            instance_log_lines = vec!["No instance selected.".to_string()];
+            aether_log_lines = vec!["No instance selected.".to_string()];
+        }
+    } else if view_mode == "services" && !selected_service.is_empty() {
+        if !is_readonly {
+            if let Ok(valid_svc) = validate_allowed_service(&selected_service) {
+                instance_log_lines =
+                    tokio::task::spawn_blocking(move || system::get_service_status(&valid_svc))
+                        .await
+                        .unwrap_or_default();
+            } else {
+                instance_log_lines =
+                    vec!["Service is not in the Aether allowlist.".to_string()];
+            }
+        }
+    } else if selected_pid > 0 {
+        selected_connections =
+            tokio::task::spawn_blocking(move || system::get_process_connections(selected_pid))
+                .await
+                .unwrap_or_default();
+    }
+
+    let mut response = (*snapshot).clone();
+
+    if view_mode != "processes" {
+        response.insert("processes".into(), serde_json::Value::Array(vec![]));
+    } else {
+        let is_empty = response
+            .get("processes")
+            .and_then(|p| p.as_array())
+            .map(|a| a.is_empty())
+            .unwrap_or(true);
+        if is_empty {
+            let procs = tokio::task::spawn_blocking(|| {
+                let mut temp_sys = System::new();
+                temp_sys.refresh_processes();
+                system::get_process_list(&mut temp_sys)
+            })
+            .await
+            .unwrap_or_default();
+            response.insert(
+                "processes".into(),
+                serde_json::to_value(&procs).unwrap_or_default(),
+            );
+        }
+    }
+    if view_mode != "services" {
+        response.insert("services".into(), serde_json::Value::Array(vec![]));
+    }
+
+    response.insert(
+        "selectedConnections".into(),
+        serde_json::to_value(&selected_connections).unwrap_or_default(),
+    );
+    response.insert(
+        "instanceLogLines".into(),
+        serde_json::to_value(&instance_log_lines).unwrap_or_default(),
+    );
+    response.insert(
+        "aetherLogLines".into(),
+        serde_json::to_value(&aether_log_lines).unwrap_or_default(),
+    );
+    response.insert(
+        "instanceHistory".into(),
+        serde_json::to_value(&instance_history).unwrap_or_default(),
+    );
+    response.insert(
+        "instanceNetworkHistory".into(),
+        serde_json::to_value(&instance_network_history).unwrap_or_default(),
+    );
+
+    let mut value = serde_json::Value::Object(response);
+    // Pre-serialization redaction for Readonly principals (R8)
+    if is_readonly {
+        system::redact_secrets(&mut value);
+    }
+
+    Json(value)
+}
+
+pub async fn handle_install_container_tool() -> Json<ActionResponse> {
+    let res = tokio::task::spawn_blocking(|| {
+        if std::path::Path::new("/usr/bin/apt-get").exists() {
+            let _ = std::process::Command::new("/usr/bin/apt-get")
+                .arg("update")
+                .status();
+            std::process::Command::new("/usr/bin/apt-get")
+                .args(["install", "-y", "podman"])
+                .status()
+                .map(|s| s.success())
+                .map_err(|e| e.to_string())
+        } else if std::path::Path::new("/usr/bin/dnf").exists() {
+            std::process::Command::new("/usr/bin/dnf")
+                .args(["install", "-y", "podman"])
+                .status()
+                .map(|s| s.success())
+                .map_err(|e| e.to_string())
+        } else if std::path::Path::new("/usr/bin/yum").exists() {
+            std::process::Command::new("/usr/bin/yum")
+                .args(["install", "-y", "podman"])
+                .status()
+                .map(|s| s.success())
+                .map_err(|e| e.to_string())
+        } else {
+            Err("No supported package manager found on host".to_string())
+        }
+    })
+    .await;
+
+    match res {
+        Ok(Ok(true)) => Json(ActionResponse {
+            success: true,
+            error: None,
+        }),
+        Ok(Ok(false)) => Json(ActionResponse {
+            success: false,
+            error: Some("Installation command failed".to_string()),
+        }),
+        Ok(Err(e)) => Json(ActionResponse {
+            success: false,
+            error: Some(e),
+        }),
+        Err(e) => Json(ActionResponse {
+            success: false,
+            error: Some(format!("Join error: {}", e)),
+        }),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ConfigRuntimePayload {
+    pub runtime: String,
+}
+
+pub async fn handle_configure_runtime(
+    Json(payload): Json<ConfigRuntimePayload>,
+) -> Json<ActionResponse> {
+    let success = tokio::task::spawn_blocking(move || {
+        let mut config = system::load_daemon_config();
+        config.runtime = payload.runtime;
+        system::save_daemon_config(&config)
+    })
+    .await
+    .unwrap_or(false);
+
+    if success {
+        Json(ActionResponse {
+            success: true,
+            error: None,
+        })
+    } else {
+        Json(ActionResponse {
+            success: false,
+            error: Some("Failed to save daemon configuration".to_string()),
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveConfigPayload {
+    pub runtime: String,
+    pub api_bind: String,
+    pub instances_path: String,
+    pub cpu_limit: Option<f64>,
+    pub memory_limit: Option<String>,
+}
+
+pub async fn handle_save_config(
+    Json(payload): Json<SaveConfigPayload>,
+) -> Json<ActionResponse> {
+    let success = tokio::task::spawn_blocking(move || {
+        let mut config = system::load_daemon_config();
+        config.runtime = payload.runtime;
+        config.api_bind = payload.api_bind;
+        config.instances_path = payload.instances_path;
+        config.cpu_limit = payload.cpu_limit;
+        config.memory_limit = payload.memory_limit;
+        system::save_daemon_config(&config)
+    })
+    .await
+    .unwrap_or(false);
+
+    if success {
+        Json(ActionResponse {
+            success: true,
+            error: None,
+        })
+    } else {
+        Json(ActionResponse {
+            success: false,
+            error: Some("Failed to save daemon configuration".to_string()),
+        })
+    }
+}
+
+#[derive(Serialize)]
+pub struct GetRawConfigResponse {
+    pub success: bool,
+    pub content: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct SaveRawConfigPayload {
+    pub content: String,
+}
+
+pub async fn handle_get_daemon_config_raw() -> Json<GetRawConfigResponse> {
+    let res = tokio::task::spawn_blocking(|| {
+        let path = std::path::Path::new("/etc/aether/aether.yml");
+        if !path.exists() {
+            return GetRawConfigResponse {
+                success: false,
+                content: None,
+                error: Some("Daemon config file does not exist".to_string()),
+            };
+        }
+        match std::fs::read_to_string(path) {
+            Ok(content) => GetRawConfigResponse {
+                success: true,
+                content: Some(content),
+                error: None,
+            },
+            Err(e) => GetRawConfigResponse {
+                success: false,
+                content: None,
+                error: Some(format!("Error reading daemon config: {}", e)),
+            },
+        }
+    })
+    .await;
+
+    match res {
+        Ok(resp) => Json(resp),
+        Err(e) => Json(GetRawConfigResponse {
+            success: false,
+            content: None,
+            error: Some(format!("Join error: {}", e)),
+        }),
+    }
+}
+
+pub async fn handle_post_daemon_config_raw(
+    Json(payload): Json<SaveRawConfigPayload>,
+) -> Json<ActionResponse> {
+    let content = payload.content;
+    let res = tokio::task::spawn_blocking(move || system::save_daemon_config_raw(&content)).await;
+    match res {
+        Ok(Ok(())) => Json(ActionResponse {
+            success: true,
+            error: None,
+        }),
+        Ok(Err(e)) => Json(ActionResponse {
+            success: false,
+            error: Some(e),
+        }),
+        Err(e) => Json(ActionResponse {
+            success: false,
+            error: Some(format!("Join error: {}", e)),
+        }),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SaveRegistryPayload {
+    pub name: String,
+    pub url: String,
+    pub token: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct DeleteRegistryPayload {
+    pub name: String,
+}
+
+#[derive(Deserialize)]
+pub struct SaveOrganizationPayload {
+    pub scope: String,
+    pub registry: String,
+}
+
+#[derive(Deserialize)]
+pub struct DeleteOrganizationPayload {
+    pub scope: String,
+}
+
+pub async fn handle_save_registry(
+    Json(payload): Json<SaveRegistryPayload>,
+) -> Json<ActionResponse> {
+    let success = tokio::task::spawn_blocking(move || {
+        let mut config = system::load_daemon_config();
+        config.npm.registries.insert(
+            payload.name,
+            system::NpmRegistryConfig {
+                url: payload.url,
+                token: payload.token,
+            },
+        );
+        system::save_daemon_config(&config)
+    })
+    .await
+    .unwrap_or(false);
+
+    if success {
+        Json(ActionResponse {
+            success: true,
+            error: None,
+        })
+    } else {
+        Json(ActionResponse {
+            success: false,
+            error: Some("Failed to save configuration".to_string()),
+        })
+    }
+}
+
+pub async fn handle_delete_registry(
+    Json(payload): Json<DeleteRegistryPayload>,
+) -> Json<ActionResponse> {
+    let success = tokio::task::spawn_blocking(move || {
+        let mut config = system::load_daemon_config();
+        config.npm.registries.remove(&payload.name);
+        system::save_daemon_config(&config)
+    })
+    .await
+    .unwrap_or(false);
+
+    if success {
+        Json(ActionResponse {
+            success: true,
+            error: None,
+        })
+    } else {
+        Json(ActionResponse {
+            success: false,
+            error: Some("Failed to save configuration".to_string()),
+        })
+    }
+}
+
+pub async fn handle_save_organization(
+    Json(payload): Json<SaveOrganizationPayload>,
+) -> Json<ActionResponse> {
+    let success = tokio::task::spawn_blocking(move || {
+        let mut config = system::load_daemon_config();
+        let scope_clean = payload
+            .scope
+            .trim()
+            .strip_prefix('@')
+            .unwrap_or(payload.scope.trim())
+            .to_string();
+        config.npm.organizations.insert(scope_clean, payload.registry);
+        system::save_daemon_config(&config)
+    })
+    .await
+    .unwrap_or(false);
+
+    if success {
+        Json(ActionResponse {
+            success: true,
+            error: None,
+        })
+    } else {
+        Json(ActionResponse {
+            success: false,
+            error: Some("Failed to save configuration".to_string()),
+        })
+    }
+}
+
+pub async fn handle_delete_organization(
+    Json(payload): Json<DeleteOrganizationPayload>,
+) -> Json<ActionResponse> {
+    let success = tokio::task::spawn_blocking(move || {
+        let mut config = system::load_daemon_config();
+        let scope_clean = payload
+            .scope
+            .trim()
+            .strip_prefix('@')
+            .unwrap_or(payload.scope.trim())
+            .to_string();
+        config.npm.organizations.remove(&scope_clean);
+        system::save_daemon_config(&config)
+    })
+    .await
+    .unwrap_or(false);
+
+    if success {
+        Json(ActionResponse {
+            success: true,
+            error: None,
+        })
+    } else {
+        Json(ActionResponse {
+            success: false,
+            error: Some("Failed to save configuration".to_string()),
+        })
+    }
+}
+
+#[derive(Deserialize)]
+pub struct NpmViewPayload {
+    pub package: String,
+}
+
+#[derive(Serialize)]
+pub struct NpmViewResponse {
+    pub success: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+}
+
+pub async fn handle_npm_view(Json(payload): Json<NpmViewPayload>) -> Json<NpmViewResponse> {
+    if payload.package.is_empty() {
+        return Json(NpmViewResponse {
+            success: false,
+            error: Some("Package name cannot be empty".to_string()),
+            data: None,
+        });
+    }
+
+    let package = payload.package.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let config = system::load_daemon_config();
+        let client = npm::NpmClient::from_config(&config.npm);
+        client.view(&package)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(json)) => Json(NpmViewResponse {
+            success: true,
+            error: None,
+            data: Some(json),
+        }),
+        Ok(Err(e)) => Json(NpmViewResponse {
+            success: false,
+            error: Some(e),
+            data: None,
+        }),
+        Err(e) => Json(NpmViewResponse {
+            success: false,
+            error: Some(format!("Thread join error: {}", e)),
+            data: None,
+        }),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ServiceActionPayload {
+    pub name: String,
+}
+
+async fn execute_allowed_service_action(
+    action: &'static str,
+    audit_event: &'static str,
+    name: &str,
+) -> axum::response::Response {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        let err_msg = if trimmed.is_empty() {
+            "Service name is empty".to_string()
+        } else {
+            "Invalid service name: flag-prefixed names are forbidden".to_string()
+        };
+        system::log_audit(
+            audit_event,
+            "client",
+            Some(trimmed),
+            "FAILURE",
+            Some(&err_msg),
+            None,
+        );
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(ActionResponse {
+                success: false,
+                error: Some(err_msg),
+            }),
+        )
+            .into_response();
+    }
+
+    let valid_service = match validate_allowed_service(trimmed) {
+        Ok(svc) => svc,
+        Err(err) => {
+            system::log_audit(
+                audit_event,
+                "client",
+                Some(trimmed),
+                "FAILURE",
+                Some(&err),
+                None,
+            );
+            return (
+                axum::http::StatusCode::FORBIDDEN,
+                Json(ActionResponse {
+                    success: false,
+                    error: Some(err),
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    let svc_for_task = valid_service.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("systemctl")
+            .arg(action)
+            .arg(&svc_for_task)
+            .status()
+    })
+    .await;
+
+    match res {
+        Ok(Ok(s)) if s.success() => {
+            system::log_audit(
+                audit_event,
+                "client",
+                Some(&valid_service),
+                "SUCCESS",
+                None,
+                None,
+            );
+            Json(ActionResponse {
+                success: true,
+                error: None,
+            })
+            .into_response()
+        }
+        Ok(Ok(s)) => {
+            let err_msg = format!("systemctl {} failed with status: {}", action, s);
+            system::log_audit(
+                audit_event,
+                "client",
+                Some(&valid_service),
+                "FAILURE",
+                Some(&err_msg),
+                None,
+            );
+            Json(ActionResponse {
+                success: false,
+                error: Some(err_msg),
+            })
+            .into_response()
+        }
+        Ok(Err(e)) => {
+            let err_msg = format!("Failed to execute systemctl: {}", e);
+            system::log_audit(
+                audit_event,
+                "client",
+                Some(&valid_service),
+                "FAILURE",
+                Some(&err_msg),
+                None,
+            );
+            Json(ActionResponse {
+                success: false,
+                error: Some(err_msg),
+            })
+            .into_response()
+        }
+        Err(e) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ActionResponse {
+                success: false,
+                error: Some(format!("Join error: {}", e)),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn handle_service_start(
+    Json(payload): Json<ServiceActionPayload>,
+) -> axum::response::Response {
+    execute_allowed_service_action("start", "SERVICE_START", &payload.name).await
+}
+
+pub async fn handle_service_stop(
+    Json(payload): Json<ServiceActionPayload>,
+) -> axum::response::Response {
+    execute_allowed_service_action("stop", "SERVICE_STOP", &payload.name).await
+}
+
+pub async fn handle_service_restart(
+    Json(payload): Json<ServiceActionPayload>,
+) -> axum::response::Response {
+    execute_allowed_service_action("restart", "SERVICE_RESTART", &payload.name).await
+}
+
+pub async fn handle_daemon_logs_stream(
+) -> Sse<impl tokio_stream::Stream<Item = Result<SseEvent, std::convert::Infallible>>> {
+    let log_path = std::path::PathBuf::from("/var/log/aether/daemon.log");
+    create_log_stream(log_path).await
+}
+
+#[derive(Deserialize)]
+pub struct AuditQuery {
+    pub limit: Option<usize>,
+}
+
+pub async fn handle_audit_logs(
+    Query(params): Query<AuditQuery>,
+) -> Json<Vec<system::audit::AuditEntry>> {
+    let limit = params.limit.unwrap_or(100);
+    let entries = tokio::task::spawn_blocking(move || system::audit::read_audit_logs(limit))
+        .await
+        .unwrap_or_default();
+    Json(entries)
+}
+
+pub async fn handle_system_prune(
+    State(state): State<Arc<RwLock<DaemonState>>>,
+    payload: Option<Json<system::PruneOptions>>,
+) -> Json<system::PruneResult> {
+    let options = payload.map(|Json(o)| o).unwrap_or_default();
+    let is_dry_run = options.dry_run;
+
+    let res = tokio::task::spawn_blocking(move || system::prune_system(&options))
+        .await
+        .unwrap_or_else(|e| {
+            let mut err_res = system::PruneResult::default();
+            err_res.errors.push(format!("Join error during prune: {}", e));
+            err_res
+        });
+
+    if !is_dry_run {
+        system::log_audit(
+            "SYSTEM_PRUNE",
+            "client",
+            None,
+            "SUCCESS",
+            None,
+            Some(serde_json::json!({
+                "removedInstances": res.removed_instances,
+                "removedNginxConfigs": res.removed_nginx_configs,
+                "removedCerts": res.removed_certs,
+                "removedContainers": res.removed_containers,
+                "removedImages": res.removed_images,
+                "removedNetns": res.removed_netns,
+                "reclaimedBytes": res.reclaimed_bytes,
+            })),
+        );
+
+        broadcast_event(
+            &state,
+            DaemonEvent::InstanceRegistryUpdated {
+                count: system::load_instance_registry().len(),
+            },
+        );
+    }
+
+    Json(res)
+}

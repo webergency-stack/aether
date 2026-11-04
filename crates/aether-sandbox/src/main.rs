@@ -1,0 +1,1486 @@
+#![allow(unused_parens)]
+
+use std::collections::HashMap;
+use std::fs;
+use std::net::UdpSocket;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::signal;
+use aether_common::system;
+
+mod dns;
+mod env;
+mod nft;
+mod oci;
+
+use dns::{
+    get_system_dns, parse_domain_allow_rules, process_dns_query,
+    DnsProxyContext, DomainRules,
+};
+use env::StagedEnvFile;
+use nft::BoundedIpCache;
+use oci::{
+    get_podman_args, parse_yaml, run_cmd_args, spawn_log_forwarders, write_log_marker,
+};
+
+#[tokio::main]
+async fn main()
+{
+    let args: Vec<String> = std::env::args().collect();
+    
+    if args.iter().any(|a| a == "-v" || a == "--version" || a == "version") {
+        println!("aether-sandbox {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    
+    let mut config_path_str = String::new();
+    let mut instance_id_arg = String::new();
+    let mut image_str = String::new();
+    let mut dns_port_str = String::new();
+    let mut domains_str = String::new();
+    let mut ips_str = String::new();
+    let mut sandbox_id_override: Option<u32> = None;
+    let mut suffix_arg = String::new();
+    let mut replica_index_arg: Option<usize> = None;
+    let mut no_nginx_flag = false;
+    let mut dry_run_flag = false;
+    let mut command_parts = Vec::new();
+
+    let mut i = 1;
+
+    while( i < args.len() )
+    {
+        match( args[i].as_str() )
+        {
+            "--config" => {
+                if( i + 1 < args.len() )
+                {
+                    config_path_str = args[i+1].clone();
+                    i += 2;
+                }
+            }
+            "--id" => {
+                if( i + 1 < args.len() )
+                {
+                    instance_id_arg = args[i+1].clone();
+                    i += 2;
+                }
+            }
+            "--image" => {
+                if( i + 1 < args.len() )
+                {
+                    image_str = args[i+1].clone();
+                    i += 2;
+                }
+            }
+            "--dns-port" => {
+                if( i + 1 < args.len() )
+                {
+                    dns_port_str = args[i+1].clone();
+                    i += 2;
+                }
+            }
+            "--domains" => {
+                if( i + 1 < args.len() )
+                {
+                    domains_str = args[i+1].clone();
+                    i += 2;
+                }
+            }
+            "--ips" => {
+                if( i + 1 < args.len() )
+                {
+                    ips_str = args[i+1].clone();
+                    i += 2;
+                }
+            }
+            "--sandbox-id" => {
+                if( i + 1 < args.len() )
+                {
+                    if let Ok( sid ) = args[i+1].parse::<u32>() {
+                        sandbox_id_override = Some( sid );
+                    }
+                    i += 2;
+                }
+            }
+            "--suffix" => {
+                if( i + 1 < args.len() )
+                {
+                    suffix_arg = args[i+1].clone();
+                    i += 2;
+                }
+            }
+            "--replica-index" => {
+                if( i + 1 < args.len() )
+                {
+                    if let Ok( idx ) = args[i+1].parse::<usize>() {
+                        replica_index_arg = Some( idx );
+                    }
+                    i += 2;
+                }
+            }
+            "--no-nginx" => {
+                no_nginx_flag = true;
+                i += 1;
+            }
+            "--dry-run" => {
+                dry_run_flag = true;
+                i += 1;
+            }
+            "--" => {
+                command_parts = args[i+1..].to_vec();
+                break;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    if( config_path_str.is_empty() )
+    {
+        eprintln!( "Error: config path not specified." );
+        std::process::exit( 1 );
+    }
+
+    let config_path = Path::new( &config_path_str );
+    let mut instance_id = String::new();
+    let mut runtime = "node".to_string();
+    let mut config_domains = Vec::new();
+    let mut config_ips = Vec::new();
+    let mut config_ports: HashMap<String, String> = HashMap::new();
+    let mut config_vpn: Option<system::VpnSandboxConfig> = None;
+    let mut config_runtime_image = "ubuntu".to_string();
+    let mut config_sandbox_id: Option<u32> = None;
+    let mut config_package = String::new();
+    let mut config_version = String::new();
+    let mut config_limits: Option<system::PodLimits> = None;
+    let mut config_ingress: Option<system::IngressConfig> = None;
+    let mut config_replicas: Option<system::ReplicasConfig> = None;
+    let mut config_replica_sandboxes: Option<Vec<u32>> = None;
+
+    let parent = config_path.parent().unwrap_or_else( || Path::new( "/var/lib/aether" ) );
+    let pod_dir = if !instance_id_arg.is_empty() {
+        parent.join( "instances" ).join( &instance_id_arg )
+    } else {
+        std::env::current_dir().unwrap_or_default()
+    };
+
+    let env_vars = system::crypto::load_instance_env(&instance_id_arg).unwrap_or_default();
+
+    if( config_path.exists() )
+    {
+        let content = fs::read_to_string( config_path ).unwrap_or_default();
+        let extension = config_path.extension().and_then( |s| s.to_str() ).unwrap_or( "" );
+        
+        let config: serde_json::Value = if( extension == "yaml" || extension == "yml" )
+        {
+            parse_yaml( &content ).unwrap_or( serde_json::Value::Null )
+        }
+        else
+        {
+            serde_json::from_str( &content ).unwrap_or( serde_json::Value::Null )
+        };
+
+        if !instance_id_arg.is_empty() {
+            let entry = config.get( &instance_id_arg ).unwrap_or( &serde_json::Value::Null );
+            if entry.is_null() {
+                eprintln!( "Error: instance ID '{}' not found in registry file '{}'.", instance_id_arg, config_path_str );
+                std::process::exit( 1 );
+            }
+
+            instance_id = instance_id_arg.clone();
+
+            let version = entry.get( "version" ).and_then( |v| v.as_str() ).unwrap_or( "1.0.0" ).to_string();
+            let package = entry.get( "package" ).and_then( |v| v.as_str() ).unwrap_or( "" ).to_string();
+            config_version = version.clone();
+            config_package = package.clone();
+            config_runtime_image = format!( "aether-{}:{}", package.replace("@", "").replace("/", "__"), version );
+
+            if let Some( sb ) = entry.get( "sandbox" )
+            {
+                if let Some( sid ) = sb.get( "id" ).and_then( |v| v.as_u64() )
+                {
+                    config_sandbox_id = Some( sid as u32 );
+                }
+
+                if let Some( limits_val ) = sb.get( "limits" )
+                {
+                    config_limits = serde_json::from_value( limits_val.clone() ).ok();
+                }
+
+                if let Some( cmd_arr ) = sb.get( "command" ).and_then( |v| v.as_array() )
+                {
+                    command_parts = cmd_arr.iter().map( |v| v.as_str().unwrap_or( "" ).to_string() ).collect();
+                }
+
+                if let Some( doms ) = sb.get( "allowedDomains" ).and_then( |v| v.as_array() )
+                {
+                    config_domains = doms.iter().map( |v| v.as_str().unwrap_or( "" ).to_string() ).collect();
+                }
+
+                if let Some( ips ) = sb.get( "allowedIPs" ).and_then( |v| v.as_array() )
+                {
+                    config_ips = ips.iter().map( |v| v.as_str().unwrap_or( "" ).to_string() ).collect();
+                }
+
+                if let Some( ports ) = sb.get( "ports" ).and_then( |v| v.as_object() )
+                {
+                    for( k, v ) in ports {
+                        if let Some( val ) = v.as_str() {
+                            config_ports.insert( k.clone(), val.to_string() );
+                        }
+                    }
+                }
+
+                if let Some( vpn ) = sb.get( "vpn" )
+                {
+                    config_vpn = serde_json::from_value( vpn.clone() ).ok();
+                }
+
+                if let Some( ing ) = sb.get( "ingress" )
+                {
+                    config_ingress = serde_json::from_value( ing.clone() ).ok();
+                }
+
+                if let Some( rep_val ) = sb.get( "replicas" )
+                {
+                    config_replicas = serde_json::from_value( rep_val.clone() ).ok();
+                }
+
+                if let Some( sids_val ) = sb.get( "replicaSandboxes" ).or_else( || sb.get( "replica_sandboxes" ) ).and_then( |v| v.as_array() )
+                {
+                    config_replica_sandboxes = Some( sids_val.iter().filter_map( |v| v.as_u64().map( |n| n as u32 ) ).collect() );
+                }
+            }
+        }
+        else
+        {
+            if let Some( sid ) = config.get( "sandboxId" ).and_then( |v| v.as_u64() )
+            {
+                config_sandbox_id = Some( sid as u32 );
+            }
+
+            if let Some( n ) = config.get( "id" ).and_then( |v| v.as_str() )
+            {
+                instance_id = n.to_string();
+            }
+
+            if let Some( c ) = config.get( "container" )
+            {
+                if let Some( r ) = c.get( "runtime" ).and_then( |v| v.as_str() )
+                {
+                    runtime = r.to_string();
+                }
+
+                if let Some( img ) = c.get( "image" ).and_then( |v| v.as_str() )
+                {
+                    config_runtime_image = img.to_string();
+                }
+
+                if let Some( doms ) = c.get( "allowedDomains" ).or_else( || c.get( "domains" )).and_then( |v| v.as_array() )
+                {
+                    config_domains = doms.iter().map( |v| v.as_str().unwrap_or( "" ).to_string() ).collect();
+                }
+
+                if let Some( ips ) = c.get( "allowedIPs" ).or_else( || c.get( "ips" )).and_then( |v| v.as_array() )
+                {
+                    config_ips = ips.iter().map( |v| v.as_str().unwrap_or( "" ).to_string() ).collect();
+                }
+
+                if let Some( ports ) = c.get( "ports" ).and_then( |v| v.as_object() )
+                {
+                    for( k, v ) in ports {
+                        if let Some( val ) = v.as_str() {
+                            config_ports.insert( k.clone(), val.to_string() );
+                        }
+                    }
+                }
+
+                if let Some( vpn ) = c.get( "vpn" )
+                {
+                    config_vpn = serde_json::from_value( vpn.clone() ).ok();
+                }
+
+                if let Some( ing ) = c.get( "ingress" )
+                {
+                    config_ingress = serde_json::from_value( ing.clone() ).ok();
+                }
+            }
+            else
+            {
+                if let Some( img ) = config.get( "image" ).and_then( |v| v.as_str() )
+                {
+                    config_runtime_image = img.to_string();
+                }
+
+                if let Some( doms ) = config.get( "domains" ).and_then( |v| v.as_array() )
+                {
+                    config_domains = doms.iter().map( |v| v.as_str().unwrap_or( "" ).to_string() ).collect();
+                }
+
+                if let Some( ips ) = config.get( "ips" ).and_then( |v| v.as_array() )
+                {
+                    config_ips = ips.iter().map( |v| v.as_str().unwrap_or( "" ).to_string() ).collect();
+                }
+
+                if let Some( ports ) = config.get( "ports" ).and_then( |v| v.as_object() )
+                {
+                    for( k, v ) in ports {
+                        if let Some( val ) = v.as_str() {
+                            config_ports.insert( k.clone(), val.to_string() );
+                        }
+                    }
+                }
+
+                if let Some( vpn ) = config.get( "vpn" )
+                {
+                    config_vpn = serde_json::from_value( vpn.clone() ).ok();
+                }
+            }
+
+            config_replicas = system::extract_replicas_config( &config );
+        }
+    }
+
+    if( instance_id.is_empty() )
+    {
+        instance_id = pod_dir.file_name().map( |n| n.to_string_lossy().to_string() ).unwrap_or_else( || "unnamed".to_string() );
+    }
+
+    if( command_parts.is_empty() )
+    {
+        if( runtime == "bun" )
+        {
+            command_parts = vec![ "bun".to_string(), "run".to_string(), "index.js".to_string() ];
+        }
+        else if( runtime == "deno" )
+        {
+            command_parts = vec![ "deno".to_string(), "run".to_string(), "--allow-net".to_string(), "index.js".to_string() ];
+        }
+        else
+        {
+            command_parts = vec![ "node".to_string(), ".".to_string() ];
+        }
+    }
+
+    if( image_str.is_empty() )
+    {
+        if( config_runtime_image == "ubuntu" )
+        {
+            if( runtime == "bun" )
+            {
+                image_str = "oven/bun:alpine".to_string();
+            }
+            else if( runtime == "deno" )
+            {
+                image_str = "denoland/deno:alpine".to_string();
+            }
+            else
+            {
+                image_str = "node:alpine".to_string();
+            }
+        }
+        else
+        {
+            image_str = config_runtime_image;
+        }
+    }
+
+    if( !domains_str.is_empty() )
+    {
+        for d in domains_str.split( ',' ).map( |s| s.trim() ).filter( |s| !s.is_empty() )
+        {
+            config_domains.push( d.to_string() );
+        }
+    }
+
+    if( !ips_str.is_empty() )
+    {
+        for ip in ips_str.split( ',' ).map( |s| s.trim() ).filter( |s| !s.is_empty() )
+        {
+            config_ips.push( ip.to_string() );
+        }
+    }
+
+    let mut resolved_domains = Vec::new();
+    for d in config_domains {
+        let mut resolved = d.clone();
+        for (k, v) in &env_vars {
+            let pattern = format!("${}", k);
+            resolved = resolved.replace(&pattern, v);
+        }
+        resolved_domains.push(resolved);
+    }
+    let whitelist_patterns = resolved_domains;
+    let sandbox_id = match sandbox_id_override.or( config_sandbox_id ) {
+        Some( id ) => id,
+        None => {
+            eprintln!( "Error: sandboxId not specified" );
+            std::process::exit( 1 );
+        }
+    };
+    let is_linux = std::env::consts::OS == "linux";
+    let is_dry_run = dry_run_flag || !is_linux;
+
+    let effective_instance_id = if suffix_arg.is_empty() {
+        instance_id.clone()
+    } else {
+        format!("{}_{}", instance_id, suffix_arg)
+    };
+
+    let mut dns_port = 53;
+
+    if( !dns_port_str.is_empty() )
+    {
+        dns_port = dns_port_str.parse::<u16>().unwrap_or( 53 );
+    }
+    else if( is_dry_run )
+    {
+        dns_port = 5300 + sandbox_id as u16;
+    }
+
+    let (gw_ip, client_ip) = system::get_sandbox_ips( sandbox_id );
+    println!( "Initializing sandbox wrapper..." );
+    println!( "Sandbox ID allocated: {}", sandbox_id );
+    println!( "Effective Instance ID: {}", effective_instance_id );
+    println!( "Gateway IP: {}", gw_ip );
+    println!( "Client IP: {}", client_ip );
+    println!( "Container Image: {}", image_str );
+    println!( "Allowed domains: {}", whitelist_patterns.join( ", " ));
+    println!( "Allowed IP addresses: {}\n", config_ips.join( ", " ));
+
+    println!( "Setting up network namespaces and firewall rules..." );
+
+    if !is_dry_run {
+        // Targeted check: remove colliding netns/tables if lingering (R12)
+        if system::check_netns_exists( &effective_instance_id ) {
+            let my_pid = std::process::id();
+            let procs = system::metrics::find_instance_processes_fast();
+            let other_alive = procs.iter().any( |p| p.pid != my_pid && system::container::matches_instance_process( &p.command, &effective_instance_id, None ) );
+            if other_alive {
+                // Wait briefly for previous sandbox wrapper to fully exit
+                for _ in 0..20 {
+                    std::thread::sleep( std::time::Duration::from_millis( 100 ) );
+                    let current = system::metrics::find_instance_processes_fast();
+                    if !current.iter().any( |p| p.pid != my_pid && system::container::matches_instance_process( &p.command, &effective_instance_id, None ) ) {
+                        break;
+                    }
+                }
+            }
+            let _ = system::teardown_sandbox_network( &effective_instance_id, sandbox_id );
+        }
+        if system::check_nft_table_exists( &effective_instance_id ) {
+            let _ = system::teardown_nftables_pod( &effective_instance_id );
+        }
+
+        // Fast zero-fork Netlink network setup (< 25ms)
+        if let Err( e ) = system::setup_sandbox_network( &effective_instance_id, sandbox_id ) {
+            eprintln!( "Failed during sandbox network setup: {}", e );
+            let _ = system::teardown_sandbox_network( &effective_instance_id, sandbox_id );
+            std::process::exit( 1 );
+        }
+
+        // Atomic nftables ruleset commit (< 2ms)
+        let nft_rules = match system::generate_nftables_rules(
+            &effective_instance_id,
+            sandbox_id,
+            dns_port,
+            &config_ips,
+            config_vpn.as_ref(),
+            &whitelist_patterns
+        ) {
+            Ok( rules ) => rules,
+            Err( e ) => {
+                eprintln!( "Failed to generate nftables ruleset: {}", e );
+                let _ = system::teardown_sandbox_network( &effective_instance_id, sandbox_id );
+                std::process::exit( 1 );
+            }
+        };
+
+        if let Err( e ) = system::apply_nftables_rules( &nft_rules ) {
+            eprintln!( "Failed to apply nftables ruleset: {}", e );
+            let _ = system::teardown_nftables_pod( &effective_instance_id );
+            let _ = system::teardown_sandbox_network( &effective_instance_id, sandbox_id );
+            std::process::exit( 1 );
+        }
+    } else {
+        println!( "[DRY RUN] Simulating sandbox network and nftables rules for {}", effective_instance_id );
+    }
+
+    let listen_host = if is_dry_run { "127.0.0.1".to_string() } else { gw_ip.clone() };
+    let listen_addr_str = format!( "{}:{}", listen_host, dns_port );
+    let std_udp_socket = UdpSocket::bind( &listen_addr_str ).expect( "Failed to bind UDP DNS socket" );
+    std_udp_socket.set_nonblocking( true ).expect( "Failed to set UDP DNS socket non-blocking" );
+    let udp_socket = Arc::new( tokio::net::UdpSocket::from_std( std_udp_socket ).expect( "Failed to wrap Tokio UDP socket" ) );
+    let tcp_listener = tokio::net::TcpListener::bind( &listen_addr_str ).await.expect( "Failed to bind TCP DNS listener" );
+    println!( "DNS UDP+TCP Proxy listening on {}", listen_addr_str );
+
+    let system_dns = get_system_dns();
+    println!( "Using upstream DNS server for relay: {}", system_dns );
+    let upstream_addr: std::net::SocketAddr = system_dns
+        .parse::<std::net::IpAddr>()
+        .map( |ip| std::net::SocketAddr::new( ip, 53 ) )
+        .or_else( |_| format!( "{}:53", system_dns ).parse::<std::net::SocketAddr>() )
+        .unwrap_or_else( |_| "8.8.8.8:53".parse().unwrap() );
+
+    let allowed_ips_set = Arc::new( Mutex::new( BoundedIpCache::new( 5000, &config_ips )));
+    let egress_log_path = pod_dir.join( "egress.log" );
+
+    let p1 = std::path::PathBuf::from( &config_path_str );
+    let p2 = if let Some(parent) = p1.parent() {
+        parent.join("instances").join(&instance_id).join("config.json")
+    } else {
+        std::path::PathBuf::from("/var/lib/aether/instances").join(&instance_id).join("config.json")
+    };
+    let initial_mtime = {
+        let mut highest = fs::metadata(&p1).and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        if let Ok(m) = fs::metadata(&p2).and_then(|m| m.modified()) {
+            if m > highest {
+                highest = m;
+            }
+        }
+        highest
+    };
+
+    let dns_ctx = Arc::new( DnsProxyContext {
+        allowed_ips: allowed_ips_set.clone(),
+        domain_rules: Mutex::new( DomainRules {
+            raw_patterns: whitelist_patterns.clone(),
+            parsed_rules: parse_domain_allow_rules( &whitelist_patterns ),
+            last_mtime: initial_mtime,
+            last_mtime_check: None,
+        }),
+        upstream_addr,
+        instance_id: instance_id.clone(),
+        effective_instance_id: effective_instance_id.clone(),
+        config_path_str: config_path_str.clone(),
+        p1,
+        p2,
+        env_vars: env_vars.clone(),
+        egress_log_path: egress_log_path.clone(),
+        is_dry_run,
+        semaphore: tokio::sync::Semaphore::new( 64 ),
+    });
+
+    // Spawn concurrent UDP DNS listener
+    {
+        let udp_sock = udp_socket.clone();
+        let ctx = dns_ctx.clone();
+        tokio::spawn( async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                if let Ok(( amt, src )) = udp_sock.recv_from( &mut buf ).await {
+                    let packet = buf[..amt].to_vec();
+                    let sock_clone = udp_sock.clone();
+                    let ctx_clone = ctx.clone();
+                    tokio::spawn( async move {
+                        let _permit = ctx_clone.semaphore.acquire().await;
+                        if let Some( resp ) = process_dns_query( ctx_clone.clone(), packet, src, false ).await {
+                            let _ = sock_clone.send_to( &resp, src ).await;
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    // Spawn concurrent TCP DNS listener (RFC 1035 2-byte length prefix)
+    {
+        let ctx = dns_ctx.clone();
+        tokio::spawn( async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                if let Ok(( mut stream, src )) = tcp_listener.accept().await {
+                    let ctx_clone = ctx.clone();
+                    tokio::spawn( async move {
+                        let _permit = ctx_clone.semaphore.acquire().await;
+                        let mut len_buf = [0u8; 2];
+                        if !matches!( tokio::time::timeout( Duration::from_secs( 3 ), stream.read_exact( &mut len_buf ) ).await, Ok( Ok( _ ) ) ) {
+                            return;
+                        }
+                        let msg_len = u16::from_be_bytes( len_buf ) as usize;
+                        if msg_len < 12 || msg_len > 65535 {
+                            return;
+                        }
+                        let mut msg_buf = vec![0u8; msg_len];
+                        if !matches!( tokio::time::timeout( Duration::from_secs( 3 ), stream.read_exact( &mut msg_buf ) ).await, Ok( Ok( _ ) ) ) {
+                            return;
+                        }
+                        if let Some( resp ) = process_dns_query( ctx_clone.clone(), msg_buf, src, true ).await {
+                            let resp_len = ( resp.len() as u16 ).to_be_bytes();
+                            let _ = stream.write_all( &resp_len ).await;
+                            let _ = stream.write_all( &resp ).await;
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    let mut volume_flags = Vec::new();
+
+    // Automatically create and mount the /app/storage volume
+    let auto_storage_path = pod_dir.join( "storage" );
+    let _ = fs::create_dir_all( &auto_storage_path );
+    volume_flags.push( format!( "{}:/app/storage:Z", auto_storage_path.to_string_lossy() ) );
+
+    // Stage decrypted environment variables into a 0600 tmpfs file
+    let staged_env = StagedEnvFile::create(&effective_instance_id, &env_vars);
+    let tmpfs_env_path = staged_env.as_ref().map(|s| s.path.clone());
+
+    // --- Nginx reverse proxy setup ---
+    if !no_nginx_flag && !config_ports.is_empty()
+    {
+        if let Some( nginx_config ) = system::generate_nginx_config(
+            &instance_id,
+            sandbox_id,
+            &config_ports,
+            config_ingress.as_ref(),
+            config_replicas.as_ref(),
+            config_replica_sandboxes.as_deref(),
+        )
+        {
+            let _ = system::setup_nginx_proxy( &instance_id, &nginx_config );
+        }
+    }
+
+    let replica_count = config_replicas.as_ref().map( |r| std::cmp::max( r.count, 1 ) ).unwrap_or( 1 );
+    let replica_mode = config_replicas.as_ref().map( |r| r.mode.as_str() ).unwrap_or( "pod" );
+    let port_step = config_replicas.as_ref().map( |r| r.port_step ).unwrap_or( 1 );
+    let is_process_mode = replica_mode == "process" && replica_count > 1;
+
+    let base_port: u16 = config_ports.keys().next().and_then( |k| k.parse::<u16>().ok() ).unwrap_or( 80 );
+
+    let log_path = pod_dir.join( "instance.log" );
+    write_log_marker( &log_path, "Instance started" );
+
+    let mut children: Vec<std::process::Child> = Vec::new();
+
+    if is_process_mode
+    {
+        for w in 0..replica_count
+        {
+            let worker_port = base_port + ( w as u16 * port_step );
+            let worker_name = format!( "{}-{}", effective_instance_id, w );
+            let worker_extra_envs = [
+                ( "PORT", worker_port.to_string() ),
+                ( "WORKER_ID", w.to_string() ),
+                ( "REPLICA_INDEX", w.to_string() ),
+            ];
+
+            if is_dry_run
+            {
+                let mut sim_dir = pod_dir.clone();
+                if let Some( path_str ) = pod_dir.to_str()
+                {
+                    if path_str.contains( "sandbox/instances" )
+                    {
+                        let pkg_dir_str = path_str.replace( "sandbox/instances", "sandbox/packages" );
+                        let pkg_dir = Path::new( &pkg_dir_str );
+                        if pkg_dir.exists()
+                        {
+                            sim_dir = pkg_dir.to_path_buf();
+                        }
+                    }
+                }
+
+                println!( "Launching dry-run worker [{}] simulation: port {} in {}", w, worker_port, sim_dir.to_string_lossy() );
+
+                let mut cmd = Command::new( &command_parts[0] );
+                cmd.args( &command_parts[1..] )
+                    .current_dir( &sim_dir )
+                    .stdin( Stdio::null() )
+                    .stdout( Stdio::piped() )
+                    .stderr( Stdio::piped() );
+
+                if !config_package.is_empty()
+                {
+                    cmd.env( "npm_package_name", &config_package );
+                }
+                if !config_version.is_empty()
+                {
+                    cmd.env( "npm_package_version", &config_version );
+                }
+                for ( k, v ) in &env_vars
+                {
+                    cmd.env( k, v );
+                }
+                cmd.env( "PORT", worker_port.to_string() );
+                cmd.env( "WORKER_ID", w.to_string() );
+                cmd.env( "REPLICA_INDEX", w.to_string() );
+
+                let mut child_proc = cmd.spawn().expect( "Failed to spawn local simulation worker process" );
+                let stdout = child_proc.stdout.take();
+                let stderr = child_proc.stderr.take();
+                spawn_log_forwarders( stdout, stderr, log_path.clone(), Some( format!( "Worker {}", w ) ) );
+                children.push( child_proc );
+            }
+            else
+            {
+                let config = system::load_daemon_config();
+                let container_tool = if config.runtime == "docker" { "docker" } else { "podman" };
+                let container_name = format!( "aether-{}", worker_name );
+
+                run_cmd_args( container_tool, &[ "rm", "-f", &container_name ], is_dry_run );
+
+                let podman_args = get_podman_args(
+                    sandbox_id,
+                    &image_str,
+                    &command_parts,
+                    &volume_flags,
+                    &effective_instance_id,
+                    &config_package,
+                    &config_version,
+                    config_limits.as_ref(),
+                    tmpfs_env_path.as_deref(),
+                    Some( &worker_extra_envs ),
+                    Some( &container_name ),
+                );
+
+                println!( "Launching {} worker [{}] sandbox: {} {}", container_tool, w, container_tool, podman_args.join( " " ) );
+
+                let mut child_proc = Command::new( container_tool )
+                    .args( &podman_args )
+                    .stdin( Stdio::null() )
+                    .stdout( Stdio::piped() )
+                    .stderr( Stdio::piped() )
+                    .spawn()
+                    .expect( "Failed to spawn worker container sandbox" );
+
+                let stdout = child_proc.stdout.take();
+                let stderr = child_proc.stderr.take();
+                spawn_log_forwarders( stdout, stderr, log_path.clone(), Some( format!( "Worker {}", w ) ) );
+                children.push( child_proc );
+            }
+        }
+    }
+    else
+    {
+        let ( _worker_port, log_prefix, extra_envs ) = if let Some( idx ) = replica_index_arg
+        {
+            let p = base_port + ( idx as u16 * port_step );
+            (
+                p,
+                Some( format!( "Replica {}", idx ) ),
+                vec![
+                    ( "PORT", p.to_string() ),
+                    ( "WORKER_ID", idx.to_string() ),
+                    ( "REPLICA_INDEX", idx.to_string() ),
+                ],
+            )
+        }
+        else
+        {
+            (
+                base_port,
+                None,
+                vec![ ( "PORT", base_port.to_string() ) ],
+            )
+        };
+
+        if is_dry_run
+        {
+            let mut sim_dir = pod_dir.clone();
+            if let Some( path_str ) = pod_dir.to_str()
+            {
+                if path_str.contains( "sandbox/instances" )
+                {
+                    let pkg_dir_str = path_str.replace( "sandbox/instances", "sandbox/packages" );
+                    let pkg_dir = Path::new( &pkg_dir_str );
+                    if pkg_dir.exists()
+                    {
+                        sim_dir = pkg_dir.to_path_buf();
+                    }
+                }
+            }
+
+            println!( "========================================" );
+            println!( "             DRY RUN MODE               " );
+            println!( "========================================" );
+            println!( "Dry-run sandbox mode active. DNS proxy is running." );
+            println!( "Launching local simulation of pod command: {} in {}", command_parts.join( " " ), sim_dir.to_string_lossy() );
+
+            let mut cmd = Command::new( &command_parts[0] );
+            cmd.args( &command_parts[1..] )
+                .current_dir( &sim_dir )
+                .stdin( Stdio::null() )
+                .stdout( Stdio::piped() )
+                .stderr( Stdio::piped() );
+
+            if !config_package.is_empty()
+            {
+                cmd.env( "npm_package_name", &config_package );
+            }
+            if !config_version.is_empty()
+            {
+                cmd.env( "npm_package_version", &config_version );
+            }
+            for ( k, v ) in &env_vars
+            {
+                cmd.env( k, v );
+            }
+            for ( k, v ) in &extra_envs
+            {
+                cmd.env( k, v );
+            }
+
+            let mut child_proc = cmd.spawn().expect( "Failed to spawn local simulation process" );
+            let stdout = child_proc.stdout.take();
+            let stderr = child_proc.stderr.take();
+            spawn_log_forwarders( stdout, stderr, log_path.clone(), log_prefix );
+            children.push( child_proc );
+        }
+        else
+        {
+            let config = system::load_daemon_config();
+            let container_tool = if config.runtime == "docker" { "docker" } else { "podman" };
+            let container_name = format!( "aether-{}", effective_instance_id );
+
+            run_cmd_args( container_tool, &[ "rm", "-f", &container_name ], is_dry_run );
+
+            let podman_args = get_podman_args(
+                sandbox_id,
+                &image_str,
+                &command_parts,
+                &volume_flags,
+                &effective_instance_id,
+                &config_package,
+                &config_version,
+                config_limits.as_ref(),
+                tmpfs_env_path.as_deref(),
+                Some( &extra_envs ),
+                None,
+            );
+
+            println!( "Launching {} sandbox: {} {}", container_tool, container_tool, podman_args.join( " " ) );
+
+            let mut child_proc = Command::new( container_tool )
+                .args( &podman_args )
+                .stdin( Stdio::null() )
+                .stdout( Stdio::piped() )
+                .stderr( Stdio::piped() )
+                .spawn()
+                .expect( "Failed to spawn container sandbox" );
+
+            let stdout = child_proc.stdout.take();
+            let stderr = child_proc.stderr.take();
+            spawn_log_forwarders( stdout, stderr, log_path.clone(), log_prefix );
+            children.push( child_proc );
+        }
+    }
+
+    // Unlink decrypted tmpfs file from RAM once container tool has initialized
+    if !is_dry_run && staged_env.is_some()
+    {
+        let config = system::load_daemon_config();
+        let container_tool = if config.runtime == "docker" { "docker" } else { "podman" };
+        let check_container = if is_process_mode
+        {
+            format!( "aether-{}-{}", effective_instance_id, replica_count.saturating_sub( 1 ) )
+        }
+        else
+        {
+            format!( "aether-{}", effective_instance_id )
+        };
+        for _ in 0..15
+        {
+            let status = Command::new( container_tool )
+                .args( &[ "inspect", "--format", "{{.State.Running}}", &check_container ] )
+                .stdout( Stdio::null() )
+                .stderr( Stdio::null() )
+                .status();
+            if status.map_or( false, |s| s.success() )
+            {
+                break;
+            }
+            if children.iter_mut().any( |c| matches!( c.try_wait(), Ok( Some( _ ) ) ) )
+            {
+                break;
+            }
+            std::thread::sleep( Duration::from_millis( 100 ) );
+        }
+    }
+    drop( staged_env );
+
+    let instance_id_for_cleanup = effective_instance_id.clone();
+    let log_path_for_cleanup = log_path.clone();
+    let cleanup = move || {
+        println!( "\n--- Cleaning up sandbox resources ---" );
+
+        let config = system::load_daemon_config();
+        let container_tool = if config.runtime == "docker" { "docker" } else { "podman" };
+
+        if is_process_mode
+        {
+            for w in 0..replica_count
+            {
+                let worker_container = format!( "aether-{}-{}", instance_id_for_cleanup, w );
+                run_cmd_args( container_tool, &[ "stop", "-t", "1", &worker_container ], is_dry_run );
+                run_cmd_args( container_tool, &[ "rm", "-f", &worker_container ], is_dry_run );
+            }
+        }
+        else
+        {
+            let container_name = format!( "aether-{}", instance_id_for_cleanup );
+            run_cmd_args( container_tool, &[ "stop", "-t", "1", &container_name ], is_dry_run );
+            run_cmd_args( container_tool, &[ "rm", "-f", &container_name ], is_dry_run );
+        }
+
+        if !is_dry_run
+        {
+            let _ = system::teardown_nftables_pod( &instance_id_for_cleanup );
+            let _ = system::teardown_sandbox_network( &instance_id_for_cleanup, sandbox_id );
+        }
+        write_log_marker( &log_path_for_cleanup, "Instance stopped" );
+        println!( "Cleanup completed. Exiting." );
+        std::process::exit( 0 );
+    };
+
+    let ( wait_tx, wait_rx ) = tokio::sync::oneshot::channel();
+    std::thread::spawn( move || {
+        loop
+        {
+            let mut exited_idx = None;
+            let mut exited_status = None;
+            for ( idx, child ) in children.iter_mut().enumerate()
+            {
+                match child.try_wait()
+                {
+                    Ok( Some( status ) ) => {
+                        exited_idx = Some( idx );
+                        exited_status = Some( status );
+                        break;
+                    }
+                    Ok( None ) => {}
+                    Err(_) => {}
+                }
+            }
+            if let Some( status ) = exited_status
+            {
+                if let Some( idx ) = exited_idx
+                {
+                    println!( "Worker process [{}] exited with status: {}", idx, status );
+                }
+                let _ = wait_tx.send( Some( status ) );
+                break;
+            }
+            std::thread::sleep( Duration::from_millis( 100 ) );
+        }
+    });
+
+    let mut wait_rx = wait_rx;
+
+    #[cfg(unix)]
+    let mut sigterm = signal::unix::signal( signal::unix::SignalKind::terminate() ).expect( "Failed to register SIGTERM handler" );
+
+    #[cfg(unix)]
+    let received_signal = tokio::select! {
+        _ = signal::ctrl_c() => {
+            println!( "\nReceived shutdown signal." );
+            true
+        }
+        _ = sigterm.recv() => {
+            println!( "\nReceived SIGTERM." );
+            true
+        }
+        result = &mut wait_rx => {
+            if let Ok( Some( s ) ) = result
+            {
+                println!( "Sandbox process exited with status: {}", s );
+            }
+            false
+        }
+    };
+
+    #[cfg(not(unix))]
+    let received_signal = tokio::select! {
+        _ = signal::ctrl_c() => {
+            println!( "\nReceived shutdown signal." );
+            true
+        }
+        result = &mut wait_rx => {
+            if let Ok( Some( s ) ) = result
+            {
+                println!( "Sandbox process exited with status: {}", s );
+            }
+            false
+        }
+    };
+
+    if received_signal
+    {
+        let config = system::load_daemon_config();
+        let container_tool = if config.runtime == "docker" { "docker" } else { "podman" };
+
+        if is_process_mode
+        {
+            for w in 0..replica_count
+            {
+                let worker_container = format!( "aether-{}-{}", effective_instance_id, w );
+                run_cmd_args( container_tool, &[ "kill", "--signal", "TERM", &worker_container ], is_dry_run );
+            }
+        }
+        else
+        {
+            let container_name = format!( "aether-{}", effective_instance_id );
+            run_cmd_args( container_tool, &[ "kill", "--signal", "TERM", &container_name ], is_dry_run );
+        }
+
+        println!( "Waiting for containers to stop..." );
+        let _ = tokio::time::timeout( tokio::time::Duration::from_secs( 3 ), wait_rx ).await;
+
+        if is_process_mode
+        {
+            for w in 0..replica_count
+            {
+                let worker_container = format!( "aether-{}-{}", effective_instance_id, w );
+                run_cmd_args( container_tool, &[ "stop", "-t", "1", &worker_container ], is_dry_run );
+            }
+        }
+        else
+        {
+            let container_name = format!( "aether-{}", effective_instance_id );
+            run_cmd_args( container_tool, &[ "stop", "-t", "1", &container_name ], is_dry_run );
+        }
+    }
+
+    cleanup();
+    write_log_marker( &log_path, "Instance stopped" );
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns::{
+        make_dns_refused, matches_domain_pattern, parse_dns_answers_v4,
+        verify_upstream_dns_response,
+    };
+    use crate::nft::build_nft_set_batch;
+
+    #[test]
+    fn test_default_resource_limits_emit_runtime_flags() {
+        let daemon = system::AetherConfig::default();
+        let cpu = None.or(daemon.cpu_limit);
+        let memory = None::<String>.or(daemon.memory_limit);
+        let args = system::runtime_limit_args(cpu, memory.as_deref());
+        assert!(args.iter().any(|flag| flag == "--cpus=1"));
+        assert!(args.windows(2).any(|pair| pair[0] == "-m" && pair[1] == "512m"));
+    }
+
+    #[test]
+    fn test_matches_domain_exact() {
+        assert!(matches_domain_pattern("google.com", "google.com"));
+        assert!(matches_domain_pattern("Google.COM", "google.com"));
+        assert!(!matches_domain_pattern("www.google.com", "google.com"));
+        assert!(!matches_domain_pattern("api.sub.google.com", "google.com"));
+        assert!(!matches_domain_pattern("evilgoogle.com", "google.com"));
+        assert!(!matches_domain_pattern("google.com.evil", "google.com"));
+    }
+
+    #[test]
+    fn test_matches_domain_wildcard() {
+        assert!(matches_domain_pattern("foo.example.com", "*.example.com"));
+        assert!(matches_domain_pattern("bar.baz.example.com", "*.example.com"));
+        assert!(matches_domain_pattern("example.com", "*.example.com"));
+        assert!(!matches_domain_pattern("evilexample.com", "*.example.com"));
+        assert!(!matches_domain_pattern("example.com.evil", "*.example.com"));
+        assert!(!matches_domain_pattern("other.com", "*.example.com"));
+    }
+
+    #[test]
+    fn test_parse_dns_answers_v4() {
+        // Minimal DNS response: header + question "a.com" + one A answer 1.2.3.4
+        // Header: id=0x0001, flags=0x8180, qd=1, an=1, ns=0, ar=0
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&[0x00, 0x01]); // id
+        buf.extend_from_slice(&[0x81, 0x80]); // flags
+        buf.extend_from_slice(&[0x00, 0x01]); // qdcount
+        buf.extend_from_slice(&[0x00, 0x01]); // ancount
+        buf.extend_from_slice(&[0x00, 0x00]); // nscount
+        buf.extend_from_slice(&[0x00, 0x00]); // arcount
+        // Question: a.com
+        buf.push(1); buf.extend_from_slice(b"a");
+        buf.push(3); buf.extend_from_slice(b"com");
+        buf.push(0);
+        buf.extend_from_slice(&[0x00, 0x01]); // type A
+        buf.extend_from_slice(&[0x00, 0x01]); // class IN
+        // Answer: pointer to name, type A, class IN, ttl, rdlength 4, 1.2.3.4
+        buf.extend_from_slice(&[0xC0, 0x0C]); // name pointer to offset 12
+        buf.extend_from_slice(&[0x00, 0x01]); // type A
+        buf.extend_from_slice(&[0x00, 0x01]); // class IN
+        buf.extend_from_slice(&[0x00, 0x00, 0x00, 0x3C]); // ttl
+        buf.extend_from_slice(&[0x00, 0x04]); // rdlength
+        buf.extend_from_slice(&[1, 2, 3, 4]);
+
+        let ips = parse_dns_answers_v4(&buf);
+        assert_eq!(ips, vec!["1.2.3.4".to_string()]);
+    }
+
+    #[test]
+    fn test_make_dns_refused() {
+        let mut query = Vec::new();
+        query.extend_from_slice(&[0x12, 0x34]); // id
+        query.extend_from_slice(&[0x01, 0x00]); // flags RD
+        query.extend_from_slice(&[0x00, 0x01]); // qdcount
+        query.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        query.push(3); query.extend_from_slice(b"foo");
+        query.push(3); query.extend_from_slice(b"com");
+        query.push(0);
+        query.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+
+        let resp = make_dns_refused(&query);
+        assert!(resp.len() >= 12);
+        assert_eq!(resp[0], 0x12);
+        assert_eq!(resp[1], 0x34);
+        assert_eq!(resp[2] & 0x80, 0x80); // QR
+        assert_eq!(resp[3] & 0x0F, 0x03); // RCODE NXDOMAIN
+        assert_eq!(resp[3] & 0x80, 0x80); // RA=1 (Recursion Available)
+        assert_eq!(resp[6], 0); // ancount
+        assert_eq!(resp[7], 0);
+    }
+
+    #[test]
+    fn test_generate_nginx_config_with_websocket_and_rate_limit() {
+        let mut ports = HashMap::new();
+        ports.insert("8080".to_string(), "api.example.com".to_string());
+
+        let ingress = system::IngressConfig {
+            websocket: Some(true),
+            rate_limit: Some("100r/s".to_string()),
+            burst: Some(20),
+            client_max_body_size: Some("50m".to_string()),
+            proxy_timeout_seconds: Some(120),
+            drain_timeout_seconds: Some(10),
+        };
+
+        let conf = system::generate_nginx_config("inst123", 1, &ports, Some(&ingress), None, None).expect("Nginx config should be generated");
+        assert!(conf.contains("limit_req_zone $binary_remote_addr zone=rate_inst123:10m rate=100r/s;"));
+        assert!(conf.contains("limit_req zone=rate_inst123 burst=20 nodelay;"));
+        assert!(conf.contains("proxy_http_version 1.1;"));
+        assert!(conf.contains("proxy_set_header Upgrade $http_upgrade;"));
+        assert!(conf.contains("proxy_set_header Connection \"upgrade\";"));
+        assert!(conf.contains("client_max_body_size 50m;"));
+        assert!(conf.contains("proxy_read_timeout 120s;"));
+        assert!(conf.contains("proxy_send_timeout 120s;"));
+    }
+
+    #[test]
+    fn test_bounded_ip_cache() {
+        let mut cache = BoundedIpCache::new(3, &[]);
+        cache.insert("1.1.1.1".to_string());
+        cache.insert("2.2.2.2".to_string());
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains("1.1.1.1"));
+
+        // Add 3rd item (hits capacity)
+        let (inserted, evicted) = cache.insert_with_eviction("3.3.3.3".to_string());
+        assert!(inserted);
+        assert_eq!(evicted, None);
+        assert_eq!(cache.len(), 3);
+
+        // Add duplicate (should return false and not evict)
+        assert!(!cache.insert("3.3.3.3".to_string()));
+        assert_eq!(cache.len(), 3);
+
+        // Add 4th item (should evict 1.1.1.1)
+        let (inserted4, evicted4) = cache.insert_with_eviction("4.4.4.4".to_string());
+        assert!(inserted4);
+        assert_eq!(evicted4.as_deref(), Some("1.1.1.1"));
+        assert_eq!(cache.len(), 3);
+        assert!(!cache.contains("1.1.1.1"), "Oldest item 1.1.1.1 should have been evicted");
+        assert!(cache.contains("2.2.2.2"));
+        assert!(cache.contains("3.3.3.3"));
+        assert!(cache.contains("4.4.4.4"));
+
+        let batch = build_nft_set_batch(
+            "pod1",
+            &["4.4.4.4".to_string()],
+            &[("5.5.5.5".to_string(), vec![system::PortRange::Single(443)])],
+            &["1.1.1.1".to_string(), "2.2.2.2:80".to_string()],
+        );
+        assert!(batch.contains("delete element inet aether_pod_pod1 allowed_ips { 1.1.1.1 }"));
+        assert!(batch.contains("delete element inet aether_pod_pod1 allowed_ports { 2.2.2.2 . 80 }"));
+        assert!(batch.contains("add element inet aether_pod_pod1 allowed_ips { 4.4.4.4 }"));
+        assert!(batch.contains("add element inet aether_pod_pod1 allowed_ports { 5.5.5.5 . 443 }"));
+    }
+
+    #[test]
+    fn test_bounded_ip_cache_pinned_initial_never_evicted() {
+        let mut cache = BoundedIpCache::new(2, &["10.0.0.1".to_string()]);
+        assert!(cache.contains("10.0.0.1"));
+        assert_eq!(cache.insert_with_eviction("10.0.0.1".to_string()), (false, None));
+
+        let (ins1, ev1) = cache.insert_with_eviction("1.1.1.1".to_string());
+        assert!(ins1);
+        assert_eq!(ev1, None);
+
+        let (ins2, ev2) = cache.insert_with_eviction("2.2.2.2".to_string());
+        assert!(ins2);
+        assert_eq!(ev2, None);
+
+        let (ins3, ev3) = cache.insert_with_eviction("3.3.3.3".to_string());
+        assert!(ins3);
+        assert_eq!(ev3.as_deref(), Some("1.1.1.1"));
+        assert!(cache.contains("10.0.0.1"), "Pinned initial IP must never be evicted");
+        assert!(!cache.contains("1.1.1.1"));
+        assert!(cache.contains("2.2.2.2"));
+        assert!(cache.contains("3.3.3.3"));
+
+        let (ins4, ev4) = cache.insert_with_eviction("4.4.4.4".to_string());
+        assert!(ins4);
+        assert_eq!(ev4.as_deref(), Some("2.2.2.2"));
+        assert!(cache.contains("10.0.0.1"), "Pinned initial IP must never be evicted");
+
+        cache.retain_entries(|_| false);
+        assert!(cache.contains("10.0.0.1"), "Pinned initial IP must survive retain_entries");
+    }
+
+    #[test]
+    fn test_bounded_ip_cache_and_nft_batch_reject_invalid_entries() {
+        let cache = BoundedIpCache::new(
+            5,
+            &[
+                "10.0.0.1".to_string(),
+                "not_an_ip".to_string(),
+                "1.2.3.4:80 }; flush ruleset; #".to_string(),
+            ],
+        );
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains("10.0.0.1"));
+
+        let batch = build_nft_set_batch(
+            "pod1",
+            &[],
+            &[],
+            &["1.2.3.4:80 }; flush ruleset; #".to_string()],
+        );
+        assert!(batch.is_empty());
+    }
+
+    #[test]
+    fn test_staged_env_file_permissions_and_drop_unlink() {
+        let dir = std::env::temp_dir().join(format!("aether_staged_env_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut vars = HashMap::new();
+        vars.insert("SECRET_KEY".to_string(), "top-secret-value".to_string());
+
+        assert!(StagedEnvFile::create_in_dir("../evil", &vars, &dir).is_none());
+
+        let staged_path;
+        {
+            let staged = StagedEnvFile::create_in_dir("inst1", &vars, &dir).expect("should create staged env");
+            staged_path = staged.path.clone();
+            assert!(staged_path.exists());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&staged_path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "Staged env file must be created with 0600 permissions");
+            }
+        }
+        assert!(!staged_path.exists(), "Staged env file must be unlinked on Drop");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_verify_upstream_dns_response_rejects_spoofed_txid_and_src() {
+        let expected_src: std::net::SocketAddr = "8.8.8.8:53".parse().unwrap();
+        let spoofed_src: std::net::SocketAddr = "1.2.3.4:53".parse().unwrap();
+        let query = [0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+        let valid_resp = [0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 0];
+        let wrong_txid_resp = [0x99, 0x99, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 0];
+
+        assert!(verify_upstream_dns_response(&query, &valid_resp, expected_src, expected_src));
+        assert!(!verify_upstream_dns_response(&query, &valid_resp, spoofed_src, expected_src));
+        assert!(!verify_upstream_dns_response(&query, &wrong_txid_resp, expected_src, expected_src));
+    }
+
+    #[test]
+    fn test_matches_domain_pattern_wildcard() {
+        assert!(matches_domain_pattern("google.com", "*"));
+        assert!(matches_domain_pattern("api.ramp.global", "*"));
+        assert!(matches_domain_pattern("localhost", "*"));
+        assert!(matches_domain_pattern("api.ramp.global", "*.ramp.global"));
+        assert!(matches_domain_pattern("ramp.global", "*.ramp.global"));
+        assert!(!matches_domain_pattern("evilramp.global", "*.ramp.global"));
+        assert!(!matches_domain_pattern("other.com", "*.ramp.global"));
+    }
+
+    #[test]
+    fn test_nftables_rules_wildcard_and_restricted() {
+        let rules_wildcard = system::generate_nftables_rules("test_inst", 1, 5301, &[], None, &["*".to_string()]).unwrap();
+        assert!(rules_wildcard.contains("iifname \"veth_h1_test_in\" accept"));
+        assert!(!rules_wildcard.contains("reject with icmpx"));
+
+        let rules_restricted = system::generate_nftables_rules("test_inst", 1, 5301, &[], None, &["api.example.com".to_string()]).unwrap();
+        assert!(rules_restricted.contains("iifname \"veth_h1_test_in\" reject with icmpx type admin-prohibited"));
+    }
+
+    #[test]
+    fn test_veth_interface_names_in_host_and_netns_batch() {
+        let host_batch = system::generate_host_batch("sbkfkv_next", 2);
+        // Should contain veth_h2_sbkfkv and veth_s2_sbkfkv
+        assert!(host_batch.contains("link add veth_h2_sbkfkv type veth peer name veth_s2_sbkfkv"));
+        assert!(host_batch.contains("link set veth_s2_sbkfkv netns aether_ns_sbkfkv_next"));
+        assert!(host_batch.contains("link set veth_h2_sbkfkv up"));
+
+        let (veth_host, _) = system::get_veth_names("sbkfkv_next", 2);
+        assert_eq!(veth_host, "veth_h2_sbkfkv");
+    }
+
+    #[test]
+    fn test_get_podman_args_security_hardening()
+    {
+        let cmd = vec!["node".to_string(), "index.js".to_string()];
+        let volumes = vec!["/host/path:/app/storage:Z".to_string()];
+        let args = get_podman_args(
+            1,
+            "node:18",
+            &cmd,
+            &volumes,
+            "inst123",
+            "@corp/api",
+            "1.0.0",
+            None,
+            None,
+            None,
+            None,
+        );
+
+        assert!( args.contains( &"--security-opt=no-new-privileges".to_string() ) );
+        assert!( args.contains( &"--cap-drop=ALL".to_string() ) );
+        assert!( args.contains( &"--cap-add=NET_BIND_SERVICE".to_string() ) );
+        assert!( args.contains( &"--cap-add=CHOWN".to_string() ) );
+        assert!( args.contains( &"--cap-add=SETUID".to_string() ) );
+        assert!( args.contains( &"--cap-add=SETGID".to_string() ) );
+        assert!( !args.contains( &"--cap-add=DAC_OVERRIDE".to_string() ) );
+        assert!( args.contains( &"--cap-add=KILL".to_string() ) );
+        assert!( args.contains( &"--pids-limit=1024".to_string() ) );
+    }
+
+    #[test]
+    fn test_parse_domain_allow_rules() {
+        let patterns = vec![
+            "google.com".to_string(),
+            "domain:80,443,8000-8080".to_string(),
+            "*.ramp.global:443".to_string(),
+        ];
+
+        let rules = parse_domain_allow_rules(&patterns);
+        assert_eq!(rules.len(), 3);
+        assert_eq!(rules[0].pattern, "google.com");
+        assert!(rules[0].ports.is_empty());
+
+        assert_eq!(rules[1].pattern, "domain");
+        assert_eq!(rules[1].ports, vec![
+            system::PortRange::Single(80),
+            system::PortRange::Single(443),
+            system::PortRange::Range(8000, 8080),
+        ]);
+
+        assert_eq!(rules[2].pattern, "*.ramp.global");
+        assert_eq!(rules[2].ports, vec![system::PortRange::Single(443)]);
+    }
+
+    #[test]
+    fn test_bounded_ip_cache_with_ports() {
+        let initial = vec![
+            "1.1.1.1".to_string(),
+            "2.2.2.2:80,443".to_string(),
+        ];
+        let cache = BoundedIpCache::new(5, &initial);
+        assert!(cache.contains("1.1.1.1"));
+        assert!(cache.contains("2.2.2.2:80"));
+        assert!(cache.contains("2.2.2.2:443"));
+        assert!(!cache.contains("2.2.2.2"));
+    }
+
+    #[test]
+    fn test_parse_dns_answers_v4_and_v6_aaaa()
+    {
+        // DNS response with 2 answers: one A (1.2.3.4) and one AAAA (2001:db8::1)
+        let mut buf = Vec::new();
+        buf.extend_from_slice( &[0x00, 0x01] ); // id
+        buf.extend_from_slice( &[0x81, 0x80] ); // flags
+        buf.extend_from_slice( &[0x00, 0x01] ); // qdcount = 1
+        buf.extend_from_slice( &[0x00, 0x02] ); // ancount = 2
+        buf.extend_from_slice( &[0x00, 0x00] ); // nscount
+        buf.extend_from_slice( &[0x00, 0x00] ); // arcount
+        // Question: a.com AAAA IN
+        buf.push( 1 ); buf.extend_from_slice( b"a" );
+        buf.push( 3 ); buf.extend_from_slice( b"com" );
+        buf.push( 0 );
+        buf.extend_from_slice( &[0x00, 0x1C] ); // type AAAA (28)
+        buf.extend_from_slice( &[0x00, 0x01] ); // class IN
+        // Answer 1: A record 1.2.3.4
+        buf.extend_from_slice( &[0xC0, 0x0C] );
+        buf.extend_from_slice( &[0x00, 0x01] ); // type A (1)
+        buf.extend_from_slice( &[0x00, 0x01] ); // class IN
+        buf.extend_from_slice( &[0x00, 0x00, 0x00, 0x3C] ); // ttl
+        buf.extend_from_slice( &[0x00, 0x04] ); // rdlength 4
+        buf.extend_from_slice( &[1, 2, 3, 4] );
+        // Answer 2: AAAA record 2001:db8::1
+        buf.extend_from_slice( &[0xC0, 0x0C] );
+        buf.extend_from_slice( &[0x00, 0x1C] ); // type AAAA (28)
+        buf.extend_from_slice( &[0x00, 0x01] ); // class IN
+        buf.extend_from_slice( &[0x00, 0x00, 0x00, 0x3C] ); // ttl
+        buf.extend_from_slice( &[0x00, 0x10] ); // rdlength 16
+        let ipv6_octets = "2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap().octets();
+        buf.extend_from_slice( &ipv6_octets );
+
+        let ips = crate::dns::parse_dns_answers( &buf );
+        assert_eq!( ips, vec!["1.2.3.4".to_string(), "2001:db8::1".to_string()] );
+    }
+
+    #[test]
+    fn test_bounded_ip_cache_and_nft_batch_dual_stack_ipv6()
+    {
+        let initial = vec![
+            "2606:4700:4700::1111".to_string(),
+            "[2001:4860:4860::8888]:443,8443".to_string(),
+        ];
+        let mut cache = BoundedIpCache::new( 2, &initial );
+        assert!( cache.contains( "2606:4700:4700::1111" ) );
+        assert!( cache.contains( "[2001:4860:4860::8888]:443" ) );
+        assert!( cache.contains( "[2001:4860:4860::8888]:8443" ) );
+
+        let ( ins1, ev1 ) = cache.insert_with_eviction( "2001:db8::1".to_string() );
+        assert!( ins1 );
+        assert_eq!( ev1, None );
+
+        let ( ins2, ev2 ) = cache.insert_with_eviction( "[2001:db8::2]:443".to_string() );
+        assert!( ins2 );
+        assert_eq!( ev2, None );
+
+        let ( ins3, ev3 ) = cache.insert_with_eviction( "2001:db8::3".to_string() );
+        assert!( ins3 );
+        assert_eq!( ev3.as_deref(), Some( "2001:db8::1" ) );
+
+        let batch = build_nft_set_batch(
+            "podv6",
+            &["1.1.1.1".to_string(), "2001:db8::3".to_string()],
+            &[
+                ( "2.2.2.2".to_string(), vec![system::PortRange::Single( 80 )] ),
+                ( "2001:db8::4".to_string(), vec![system::PortRange::Single( 443 )] ),
+            ],
+            &[
+                "2001:db8::1".to_string(),
+                "[2001:db8::2]:443".to_string(),
+            ],
+        );
+
+        assert!( batch.contains( "delete element inet aether_pod_podv6 allowed_ips_v6 { 2001:db8::1 }" ) );
+        assert!( batch.contains( "delete element inet aether_pod_podv6 allowed_ports_v6 { 2001:db8::2 . 443 }" ) );
+        assert!( batch.contains( "add element inet aether_pod_podv6 allowed_ips { 1.1.1.1 }" ) );
+        assert!( batch.contains( "add element inet aether_pod_podv6 allowed_ips_v6 { 2001:db8::3 }" ) );
+        assert!( batch.contains( "add element inet aether_pod_podv6 allowed_ports { 2.2.2.2 . 80 }" ) );
+        assert!( batch.contains( "add element inet aether_pod_podv6 allowed_ports_v6 { 2001:db8::4 . 443 }" ) );
+    }
+}
+

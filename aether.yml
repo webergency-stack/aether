@@ -1,0 +1,9 @@
+# Aether Configuration
+runtime: podman
+api_bind: 127.0.0.1:8585
+instances_path: /var/lib/aether/instances
+
+# Default resource limits. Omit to use 1 CPU and 512m.
+# Set either key to null to leave that dimension uncapped.
+# cpu_limit: 1.0
+# memory_limit: 512m

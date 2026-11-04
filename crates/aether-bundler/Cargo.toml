@@ -1,0 +1,18 @@
+[package]
+name = "aether-bundler"
+version = "0.2.0"
+edition = "2024"
+
+[[bin]]
+name = "aether-bundler"
+path = "src/main.rs"
+
+[dependencies]
+webergency-stack-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+rusty-s3 = "0.5"
+chrono = { workspace = true }
+aether-common = { workspace = true }
+

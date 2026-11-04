@@ -1,0 +1,19 @@
+[package]
+name = "aether-cli"
+version = "0.2.0"
+edition = "2024"
+
+[[bin]]
+name = "aether-cli"
+path = "src/main.rs"
+
+[dependencies]
+webergency-stack-core = { workspace = true }
+aether-common = { workspace = true }
+crossterm = "0.27"
+ureq = { version = "2.9", features = ["json"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+signal-hook = "0.3"
+chrono = { workspace = true }
