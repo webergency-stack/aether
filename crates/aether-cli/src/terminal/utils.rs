@@ -215,28 +215,11 @@ pub fn find_timestamp_syslog(line: &str) -> Option<usize> {
     None
 }
 
-pub fn parse_any_date(target: &str) -> Option<chrono::NaiveDateTime> {
-    let t = target.trim();
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S") {
-        return Some(dt);
-    }
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S") {
-        return Some(dt);
-    }
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(t, "%d/%b/%Y:%H:%M:%S") {
-        return Some(dt);
-    }
-    let current_year = chrono::Local::now().format("%Y").to_string();
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(&format!("{} {}", current_year, t), "%Y %b %e %H:%M:%S") {
-        return Some(dt);
-    }
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(&format!("{} {}", current_year, t), "%Y %b %d %H:%M:%S") {
-        return Some(dt);
-    }
-    None
+pub fn parse_any_date(target: &str) -> Option<webergency_stack_core::time::UtcDateTime> {
+    webergency_stack_core::time::UtcDateTime::parse_any_date(target)
 }
 
-pub fn extract_and_parse_date(line: &str) -> Option<chrono::NaiveDateTime> {
+pub fn extract_and_parse_date(line: &str) -> Option<webergency_stack_core::time::UtcDateTime> {
     if let Some(pos) = find_timestamp_iso(line) {
         return parse_any_date(&line[pos..pos+19]);
     }

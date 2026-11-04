@@ -960,8 +960,8 @@ fn run_bundler( args: &[String], temp_dir_to_clean: &mut Option<PathBuf> ) -> Re
             "version": "latest",
             "enabled": true,
             "events": {
-                "created": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                "updated": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                "created": webergency_stack_core::time::UtcDateTime::now().to_rfc3339(),
+                "updated": webergency_stack_core::time::UtcDateTime::now().to_rfc3339(),
             },
             "sandbox": sandbox_json,
         });

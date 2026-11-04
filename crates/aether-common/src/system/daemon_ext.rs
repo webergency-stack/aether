@@ -613,10 +613,9 @@ fn parse_cert_info(cert_path: &str) -> Option<(String, Vec<String>)> {
             while cleaned_date.contains("  ") {
                 cleaned_date = cleaned_date.replace("  ", " ");
             }
-            if let Ok(dt) = chrono::DateTime::parse_from_str(&format!("{} +0000", cleaned_date.replace("GMT", "").replace("UTC", "").trim()), "%b %d %H:%M:%S %Y %z") {
-                dt.format("%Y-%m-%d %H:%M").to_string()
-            } else if let Ok(dt) = chrono::DateTime::parse_from_str(&format!("{} +0000", cleaned_date.replace("GMT", "").replace("UTC", "").trim()), "%b %e %H:%M:%S %Y %z") {
-                dt.format("%Y-%m-%d %H:%M").to_string()
+            let raw = cleaned_date.replace("GMT", "").replace("UTC", "");
+            if let Some(dt) = webergency_stack_core::time::UtcDateTime::parse_any_date(raw.trim()) {
+                format!("{:04}-{:02}-{:02} {:02}:{:02}", dt.year, dt.month, dt.day, dt.hour, dt.minute)
             } else {
                 expiration
             }

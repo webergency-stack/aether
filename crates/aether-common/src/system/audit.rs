@@ -1,7 +1,7 @@
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use chrono::Utc;
+use webergency_stack_core::time::UtcDateTime;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -46,7 +46,7 @@ pub fn log_audit(
     details: Option<serde_json::Value>,
 ) {
     let entry = AuditEntry {
-        timestamp: Utc::now().to_rfc3339(),
+        timestamp: UtcDateTime::now().to_rfc3339(),
         event: event.to_string(),
         actor: actor.to_string(),
         target: target.map(|s| s.to_string()),

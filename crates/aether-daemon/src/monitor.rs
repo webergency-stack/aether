@@ -286,7 +286,7 @@ pub fn start_kmsg_egress_listener(instances_path: std::path::PathBuf) {
                     continue;
                 }
                 let inst_egress_log = instances_path.join(&ev.instance_id).join("egress.log");
-                let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                let ts = webergency_stack_core::time::UtcDateTime::now().format("%Y-%m-%d %H:%M:%S");
                 let entry_line = ev.to_egress_log_line(&ts);
 
                 if let Ok(mut out_f) = std::fs::OpenOptions::new()
@@ -392,8 +392,7 @@ pub fn start_background_monitor(
                             };
                             p.rss = sp.memory() / 1024;
                             p.started_at =
-                                chrono::DateTime::from_timestamp(sp.start_time() as i64, 0)
-                                    .map(|dt| dt.to_rfc3339());
+                                Some(webergency_stack_core::time::UtcDateTime::from_unix_secs(sp.start_time()).to_rfc3339());
                             p.uptime = None;
                         }
                     }
@@ -1035,7 +1034,7 @@ pub fn start_background_monitor(
                     serde_json::to_value(&load_average).unwrap_or_default(),
                 );
                 let host_boot_time =
-                    chrono::Utc::now() - chrono::Duration::seconds(uptime as i64);
+                    webergency_stack_core::time::UtcDateTime::now() - std::time::Duration::from_secs(uptime);
                 let host_started_at = host_boot_time.to_rfc3339();
                 snapshot.insert(
                     "startedAt".into(),

@@ -188,8 +188,7 @@ pub fn get_process_list( sys: &mut System ) -> Vec<ProcessInfo>
             0.0
         };
 
-        let started_at = chrono::DateTime::from_timestamp( proc.start_time() as i64, 0 )
-            .map( |dt| dt.to_rfc3339() );
+        let started_at = Some( webergency_stack_core::time::UtcDateTime::from_unix_secs( proc.start_time() ).to_rfc3339() );
 
         list.push( ProcessInfo
         {
@@ -289,8 +288,7 @@ pub fn find_instance_processes_fast() -> Vec<ProcessInfo> {
             .ok()
             .and_then(|m| m.modified().ok())
             .map(|systime| {
-                let dt: chrono::DateTime<chrono::Utc> = systime.into();
-                dt.to_rfc3339()
+                webergency_stack_core::time::UtcDateTime::from_system_time(systime).to_rfc3339()
             });
 
         list.push(ProcessInfo {
@@ -641,8 +639,7 @@ pub fn get_systemctl_services( sys: &System ) -> Vec<ServiceInfo>
                     let started_at = if let Some( spid ) = service_pid
                     {
                         sys.process( sysinfo::Pid::from( spid as usize ))
-                            .and_then( |p| chrono::DateTime::from_timestamp( p.start_time() as i64, 0 ))
-                            .map( |dt| dt.to_rfc3339() )
+                            .map( |p| webergency_stack_core::time::UtcDateTime::from_unix_secs( p.start_time() ).to_rfc3339() )
                     }
                     else
                     {

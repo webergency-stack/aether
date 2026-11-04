@@ -117,7 +117,7 @@ pub fn parse_yaml( content: &str ) -> Option<serde_json::Value>
 }
 
 pub fn get_current_timestamp() -> String {
-    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+    webergency_stack_core::time::UtcDateTime::now().format("%Y-%m-%d %H:%M:%S")
 }
 
 pub fn write_log_marker(log_path: &Path, event: &str) {

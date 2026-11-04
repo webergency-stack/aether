@@ -51,7 +51,7 @@ pub fn create_instance_backup(
         return Err( format!( "Instance '{}' not found on filesystem or registry", instance_id ) );
     }
 
-    let timestamp = chrono::Utc::now().format( "%Y%m%d_%H%M%S" ).to_string();
+    let timestamp = webergency_stack_core::time::UtcDateTime::now().format( "%Y%m%d_%H%M%S" );
     let default_filename = format!( "{}_backup_{}.tar.gz", instance_id, timestamp );
     let managed_dir = get_managed_backups_dir();
 
@@ -389,7 +389,7 @@ pub fn restore_instance_backup( backup_path: &Path, passphrase: Option<&str> ) -
     let temp_extract = std::env::temp_dir().join( format!(
         "aether_restore_{}_{}",
         std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or( 0 )
+        webergency_stack_core::time::UtcDateTime::now_nanos()
     ) );
     let _ = fs::create_dir_all( &temp_extract );
 

@@ -36,8 +36,7 @@ pub fn get_veth_names( instance_id: &str, sandbox_id: u32 ) -> (String, String)
 }
 
 pub fn get_current_iso_time() -> String {
-    let now: chrono::DateTime<chrono::Utc> = chrono::Utc::now();
-    now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    webergency_stack_core::time::UtcDateTime::now().to_rfc3339()
 }
 
 /// Computes the elapsed duration in seconds from an ISO-8601 (RFC3339) or Unix timestamp string to now.
@@ -46,9 +45,9 @@ pub fn calculate_uptime_secs(started_at: Option<&str>) -> u64 {
     let trimmed = s.trim();
     if trimmed.is_empty() { return 0; }
 
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
-        let now = chrono::Utc::now();
-        return (now - dt.with_timezone(&chrono::Utc)).num_seconds().max(0) as u64;
+    if let Ok(dt) = webergency_stack_core::time::UtcDateTime::parse_rfc3339(trimmed) {
+        let now = webergency_stack_core::time::UtcDateTime::now();
+        return now.to_unix_secs().saturating_sub(dt.to_unix_secs());
     }
 
     if let Ok(ts) = trimmed.parse::<u64>() {
@@ -778,7 +777,7 @@ mod tests {
         assert_eq!(calculate_uptime_secs(Some("")), 0);
 
         // 30 seconds ago
-        let past = chrono::Utc::now() - chrono::Duration::seconds(30);
+        let past = webergency_stack_core::time::UtcDateTime::now() - std::time::Duration::from_secs(30);
         let past_iso = past.to_rfc3339();
         let secs = calculate_uptime_secs(Some(&past_iso));
         assert!(secs >= 29 && secs <= 32);

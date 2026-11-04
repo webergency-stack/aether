@@ -2060,7 +2060,7 @@ impl TerminalManager {
         let scan_start = log_len.saturating_sub(100);
         
         let mut detected_format = "YYYY-MM-DD HH:MM:SS";
-        let mut sample_value = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let mut sample_value = webergency_stack_core::time::UtcDateTime::now().format("%Y-%m-%d %H:%M:%S");
 
         for idx in (scan_start..log_len).rev() {
             let line = crate::terminal::utils::strip_ansi(&self.inspect_log_lines[idx]);
