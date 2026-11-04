@@ -98,9 +98,9 @@ pub fn publish_nginx_after_health_gate(instance_id: &str) {
         results.clear();
         for (idx, (ip, port)) in endpoints.iter().enumerate() {
             let url = format!("http://{}:{}{}", ip, port, hc.path);
-            let ok = ureq::get(&url)
+            let ok = webergency_stack_core::http::HttpClient::new()
                 .timeout(timeout)
-                .call()
+                .get(&url)
                 .map(|resp| resp.status() == hc.expected_status)
                 .unwrap_or(false);
             if !ok {
@@ -339,7 +339,9 @@ pub fn rollout_pod_blue_green(
                 let url = format!( "http://{}:{}{}", cand_ip, cand_port, hc.path );
                 let timeout_dur = std::time::Duration::from_secs( std::cmp::max( hc.timeout_seconds, 1 ) as u64 );
 
-                let res = ureq::get( &url ).timeout( timeout_dur ).call();
+                let res = webergency_stack_core::http::HttpClient::new()
+                    .timeout( timeout_dur )
+                    .get( &url );
                 match res {
                     Ok(resp) if resp.status() == hc.expected_status => {},
                     _ => {

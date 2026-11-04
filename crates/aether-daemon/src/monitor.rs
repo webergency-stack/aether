@@ -327,9 +327,6 @@ pub fn start_background_monitor(
         let mut cached_services: Vec<system::ServiceInfo> = Vec::new();
         let mut cached_disks: Vec<system::DiskInfo> = Vec::new();
         let mut cached_certs: Vec<system::CertificateInfo> = Vec::new();
-        let health_agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(2))
-            .build();
         let mut previous_instance_statuses: HashMap<String, (String, Option<u32>)> = HashMap::new();
         let mut missed_ticks: HashMap<String, u32> = HashMap::new();
         let mut metrics_tick: u32 = 0;
@@ -701,16 +698,15 @@ pub fn start_background_monitor(
                                         )]
                                     };
 
-                                let probe_agent = health_agent.clone();
                                 let probe_results: Vec<(usize, bool)> =
                                     tokio::task::spawn_blocking(move || {
+                                        let probe_client = webergency_stack_core::http::HttpClient::new()
+                                            .timeout(Duration::from_secs(timeout));
                                         replica_targets
                                             .into_iter()
                                             .map(|(idx, url)| {
-                                                let status = probe_agent
+                                                let status = probe_client
                                                     .get(&url)
-                                                    .timeout(Duration::from_secs(timeout))
-                                                    .call()
                                                     .map(|res| res.status())
                                                     .unwrap_or(0);
                                                 (idx, status == expected_status)

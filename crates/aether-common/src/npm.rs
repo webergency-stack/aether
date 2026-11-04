@@ -68,27 +68,25 @@ impl NpmClient
         let (registry_url, token) = self.resolve_registry( package );
         let url = Self::encode_package_url( &registry_url, package );
 
-        let mut req = ureq::get( &url )
-            .set( "Accept", "application/json" );
+        let mut client = webergency_stack_core::http::HttpClient::new()
+            .header( "Accept", "application/json" );
 
         if let Some( ref tok ) = token
         {
-            req = req.set( "Authorization", &format!( "Bearer {}", tok ) );
+            client = client.header( "Authorization", format!( "Bearer {}", tok ) );
         }
 
-        match req.call()
+        let resp = client.get( &url )?;
+
+        if( resp.is_success() )
         {
-            Ok( resp ) => {
-                resp.into_json::<serde_json::Value>()
-                    .map_err( |e| format!( "Failed to parse JSON response: {}", e ) )
-            }
-            Err( ureq::Error::Status( code, resp ) ) => {
-                let err_detail = resp.into_string().unwrap_or_default();
-                Err( format!( "Registry returned status code {} (response: {})", code, err_detail ) )
-            }
-            Err( e ) => {
-                Err( format!( "HTTP request failed: {}", e ) )
-            }
+            serde_json::from_slice( &resp.body )
+                .map_err( |e| format!( "Failed to parse JSON response: {}", e ) )
+        }
+        else
+        {
+            let err_detail = resp.text().unwrap_or_default();
+            Err( format!( "Registry returned status code {} (response: {})", resp.status_code, err_detail ) )
         }
     }
 }

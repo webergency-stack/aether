@@ -15,7 +15,6 @@ sysinfo = { version = "0.30", default-features = false }
 tower-http = { version = "0.5", features = ["cors", "fs"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 async-stream = "0.3"
-ureq = { version = "2.9", features = ["json"] }
 mimalloc = { version = "0.1", default-features = false }
 libc = "0.2"
 
