@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
-use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
+use webergency_stack_core::storage::s3::S3Client;
 
 #[derive(Deserialize, Debug)]
 struct PackageJson
@@ -1199,30 +1199,23 @@ fn run_bundler( args: &[String], temp_dir_to_clean: &mut Option<PathBuf> ) -> Re
             StorageTarget::S3( s3 ) => {
                 println!( "Uploading bundle via S3 to bucket: {}...", s3.bucket );
 
-                let endpoint = match( s3.endpoint.parse() )
+                let client = S3Client::new(
+                    &s3.endpoint,
+                    &s3.bucket,
+                    &s3.region,
+                    &s3.access_key_id,
+                    &s3.secret_access_key,
+                );
+
+                let url = match( client.presign_put_url( &bundle_filename, std::time::Duration::from_secs( 3600 ) ) )
                 {
-                    Ok( url ) => url,
+                    Ok( u ) => u,
                     Err( err ) => {
                         let _ = fs::remove_file( &bundle_path );
 
-                        return Err( format!( "Failed to parse S3 endpoint URL: {}", err ));
+                        return Err( format!( "Failed to generate S3 presigned URL: {}", err ) );
                     }
                 };
-
-                let bucket = match( Bucket::new( endpoint, UrlStyle::Path, s3.bucket.clone(), s3.region.clone() ))
-                {
-                    Ok( b ) => b,
-                    Err( err ) => {
-                        let _ = fs::remove_file( &bundle_path );
-
-                        return Err( format!( "Failed to create S3 bucket client: {}", err ));
-                    }
-                };
-
-                let credentials = Credentials::new( s3.access_key_id.clone(), s3.secret_access_key.clone() );
-                let action = bucket.put_object( Some( &credentials ), &bundle_filename );
-
-                let url = action.sign( std::time::Duration::from_secs( 3600 ));
 
                 let mut curl_cmd = Command::new( "curl" );
                 curl_cmd
@@ -1230,7 +1223,7 @@ fn run_bundler( args: &[String], temp_dir_to_clean: &mut Option<PathBuf> ) -> Re
                     .arg( "PUT" )
                     .arg( "-T" )
                     .arg( &bundle_path )
-                    .arg( url.as_str() );
+                    .arg( &url );
 
                 let status = curl_cmd.status();
 

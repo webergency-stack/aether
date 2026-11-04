@@ -5,14 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use argon2::{
-    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
-    Algorithm, Argon2, Params, Version,
-};
 use serde::{Deserialize, Serialize};
 use webergency_stack_core::crypto::{
     constant_time_eq as core_constant_time_eq,
     random_bytes, Sha256, to_hex,
+    argon2::{hash_password_with_params, verify_password as core_verify_password},
 };
 
 /// OWASP Argon2id: 19 MiB, 2 iterations, parallelism 1.
@@ -334,28 +331,13 @@ fn validate_password_length(password: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn argon2() -> Result<Argon2<'static>, String> {
-    let params = Params::new(ARGON2_M_KIB, ARGON2_T, ARGON2_P, None)
-        .map_err(|e| format!("argon2 params: {e}"))?;
-    Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
-}
-
 fn hash_password(password: &str) -> Result<String, String> {
-    let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
-    let hash = argon2()?
-        .hash_password(password.as_bytes(), &salt)
-        .map_err(|e| format!("hash failed: {e}"))?;
-    Ok(hash.to_string())
+    let salt = random_bytes(16).map_err(|e| e.to_string())?;
+    hash_password_with_params(password, &salt, ARGON2_M_KIB, ARGON2_T, ARGON2_P, 32)
 }
 
 fn verify_password(password: &str, encoded: &str) -> bool {
-    let Ok(parsed) = PasswordHash::new(encoded) else {
-        return false;
-    };
-    let Ok(hasher) = argon2() else {
-        return false;
-    };
-    hasher.verify_password(password.as_bytes(), &parsed).is_ok()
+    core_verify_password(password, encoded)
 }
 
 fn new_session_id() -> String {
