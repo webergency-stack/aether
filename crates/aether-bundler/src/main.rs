@@ -5,10 +5,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::collections::HashMap;
-use serde::{Deserialize, Serialize};
+use webergency_stack_core::config::{ConfigValue, ToJson, FromJson};
 use webergency_stack_core::storage::s3::S3Client;
 
-#[derive(Deserialize, Debug)]
+#[derive(Debug, Clone, Default)]
 struct PackageJson
 {
     name        : Option<String>,
@@ -18,8 +18,31 @@ struct PackageJson
     scripts     : Option<HashMap<String, String>>
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(rename_all = "camelCase")]
+impl ToJson for PackageJson {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "name": self.name,
+            "version": self.version,
+            "main": self.main,
+            "container": self.container,
+            "scripts": self.scripts
+        })
+    }
+}
+
+impl FromJson for PackageJson {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            name: val.get_as_opt("name")?,
+            version: val.get_as_opt("version")?,
+            main: val.get_as_opt("main")?,
+            container: val.get_as_opt("container")?,
+            scripts: val.get_as_opt("scripts")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 struct VpnConfig
 {
     interface   : Option<String>,
@@ -27,33 +50,125 @@ struct VpnConfig
     ips         : Option<Vec<String>>
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(rename_all = "camelCase")]
+impl ToJson for VpnConfig {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "interface": self.interface,
+            "allowedIps": self.allowed_ips,
+            "ips": self.ips
+        })
+    }
+}
+
+impl FromJson for VpnConfig {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        let allowed_ips = val.get_as_opt("allowedIPs")?.or_else(|| val.get_as_opt("allowedIps").ok().flatten());
+        Ok(Self {
+            interface: val.get_as_opt("interface")?,
+            allowed_ips,
+            ips: val.get_as_opt("ips")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 struct VpnSandboxConfig
 {
     interface   : String,
     allowed_ips : Vec<String>
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(rename_all = "camelCase")]
+impl ToJson for VpnSandboxConfig {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "interface": self.interface,
+            "allowedIPs": self.allowed_ips
+        })
+    }
+}
+
+impl FromJson for VpnSandboxConfig {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            interface: val.get_as("interface")?,
+            allowed_ips: val.get_as_or("allowedIPs", val.get_as_or("allowed_ips", Vec::new())),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 struct ContainerConfig
 {
     runtime         : Option<String>,
     web_build_dir   : Option<String>,
     allowed_domains : Option<Vec<String>>,
     domains         : Option<Vec<String>>,
-    #[serde(rename = "allowedIPs", alias = "allowedIps", default)]
     allowed_ips     : Option<Vec<String>>,
     ips             : Option<Vec<String>>,
     ports           : Option<HashMap<String, String>>,
     image           : Option<String>,
-    command         : Option<serde_json::Value>,
-    entrypoint      : Option<serde_json::Value>,
+    command         : Option<ConfigValue>,
+    entrypoint      : Option<ConfigValue>,
     vpn             : Option<VpnConfig>
 }
 
-fn json_value_as_string( v: &serde_json::Value ) -> Option<String>
+impl ToJson for ContainerConfig {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "runtime": self.runtime,
+            "webBuildDir": self.web_build_dir,
+            "allowedDomains": self.allowed_domains,
+            "domains": self.domains,
+            "allowedIPs": self.allowed_ips,
+            "ips": self.ips,
+            "ports": self.ports,
+            "image": self.image,
+            "command": self.command,
+            "entrypoint": self.entrypoint,
+            "vpn": self.vpn
+        })
+    }
+}
+
+impl FromJson for ContainerConfig {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        let allowed_ips = val.get_as_opt("allowedIPs")?.or_else(|| val.get_as_opt("allowedIps").ok().flatten());
+        let allowed_domains = val.get_as_opt("allowedDomains")?.or_else(|| val.get_as_opt("allowed_domains").ok().flatten());
+        let web_build_dir = val.get_as_opt("webBuildDir")?.or_else(|| val.get_as_opt("web_build_dir").ok().flatten());
+
+        let ports = if let Some(ports_val) = val.get_flexible("ports") {
+            if let Some(obj) = ports_val.as_object() {
+                let mut pmap = HashMap::new();
+                for (k, v) in obj {
+                    if let Some(s) = json_value_as_string(v) {
+                        pmap.insert(k.clone(), s);
+                    }
+                }
+                Some(pmap)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Ok(Self {
+            runtime: val.get_as_opt("runtime")?,
+            web_build_dir,
+            allowed_domains,
+            domains: val.get_as_opt("domains")?,
+            allowed_ips,
+            ips: val.get_as_opt("ips")?,
+            ports,
+            image: val.get_as_opt("image")?,
+            command: val.get_flexible("command").cloned(),
+            entrypoint: val.get_flexible("entrypoint").cloned(),
+            vpn: val.get_as_opt("vpn")?,
+        })
+    }
+}
+
+fn json_value_as_string( v: &ConfigValue ) -> Option<String>
 {
     if let Some( s ) = v.as_str() { return Some( s.to_string() ); }
     if let Some( n ) = v.as_i64() { return Some( n.to_string() ); }
@@ -66,89 +181,81 @@ fn json_value_as_string( v: &serde_json::Value ) -> Option<String>
     None
 }
 
-/// Coerce numeric port map values to strings so ContainerConfig deserializes cleanly.
-fn normalize_container_config_value( mut v: serde_json::Value ) -> serde_json::Value
+fn parse_container_config_from_manifest( parsed: &ConfigValue, source: &str ) -> Result<ContainerConfig, String>
 {
-    if let Some( ports ) = v.get_mut( "ports" ).and_then( |p| p.as_object_mut() )
-    {
-        let keys: Vec<String> = ports.keys().cloned().collect();
-        for k in keys
-        {
-            if let Some( val ) = ports.get( &k ).cloned()
-            {
-                if let Some( s ) = json_value_as_string( &val )
-                {
-                    ports.insert( k, serde_json::Value::String( s ) );
-                }
-            }
-        }
-    }
-    v
-}
-
-fn parse_container_config_from_manifest( parsed: &serde_json::Value, source: &str ) -> Result<ContainerConfig, String>
-{
-    // Prefer nested `container` when present; otherwise use top-level fields
-    // (matches flat aether.yaml layouts like api-service-node).
-    let cfg_val = parsed.get( "container" ).cloned().unwrap_or_else( || parsed.clone() );
-    let cfg_val = normalize_container_config_value( cfg_val );
-    serde_json::from_value( cfg_val )
+    let cfg_val = parsed.get( "container" ).unwrap_or( parsed );
+    ContainerConfig::from_json( cfg_val )
         .map_err( |e| format!( "Error interpreting container config in {}: {}", source, e ) )
 }
 
-#[derive(Serialize, Debug)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug)]
 #[allow(dead_code)]
 struct SandboxConfig
 {
     id          : String,
     name        : String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     package     : Option<String>,
     version     : String,
     image       : String,
     command     : Vec<String>,
     domains     : Vec<String>,
     ips         : Vec<String>,
-    #[serde(skip_serializing_if = "HashMap::is_empty")]
     ports       : HashMap<String, String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     vpn         : Option<VpnSandboxConfig>,
     sandbox_id  : u32,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+impl ToJson for SandboxConfig {
+    fn to_json(&self) -> ConfigValue {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("id".to_string(), self.id.to_json());
+        map.insert("name".to_string(), self.name.to_json());
+        if let Some(ref p) = self.package { map.insert("package".to_string(), p.to_json()); }
+        map.insert("version".to_string(), self.version.to_json());
+        map.insert("image".to_string(), self.image.to_json());
+        map.insert("command".to_string(), self.command.to_json());
+        map.insert("domains".to_string(), self.domains.to_json());
+        map.insert("ips".to_string(), self.ips.to_json());
+        if !self.ports.is_empty() { map.insert("ports".to_string(), self.ports.to_json()); }
+        if let Some(ref v) = self.vpn { map.insert("vpn".to_string(), v.to_json()); }
+        map.insert("sandboxId".to_string(), self.sandbox_id.to_json());
+        ConfigValue::Object(map)
+    }
+}
+
+#[derive(Debug, Clone)]
 struct NpmRegistryConfig
 {
     url     : String,
     token   : Option<String>
 }
 
-#[derive(Deserialize, Debug, Clone)]
+impl FromJson for NpmRegistryConfig {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            url: val.get_as("url")?,
+            token: val.get_as_opt("token")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 struct NpmConfig
 {
     registries      : Option<HashMap<String, NpmRegistryConfig>>,
     organizations   : Option<HashMap<String, String>>,
 }
 
-#[derive(Deserialize, Debug, Clone)]
-struct AetherConfig
-{
-    npm                 : Option<NpmConfig>,
-    storage             : Option<HashMap<String, StorageTarget>>
+impl FromJson for NpmConfig {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            registries: val.get_as_opt("registries")?,
+            organizations: val.get_as_opt("organizations")?,
+        })
+    }
 }
 
-#[derive(Deserialize, Debug, Clone)]
-#[serde(tag = "type", rename_all = "lowercase")]
-enum StorageTarget
-{
-    S3( S3Config ),
-    Sftp( SftpConfig ),
-    Http( HttpConfig )
-}
-
-#[derive(Deserialize, Debug, Clone)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 struct S3Config
 {
     endpoint            : String,
@@ -158,8 +265,19 @@ struct S3Config
     secret_access_key   : String
 }
 
-#[derive(Deserialize, Debug, Clone)]
-#[serde(rename_all = "camelCase")]
+impl FromJson for S3Config {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            endpoint: val.get_as("endpoint")?,
+            bucket: val.get_as("bucket")?,
+            region: val.get_as("region")?,
+            access_key_id: val.get_as_or("accessKeyId", val.get_as_or("access_key_id", String::new())),
+            secret_access_key: val.get_as_or("secretAccessKey", val.get_as_or("secret_access_key", String::new())),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 struct SftpConfig
 {
     host        : String,
@@ -169,13 +287,70 @@ struct SftpConfig
     path        : Option<String>
 }
 
-#[derive(Deserialize, Debug, Clone)]
-#[serde(rename_all = "camelCase")]
+impl FromJson for SftpConfig {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            host: val.get_as("host")?,
+            port: val.get_as_opt("port")?,
+            username: val.get_as("username")?,
+            password: val.get_as_opt("password")?,
+            path: val.get_as_opt("path")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 struct HttpConfig
 {
     url     : String,
     method  : Option<String>,
     headers : Option<HashMap<String, String>>
+}
+
+impl FromJson for HttpConfig {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            url: val.get_as("url")?,
+            method: val.get_as_opt("method")?,
+            headers: val.get_as_opt("headers")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+enum StorageTarget
+{
+    S3( S3Config ),
+    Sftp( SftpConfig ),
+    Http( HttpConfig )
+}
+
+impl FromJson for StorageTarget {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        let t = val.get_as_or("type", String::new()).to_lowercase();
+        match t.as_str() {
+            "s3" => S3Config::from_json(val).map(StorageTarget::S3),
+            "sftp" => SftpConfig::from_json(val).map(StorageTarget::Sftp),
+            "http" => HttpConfig::from_json(val).map(StorageTarget::Http),
+            other => Err(format!("Unknown storage target type: {}", other)),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AetherConfig
+{
+    npm                 : Option<NpmConfig>,
+    storage             : Option<HashMap<String, StorageTarget>>
+}
+
+impl FromJson for AetherConfig {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            npm: val.get_as_opt("npm")?,
+            storage: val.get_as_opt("storage")?,
+        })
+    }
 }
 
 fn show_help()
@@ -674,7 +849,7 @@ fn run_bundler( args: &[String], temp_dir_to_clean: &mut Option<PathBuf> ) -> Re
         let ypath = if yaml_yaml.exists() { yaml_yaml.clone() } else { yaml_yml.clone() };
         println!( "\x1b[34mReading configuration from: {}...\x1b[0m", ypath.display() );
         let content = fs::read_to_string( &ypath ).map_err( |e| format!( "Error reading {}: {}", ypath.display(), e ) )?;
-        let parsed: serde_json::Value = aether_common::system::yaml::from_yaml_str( &content ).map_err( |e| format!( "Error parsing {}: {}", ypath.display(), e ) )?;
+        let parsed: ConfigValue = aether_common::system::yaml::from_yaml_str( &content ).map_err( |e| format!( "Error parsing {}: {}", ypath.display(), e ) )?;
 
         let dir_name = target_dir.file_name().map( |n| n.to_string_lossy().to_string() ).unwrap_or_else( || "unknown".to_string() );
         let name = parsed.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()).or_else(|| parsed.get("id").and_then(|v| v.as_str()).map(|s| s.to_string())).unwrap_or(dir_name);
@@ -683,7 +858,7 @@ fn run_bundler( args: &[String], temp_dir_to_clean: &mut Option<PathBuf> ) -> Re
         let cfg = parse_container_config_from_manifest( &parsed, &ypath.display().to_string() )?;
 
         let pkg = if pkg_path.exists() {
-            fs::read_to_string(&pkg_path).ok().and_then(|c| serde_json::from_str::<PackageJson>(&c).ok())
+            fs::read_to_string(&pkg_path).ok().and_then(|c| webergency_stack_core::config::json::from_str::<PackageJson>(&c).ok())
         } else {
             None
         };
@@ -692,7 +867,7 @@ fn run_bundler( args: &[String], temp_dir_to_clean: &mut Option<PathBuf> ) -> Re
     } else if pkg_path.exists() {
         println!( "\x1b[34mReading configuration from: {}...\x1b[0m", pkg_path.display() );
         let content = fs::read_to_string( &pkg_path ).map_err( |e| format!( "Error reading package.json: {}", e ) )?;
-        let pkg: PackageJson = serde_json::from_str( &content ).map_err( |e| format!( "Error parsing package.json: {}", e ) )?;
+        let pkg: PackageJson = webergency_stack_core::config::json::from_str( &content ).map_err( |e| format!( "Error parsing package.json: {}", e ) )?;
         let dir_name = target_dir.file_name().map( |n| n.to_string_lossy().to_string() ).unwrap_or_else( || "unknown".to_string() );
         let name = pkg.name.clone().unwrap_or(dir_name);
         let version = pkg.version.clone().unwrap_or_else(|| "1.0.0".to_string());
@@ -787,10 +962,10 @@ fn run_bundler( args: &[String], temp_dir_to_clean: &mut Option<PathBuf> ) -> Re
 
     let command = match( command_val )
     {
-        Some( serde_json::Value::Array( arr )) => {
+        Some( ConfigValue::Array( arr )) => {
             arr.iter().map( |v| v.as_str().unwrap_or( "" ).to_string() ).collect()
         }
-        Some( serde_json::Value::String( s )) => {
+        Some( ConfigValue::String( s )) => {
             s.split_whitespace().map( |part| part.to_string() ).collect()
         }
         _ => default_command
@@ -921,17 +1096,17 @@ fn run_bundler( args: &[String], temp_dir_to_clean: &mut Option<PathBuf> ) -> Re
         instances_dir.join("instances.json")
     };
 
-    let mut registry: serde_json::Value = if registry_path.exists() {
+    let mut registry: ConfigValue = if registry_path.exists() {
         match fs::read_to_string(&registry_path) {
-            Ok(content) => serde_json::from_str(&content).unwrap_or_else(|_| serde_json::json!({})),
-            Err(_) => serde_json::json!({}),
+            Ok(content) => webergency_stack_core::config::json::from_str(&content).unwrap_or_else(|_| webergency_stack_core::json!({})),
+            Err(_) => webergency_stack_core::json!({}),
         }
     } else {
-        serde_json::json!({})
+        webergency_stack_core::json!({})
     };
 
     if !registry.is_object() {
-        registry = serde_json::json!({});
+        registry = webergency_stack_core::json!({});
     }
 
     let existing_sandbox_id = registry.get(&instance_id)
@@ -940,7 +1115,7 @@ fn run_bundler( args: &[String], temp_dir_to_clean: &mut Option<PathBuf> ) -> Re
         .and_then(|id| id.as_u64())
         .unwrap_or(0);
 
-    let sandbox_json = serde_json::json!({
+    let sandbox_json = webergency_stack_core::json!({
         "id": existing_sandbox_id,
         "command": command,
         "allowedDomains": allowed_domains,
@@ -954,7 +1129,7 @@ fn run_bundler( args: &[String], temp_dir_to_clean: &mut Option<PathBuf> ) -> Re
             obj.insert("sandbox".to_string(), sandbox_json);
         }
     } else {
-        let new_entry = serde_json::json!({
+        let new_entry = webergency_stack_core::json!({
             "name": instance_name,
             "package": project_name,
             "version": "latest",
@@ -968,9 +1143,8 @@ fn run_bundler( args: &[String], temp_dir_to_clean: &mut Option<PathBuf> ) -> Re
         registry.as_object_mut().unwrap().insert(instance_id.clone(), new_entry);
     }
 
-    if let Ok(registry_content) = serde_json::to_string_pretty(&registry) {
-        let _ = fs::write(&registry_path, registry_content);
-    }
+    let registry_content = webergency_stack_core::config::json::to_string_pretty(&registry);
+    let _ = fs::write(&registry_path, registry_content);
 
     println!( "\x1b[34mBuilding container image: {}...\x1b[0m", image );
 
@@ -1395,7 +1569,7 @@ fn build_dockerfile_and_default_command(
     else if runtime_str == "bun"
     {
         default_command = vec![ "bun".to_string(), "run".to_string(), main_file.to_string() ];
-        let cmd_json = serde_json::to_string( &default_command ).map_err( |e| e.to_string() )?;
+        let cmd_json = webergency_stack_core::config::json::to_string( &default_command );
         dockerfile_content = format!(
             "FROM oven/bun:alpine\n\
             WORKDIR /app\n\
@@ -1414,7 +1588,7 @@ fn build_dockerfile_and_default_command(
             "--allow-net".to_string(),
             main_file.to_string(),
         ];
-        let cmd_json = serde_json::to_string( &default_command ).map_err( |e| e.to_string() )?;
+        let cmd_json = webergency_stack_core::config::json::to_string( &default_command );
         dockerfile_content = format!(
             "FROM denoland/deno:alpine\n\
             WORKDIR /app\n\
@@ -1507,7 +1681,7 @@ ports:
   "8080": api.example.com
   "443": 8443
 "#;
-        let parsed: serde_json::Value = aether_common::system::yaml::from_yaml_str(yaml).unwrap();
+        let parsed: ConfigValue = aether_common::system::yaml::from_yaml_str(yaml).unwrap();
         let cfg = parse_container_config_from_manifest(&parsed, "test.yaml").unwrap();
         assert_eq!(cfg.runtime.as_deref(), Some("node"));
         assert_eq!(cfg.image.as_deref(), Some("aether-api-service-node:latest"));
@@ -1529,15 +1703,15 @@ container:
   allowedDomains:
     - example.com
 "#;
-        let parsed: serde_json::Value = aether_common::system::yaml::from_yaml_str(yaml).unwrap();
+        let parsed: ConfigValue = aether_common::system::yaml::from_yaml_str(yaml).unwrap();
         let cfg = parse_container_config_from_manifest(&parsed, "test.yaml").unwrap();
         assert_eq!(cfg.runtime.as_deref(), Some("bun"));
     }
 
     #[test]
     fn test_json_value_as_string_ports() {
-        assert_eq!(json_value_as_string(&serde_json::json!(8080)), Some("8080".to_string()));
-        assert_eq!(json_value_as_string(&serde_json::json!("8080")), Some("8080".to_string()));
+        assert_eq!(json_value_as_string(&webergency_stack_core::json!(8080)), Some("8080".to_string()));
+        assert_eq!(json_value_as_string(&webergency_stack_core::json!("8080")), Some("8080".to_string()));
     }
 
     #[test]
