@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use webergency_stack_core::config::ConfigValue;
 use crate::system::{NpmConfig, NpmRegistryConfig};
 
 pub struct NpmClient
@@ -63,7 +64,7 @@ impl NpmClient
     }
 
     /// Fetches package metadata from the resolved registry.
-    pub fn view( &self, package: &str ) -> Result<serde_json::Value, String>
+    pub fn view( &self, package: &str ) -> Result<ConfigValue, String>
     {
         let (registry_url, token) = self.resolve_registry( package );
         let url = Self::encode_package_url( &registry_url, package );
@@ -80,7 +81,7 @@ impl NpmClient
 
         if( resp.is_success() )
         {
-            serde_json::from_slice( &resp.body )
+            webergency_stack_core::config::json::from_slice( &resp.body )
                 .map_err( |e| format!( "Failed to parse JSON response: {}", e ) )
         }
         else

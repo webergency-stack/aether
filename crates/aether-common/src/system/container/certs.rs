@@ -1,4 +1,5 @@
 use std::fs;
+use webergency_stack_core::config::ConfigValue;
 use crate::system::config::get_instances_path;
 use crate::system::registry::{load_instance_registry, save_instance_registry, SandboxRegistryConfig};
 use crate::system::utils::allocate_sandbox_id;
@@ -34,7 +35,7 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
     let config_path = instances_path.join(instance_id).join("config.json");
     if config_path.exists() {
         if let Ok(content) = fs::read_to_string(&config_path) {
-            if let Ok(config_json) = serde_json::from_str::<serde_json::Value>(&content) {
+            if let Ok(config_json) = webergency_stack_core::config::json::from_str::<ConfigValue>(&content) {
                 if let Some(doms) = config_json.get("allowedDomains").or_else(|| config_json.get("domains")).and_then(|v| v.as_array()) {
                     config_domains_override = Some(doms.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect());
                 }
@@ -69,7 +70,7 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
 
     if let Some(ref ypath) = yaml_file {
         if let Ok(content) = fs::read_to_string(ypath) {
-            if let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<serde_json::Value>(&content) {
+            if let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<ConfigValue>(&content) {
                 let container = crate::system::manifest::container_section(&yaml_val);
                 raw_ports = crate::system::manifest::extract_ports_map(&container);
                 raw_domains = crate::system::manifest::extract_domains_list(&container);
@@ -77,7 +78,7 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
         }
     } else if pkg_path.exists() {
         if let Ok(content) = fs::read_to_string(&pkg_path) {
-            if let Ok(pkg_json) = serde_json::from_str::<serde_json::Value>(&content) {
+            if let Ok(pkg_json) = webergency_stack_core::config::json::from_str::<ConfigValue>(&content) {
                 if let Some(container) = pkg_json.get("container") {
                     raw_ports = crate::system::manifest::extract_ports_map(container);
                     raw_domains = crate::system::manifest::extract_domains_list(container);
@@ -142,7 +143,7 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
 
     if config_path.exists() {
         if let Ok(content) = fs::read_to_string(&config_path) {
-            if let Ok(config_json) = serde_json::from_str::<serde_json::Value>(&content) {
+            if let Ok(config_json) = webergency_stack_core::config::json::from_str::<ConfigValue>(&content) {
                 if let Some(limits_obj) = config_json.get("limits").or_else(|| config_json.get("resources")) {
                     let cpu = limits_obj.get("cpu").and_then(|v| v.as_f64());
                     let memory = limits_obj.get("memory").and_then(|v| v.as_str()).map(|s| s.to_string());
@@ -157,7 +158,7 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
     if let Some(ref ypath) = yaml_file {
         if resolved_limits.is_none() {
             if let Ok(content) = fs::read_to_string(ypath) {
-                if let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<serde_json::Value>(&content) {
+                if let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<ConfigValue>(&content) {
                     let container = yaml_val.get("container").cloned().unwrap_or(yaml_val);
                     if let Some(limits_obj) = container.get("limits").or_else(|| container.get("resources")) {
                         let cpu = limits_obj.get("cpu").and_then(|v| v.as_f64());
@@ -173,7 +174,7 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
 
     if pkg_path.exists() && resolved_limits.is_none() {
         if let Ok(content) = fs::read_to_string(&pkg_path) {
-            if let Ok(pkg_json) = serde_json::from_str::<serde_json::Value>(&content) {
+            if let Ok(pkg_json) = webergency_stack_core::config::json::from_str::<ConfigValue>(&content) {
                 if let Some(container) = pkg_json.get("container").and_then(|c| c.as_object()) {
                     if let Some(limits_obj) = container.get("limits").or_else(|| container.get("resources")) {
                         let cpu = limits_obj.get("cpu").and_then(|v| v.as_f64());
@@ -193,7 +194,7 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
 
     if config_path.exists() {
         if let Ok(content) = fs::read_to_string(&config_path) {
-            if let Ok(config_json) = serde_json::from_str::<serde_json::Value>(&content) {
+            if let Ok(config_json) = webergency_stack_core::config::json::from_str::<ConfigValue>(&content) {
                 if let Some(hc) = crate::system::manifest::extract_health_check(&config_json) {
                     resolved_health_check = Some(hc);
                 }
@@ -206,7 +207,7 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
 
     if let Some(ref ypath) = yaml_file {
         if let Ok(content) = fs::read_to_string(ypath) {
-            if let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<serde_json::Value>(&content) {
+            if let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<ConfigValue>(&content) {
                 let container = yaml_val.get("container").cloned().unwrap_or(yaml_val);
                 if resolved_health_check.is_none() {
                     resolved_health_check = crate::system::manifest::extract_health_check(&container);
@@ -220,7 +221,7 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
 
     if pkg_path.exists() {
         if let Ok(content) = fs::read_to_string(&pkg_path) {
-            if let Ok(pkg_json) = serde_json::from_str::<serde_json::Value>(&content) {
+            if let Ok(pkg_json) = webergency_stack_core::config::json::from_str::<ConfigValue>(&content) {
                 if let Some(container) = pkg_json.get("container") {
                     if resolved_health_check.is_none() {
                         resolved_health_check = crate::system::manifest::extract_health_check(container);
@@ -237,7 +238,7 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
     let mut resolved_ingress = existing_sandbox.as_ref().and_then(|s| s.ingress.clone());
     if config_path.exists() {
         if let Ok(content) = fs::read_to_string(&config_path) {
-            if let Ok(config_json) = serde_json::from_str::<serde_json::Value>(&content) {
+            if let Ok(config_json) = webergency_stack_core::config::json::from_str::<ConfigValue>(&content) {
                 if let Some(ing) = crate::system::manifest::extract_ingress_config(&config_json) {
                     resolved_ingress = Some(ing);
                 }
@@ -246,7 +247,7 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
     }
     if let Some(ref ypath) = yaml_file {
         if let Ok(content) = fs::read_to_string(ypath) {
-            if let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<serde_json::Value>(&content) {
+            if let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<ConfigValue>(&content) {
                 let container = yaml_val.get("container").cloned().unwrap_or(yaml_val);
                 if resolved_ingress.is_none() {
                     resolved_ingress = crate::system::manifest::extract_ingress_config(&container);
@@ -256,7 +257,7 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
     }
     if pkg_path.exists() && resolved_ingress.is_none() {
         if let Ok(content) = fs::read_to_string(&pkg_path) {
-            if let Ok(pkg_json) = serde_json::from_str::<serde_json::Value>(&content) {
+            if let Ok(pkg_json) = webergency_stack_core::config::json::from_str::<ConfigValue>(&content) {
                 if let Some(container) = pkg_json.get("container") {
                     resolved_ingress = crate::system::manifest::extract_ingress_config(container);
                 }
@@ -268,7 +269,7 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
     let mut resolved_replicas = existing_sandbox.as_ref().and_then(|s| s.replicas.clone());
     if resolved_replicas.is_none() && config_path.exists() {
         if let Ok(content) = fs::read_to_string(&config_path) {
-            if let Ok(config_json) = serde_json::from_str::<serde_json::Value>(&content) {
+            if let Ok(config_json) = webergency_stack_core::config::json::from_str::<ConfigValue>(&content) {
                 if let Some(rep) = crate::system::manifest::extract_replicas_config(&config_json) {
                     resolved_replicas = Some(rep);
                 }
@@ -277,7 +278,7 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
     }
     if let Some(ref ypath) = yaml_file {
         if let Ok(content) = fs::read_to_string(ypath) {
-            if let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<serde_json::Value>(&content) {
+            if let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<ConfigValue>(&content) {
                 let container = yaml_val.get("container").cloned().unwrap_or(yaml_val);
                 if resolved_replicas.is_none() {
                     resolved_replicas = crate::system::manifest::extract_replicas_config(&container);
@@ -287,7 +288,7 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
     }
     if pkg_path.exists() && resolved_replicas.is_none() {
         if let Ok(content) = fs::read_to_string(&pkg_path) {
-            if let Ok(pkg_json) = serde_json::from_str::<serde_json::Value>(&content) {
+            if let Ok(pkg_json) = webergency_stack_core::config::json::from_str::<ConfigValue>(&content) {
                 if let Some(container) = pkg_json.get("container") {
                     resolved_replicas = crate::system::manifest::extract_replicas_config(container);
                 }

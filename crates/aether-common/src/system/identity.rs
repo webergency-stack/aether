@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use webergency_stack_core::config::{ConfigValue, ToJson, FromJson};
 use webergency_stack_core::crypto::{
     constant_time_eq as core_constant_time_eq,
     random_bytes, Sha256, to_hex,
@@ -23,11 +23,29 @@ pub const IDLE_SECS: u64 = 30 * 60;
 pub const ABSOLUTE_SECS: u64 = 8 * 60 * 60;
 pub const SESSION_PERSIST_DEBOUNCE_SECS: u64 = 60;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Readonly,
     Edit,
+}
+
+impl ToJson for Role {
+    fn to_json(&self) -> ConfigValue {
+        ConfigValue::String(match self {
+            Role::Readonly => "readonly".to_string(),
+            Role::Edit => "edit".to_string(),
+        })
+    }
+}
+
+impl FromJson for Role {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        match val.as_str() {
+            Some("readonly") => Ok(Role::Readonly),
+            Some("edit") => Ok(Role::Edit),
+            other => Err(format!("Unknown role: {:?}", other)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,14 +68,34 @@ impl UserPrincipal {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 struct UserRecord {
     name: String,
     role: Role,
     password_hash: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl ToJson for UserRecord {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "name": self.name,
+            "role": self.role,
+            "password_hash": self.password_hash
+        })
+    }
+}
+
+impl FromJson for UserRecord {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            name: val.get_as("name")?,
+            role: val.get_as("role")?,
+            password_hash: val.get_as("password_hash")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 struct SessionRecord {
     id: String,
     user: String,
@@ -65,14 +103,68 @@ struct SessionRecord {
     last_seen_unix: u64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+impl ToJson for SessionRecord {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "id": self.id,
+            "user": self.user,
+            "created_unix": self.created_unix,
+            "last_seen_unix": self.last_seen_unix
+        })
+    }
+}
+
+impl FromJson for SessionRecord {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            id: val.get_as("id")?,
+            user: val.get_as("user")?,
+            created_unix: val.get_as("created_unix")?,
+            last_seen_unix: val.get_as("last_seen_unix")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 struct UserFile {
     users: Vec<UserRecord>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+impl ToJson for UserFile {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "users": self.users
+        })
+    }
+}
+
+impl FromJson for UserFile {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            users: val.get_as_or("users", Vec::new()),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 struct SessionFile {
     sessions: Vec<SessionRecord>,
+}
+
+impl ToJson for SessionFile {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "sessions": self.sessions
+        })
+    }
+}
+
+impl FromJson for SessionFile {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            sessions: val.get_as_or("sessions", Vec::new()),
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -345,19 +437,19 @@ fn new_session_id() -> String {
     to_hex(&bytes)
 }
 
-fn load_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> Result<T, String> {
+fn load_json<T: FromJson + Default>(path: &Path) -> Result<T, String> {
     if !path.exists() {
         return Ok(T::default());
     }
     let raw = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))
+    webergency_stack_core::config::json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))
 }
 
-fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+fn save_json<T: ToJson>(path: &Path, value: &T) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
-    let raw = serde_json::to_vec(value).map_err(|e| format!("encode: {e}"))?;
+    let raw = webergency_stack_core::config::json::to_vec(value);
     let tmp = path.with_extension("json.tmp");
     {
         let mut options = OpenOptions::new();
@@ -380,15 +472,15 @@ pub fn default_identity_dir() -> PathBuf {
     PathBuf::from("/etc/aether")
 }
 
-pub fn redact_secrets(value: &mut serde_json::Value) {
+pub fn redact_secrets(value: &mut ConfigValue) {
     match value {
-        serde_json::Value::Object(map) => {
+        ConfigValue::Object(map) => {
             map.retain(|key, _| !is_secret_key(key));
             for child in map.values_mut() {
                 redact_secrets(child);
             }
         }
-        serde_json::Value::Array(items) => {
+        ConfigValue::Array(items) => {
             for item in items {
                 redact_secrets(item);
             }

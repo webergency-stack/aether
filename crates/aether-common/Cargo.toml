@@ -5,6 +5,4 @@ edition = "2024"
 
 [dependencies]
 webergency-stack-core = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
 tokio = { workspace = true }

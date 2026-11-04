@@ -1,63 +1,135 @@
-use serde::{Serialize, Deserialize};
+use webergency_stack_core::config::{ConfigValue, ToJson, FromJson};
 use std::path::PathBuf;
 #[cfg(not(test))]
 use std::sync::Mutex;
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct VpnSandboxConfig {
     pub interface: String,
-    #[serde(rename = "allowedIPs")]
     pub allowed_ips: Vec<String>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+impl ToJson for VpnSandboxConfig {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "interface": self.interface,
+            "allowedIPs": self.allowed_ips
+        })
+    }
+}
+
+impl FromJson for VpnSandboxConfig {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            interface: val.get_as("interface")?,
+            allowed_ips: val.get_as_or("allowedIPs", val.get_as_or("allowed_ips", Vec::new())),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct NpmRegistryConfig
 {
     pub url: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+impl ToJson for NpmRegistryConfig {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "url": self.url,
+            "token": self.token
+        })
+    }
+}
+
+impl FromJson for NpmRegistryConfig {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            url: val.get_as("url")?,
+            token: val.get_as_opt("token")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct NpmConfig
 {
-    #[serde(default)]
     pub registries: std::collections::HashMap<String, NpmRegistryConfig>,
-
-    #[serde(default)]
     pub organizations: std::collections::HashMap<String, String>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+impl ToJson for NpmConfig {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "registries": self.registries,
+            "organizations": self.organizations
+        })
+    }
+}
+
+impl FromJson for NpmConfig {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            registries: val.get_as_or("registries", std::collections::HashMap::new()),
+            organizations: val.get_as_or("organizations", std::collections::HashMap::new()),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct AetherConfig
 {
-    #[serde(default = "default_runtime")]
     pub runtime: String,
-    
-    #[serde(default = "default_api_bind")]
     pub api_bind: String,
-    
-    #[serde(default = "default_instances_path")]
     pub instances_path: String,
-    
-    #[serde(default = "default_cpu_limit")]
     pub cpu_limit: Option<f64>,
-    
-    #[serde(default = "default_memory_limit")]
     pub memory_limit: Option<String>,
-
-    #[serde(default)]
     pub npm: NpmConfig,
-
-    #[serde(default = "default_vpn_interface")]
     pub vpn_interface: String,
-
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_token: Option<String>,
-
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
+}
+
+impl ToJson for AetherConfig {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "runtime": self.runtime,
+            "api_bind": self.api_bind,
+            "instances_path": self.instances_path,
+            "cpu_limit": self.cpu_limit,
+            "memory_limit": self.memory_limit,
+            "npm": self.npm,
+            "vpn_interface": self.vpn_interface,
+            "api_token": self.api_token,
+            "domain": self.domain
+        })
+    }
+}
+
+impl FromJson for AetherConfig {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        let def = Self::default();
+        Ok(Self {
+            runtime: val.get_as_or("runtime", def.runtime),
+            api_bind: val.get_as_or("apiBind", val.get_as_or("api_bind", def.api_bind)),
+            instances_path: val.get_as_or("instancesPath", val.get_as_or("instances_path", def.instances_path)),
+            cpu_limit: if val.get_flexible("cpu_limit").map(|v| v.is_null()).unwrap_or(false) {
+                None
+            } else {
+                val.get_as_opt("cpu_limit")?.or(def.cpu_limit)
+            },
+            memory_limit: if val.get_flexible("memory_limit").map(|v| v.is_null()).unwrap_or(false) {
+                None
+            } else {
+                val.get_as_opt("memory_limit")?.or(def.memory_limit)
+            },
+            npm: val.get_as_or("npm", def.npm),
+            vpn_interface: val.get_as_or("vpnInterface", val.get_as_or("vpn_interface", def.vpn_interface)),
+            api_token: val.get_as_opt("apiToken")?.or_else(|| val.get_as_opt("api_token").ok().flatten()),
+            domain: val.get_as_opt("domain")?,
+        })
+    }
 }
 
 fn default_runtime() -> String { "podman".to_string() }

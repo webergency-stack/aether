@@ -2,21 +2,45 @@ use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use webergency_stack_core::time::UtcDateTime;
-use serde::{Deserialize, Serialize};
+use webergency_stack_core::config::{ConfigValue, ToJson, FromJson};
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AuditEntry {
     pub timestamp: String,
     pub event: String,
     pub actor: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     pub status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub details: Option<serde_json::Value>,
+    pub details: Option<ConfigValue>,
+}
+
+impl ToJson for AuditEntry {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "timestamp": self.timestamp,
+            "event": self.event,
+            "actor": self.actor,
+            "target": self.target,
+            "status": self.status,
+            "error": self.error,
+            "details": self.details
+        })
+    }
+}
+
+impl FromJson for AuditEntry {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            timestamp: val.get_as("timestamp")?,
+            event: val.get_as("event")?,
+            actor: val.get_as("actor")?,
+            target: val.get_as_opt("target")?,
+            status: val.get_as("status")?,
+            error: val.get_as_opt("error")?,
+            details: val.get_as_opt("details")?,
+        })
+    }
 }
 
 fn get_audit_log_path() -> PathBuf {
@@ -43,7 +67,7 @@ pub fn log_audit(
     target: Option<&str>,
     status: &str,
     error: Option<&str>,
-    details: Option<serde_json::Value>,
+    details: Option<ConfigValue>,
 ) {
     let entry = AuditEntry {
         timestamp: UtcDateTime::now().to_rfc3339(),
@@ -55,11 +79,10 @@ pub fn log_audit(
         details,
     };
 
-    if let Ok(line) = serde_json::to_string(&entry) {
-        let path = get_audit_log_path();
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(file, "{}", line);
-        }
+    let line = webergency_stack_core::config::json::to_string(&entry);
+    let path = get_audit_log_path();
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{}", line);
     }
 }
 
@@ -70,7 +93,7 @@ pub fn read_audit_logs(limit: usize) -> Vec<AuditEntry> {
     if let Ok(file) = std::fs::File::open(path) {
         let reader = BufReader::new(file);
         for line in reader.lines().flatten() {
-            if let Ok(entry) = serde_json::from_str::<AuditEntry>(&line) {
+            if let Ok(entry) = webergency_stack_core::config::json::from_str::<AuditEntry>(&line) {
                 entries.push(entry);
             }
         }
@@ -97,14 +120,14 @@ mod tests {
             target: Some("sbkfkv".to_string()),
             status: "SUCCESS".to_string(),
             error: None,
-            details: Some(serde_json::json!({"image": "aether-node:latest"})),
+            details: Some(webergency_stack_core::json!({"image": "aether-node:latest"})),
         };
 
-        let json = serde_json::to_string(&entry).unwrap();
+        let json = webergency_stack_core::config::json::to_string(&entry);
         assert!(json.contains("\"event\":\"INSTANCE_START\""));
         assert!(json.contains("\"target\":\"sbkfkv\""));
 
-        let deserialized: AuditEntry = serde_json::from_str(&json).unwrap();
+        let deserialized: AuditEntry = webergency_stack_core::config::json::from_str(&json).unwrap();
         assert_eq!(deserialized.event, "INSTANCE_START");
         assert_eq!(deserialized.target.as_deref(), Some("sbkfkv"));
     }

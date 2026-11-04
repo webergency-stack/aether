@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use webergency_stack_core::storage::{
     TarBuilder, gzip_compress, gzip_decompress,
 };
+use webergency_stack_core::config::{ConfigValue, ToJson, FromJson};
 use crate::system::config::get_instances_path;
 use crate::system::registry::{load_instance_registry, save_instance_registry, InstanceEntry};
 use crate::system::utils::{
@@ -14,15 +15,42 @@ use crate::system::utils::{
 use crate::system::nginx::validate_nginx_parameters;
 use crate::system::nftables::{generate_nftables_rules, validate_network_interface};
 
-#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct BackupMetadata
 {
     pub instance_id: String,
     pub created_at: String,
     pub aether_version: String,
     pub instance_info: Option<InstanceEntry>,
-    #[serde(default)]
     pub has_portable_secrets: bool,
+}
+
+impl ToJson for BackupMetadata
+{
+    fn to_json(&self) -> ConfigValue
+    {
+        webergency_stack_core::json!({
+            "instance_id": self.instance_id,
+            "created_at": self.created_at,
+            "aether_version": self.aether_version,
+            "instance_info": self.instance_info,
+            "has_portable_secrets": self.has_portable_secrets
+        })
+    }
+}
+
+impl FromJson for BackupMetadata
+{
+    fn from_json(val: &ConfigValue) -> Result<Self, String>
+    {
+        Ok(Self {
+            instance_id: val.get_as("instance_id")?,
+            created_at: val.get_as("created_at")?,
+            aether_version: val.get_as("aether_version")?,
+            instance_info: val.get_as_opt("instance_info")?,
+            has_portable_secrets: val.get_or_default("has_portable_secrets"),
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -90,8 +118,7 @@ pub fn create_instance_backup(
             instance_info: entry,
             has_portable_secrets,
         };
-        let meta_json = serde_json::to_vec_pretty( &meta )
-            .map_err( |e| format!( "Failed to serialize backup metadata: {}", e ) )?;
+        let meta_json = webergency_stack_core::config::json::to_vec_pretty( &meta );
 
         tar.append_file( "meta.json", &meta_json, 0o644 )
             .map_err( |e| format!( "Failed to append metadata to tar: {}", e ) )?;
@@ -146,16 +173,13 @@ pub fn secrets_omitted_for_backup( passphrase: Option<&str>, env_enc_exists: boo
 
 fn sanitize_config_json_bytes( raw: &[u8] ) -> Vec<u8>
 {
-    if let Ok( mut val ) = serde_json::from_slice::<serde_json::Value>( raw )
+    if let Ok( mut val ) = webergency_stack_core::config::json::from_slice::<ConfigValue>( raw )
     {
         if let Some( obj ) = val.as_object_mut()
         {
             if( obj.remove( "variables" ).is_some() )
             {
-                if let Ok( cleaned ) = serde_json::to_vec_pretty( &val )
-                {
-                    return cleaned;
-                }
+                return webergency_stack_core::config::json::to_vec( &val );
             }
         }
     }
@@ -317,7 +341,7 @@ fn unpack_backup_tar(
 
         if( path == Path::new( "meta.json" ) )
         {
-            let parsed: BackupMetadata = serde_json::from_slice( raw_bytes )
+            let parsed: BackupMetadata = webergency_stack_core::config::json::from_slice( raw_bytes )
                 .map_err( |e| format!( "Invalid meta.json in backup archive: {}", e ) )?;
             *meta_out = Some( parsed );
         }
@@ -503,18 +527,45 @@ pub fn restore_instance_backup( backup_path: &Path, passphrase: Option<&str> ) -
     Ok( instance_id )
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct BackupArchiveInfo
 {
     pub filename: String,
     pub path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
     pub size_bytes: u64,
     pub has_portable_secrets: bool,
+}
+
+impl ToJson for BackupArchiveInfo
+{
+    fn to_json(&self) -> ConfigValue
+    {
+        webergency_stack_core::json!({
+            "filename": self.filename,
+            "path": self.path,
+            "instanceId": self.instance_id,
+            "createdAt": self.created_at,
+            "sizeBytes": self.size_bytes,
+            "hasPortableSecrets": self.has_portable_secrets
+        })
+    }
+}
+
+impl FromJson for BackupArchiveInfo
+{
+    fn from_json(val: &ConfigValue) -> Result<Self, String>
+    {
+        Ok(Self {
+            filename: val.get_as("filename")?,
+            path: val.get_as("path")?,
+            instance_id: val.get_as_opt("instanceId")?,
+            created_at: val.get_as_opt("createdAt")?,
+            size_bytes: val.get_or_default("sizeBytes"),
+            has_portable_secrets: val.get_or_default("hasPortableSecrets"),
+        })
+    }
 }
 
 fn inspect_backup_archive_meta( archive_path: &Path ) -> Option<BackupMetadata>
@@ -522,7 +573,7 @@ fn inspect_backup_archive_meta( archive_path: &Path ) -> Option<BackupMetadata>
     let gz_bytes = fs::read( archive_path ).ok()?;
     let tar_bytes = gzip_decompress( &gz_bytes ).ok()?;
     let meta_bytes = webergency_stack_core::storage::read_tar_file( std::io::Cursor::new( &tar_bytes ), "meta.json" ).ok()??;
-    serde_json::from_slice::<BackupMetadata>( &meta_bytes ).ok()
+    webergency_stack_core::config::json::from_slice::<BackupMetadata>( &meta_bytes ).ok()
 }
 
 pub fn list_managed_backups() -> Result<Vec<BackupArchiveInfo>, String>
@@ -801,7 +852,7 @@ mod tests
                 instance_info: None,
                 has_portable_secrets: false,
             };
-            let meta_bytes = serde_json::to_vec( &meta ).unwrap();
+            let meta_bytes = webergency_stack_core::config::json::to_vec( &meta );
             tar.append_file( "meta.json", &meta_bytes, 0o644 ).unwrap();
             tar.finish().unwrap();
             let gz = gzip_compress( &tar_buf );
@@ -874,7 +925,7 @@ mod tests
                 } ),
                 has_portable_secrets: false,
             };
-            let meta_bytes = serde_json::to_vec( &meta ).unwrap();
+            let meta_bytes = webergency_stack_core::config::json::to_vec( &meta );
             tar.append_file( "meta.json", &meta_bytes, 0o644 ).unwrap();
             tar.finish().unwrap();
             let gz = gzip_compress( &tar_buf );

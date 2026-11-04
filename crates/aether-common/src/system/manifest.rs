@@ -1,7 +1,7 @@
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use webergency_stack_core::config::{ConfigValue, ToJson, FromJson};
 
 fn default_health_interval() -> u32 {
     5
@@ -13,22 +13,41 @@ fn default_health_status() -> u16 {
     200
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HealthCheckConfig {
     pub path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
-    #[serde(default = "default_health_interval")]
     pub interval_seconds: u32,
-    #[serde(default = "default_health_timeout")]
     pub timeout_seconds: u32,
-    #[serde(default = "default_health_status")]
     pub expected_status: u16,
 }
 
+impl ToJson for HealthCheckConfig {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "path": self.path,
+            "port": self.port,
+            "intervalSeconds": self.interval_seconds,
+            "timeoutSeconds": self.timeout_seconds,
+            "expectedStatus": self.expected_status
+        })
+    }
+}
+
+impl FromJson for HealthCheckConfig {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            path: val.get_as_or("path", "/healthz".to_string()),
+            port: val.get_as_opt("port")?,
+            interval_seconds: val.get_as_or("intervalSeconds", default_health_interval()),
+            timeout_seconds: val.get_as_or("timeoutSeconds", default_health_timeout()),
+            expected_status: val.get_as_or("expectedStatus", default_health_status()),
+        })
+    }
+}
+
 /// Coerce a JSON/YAML value to a string (strings or numbers).
-pub fn json_value_as_string(v: &serde_json::Value) -> Option<String> {
+pub fn json_value_as_string(v: &ConfigValue) -> Option<String> {
     if let Some(s) = v.as_str() {
         return Some(s.to_string());
     }
@@ -48,7 +67,7 @@ pub fn json_value_as_string(v: &serde_json::Value) -> Option<String> {
 }
 
 /// Extract ports map from a container-like object, accepting string or numeric values.
-pub fn extract_ports_map(container: &serde_json::Value) -> HashMap<String, String> {
+pub fn extract_ports_map(container: &ConfigValue) -> HashMap<String, String> {
     let mut ports = HashMap::new();
     if let Some(ports_obj) = container.get("ports").and_then(|p| p.as_object()) {
         for (k, v) in ports_obj {
@@ -61,7 +80,7 @@ pub fn extract_ports_map(container: &serde_json::Value) -> HashMap<String, Strin
 }
 
 /// Extract allowed domains from a container-like object.
-pub fn extract_domains_list(container: &serde_json::Value) -> Vec<String> {
+pub fn extract_domains_list(container: &ConfigValue) -> Vec<String> {
     let mut domains = Vec::new();
     if let Some(domains_arr) = container
         .get("allowedDomains")
@@ -79,28 +98,47 @@ pub fn extract_domains_list(container: &serde_json::Value) -> Vec<String> {
 
 /// Resolve the container config object from a root manifest value.
 /// Prefers nested `container` when present; otherwise uses top-level fields.
-pub fn container_section(root: &serde_json::Value) -> serde_json::Value {
+pub fn container_section(root: &ConfigValue) -> ConfigValue {
     root.get("container").cloned().unwrap_or_else(|| root.clone())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct IngressConfig {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub websocket: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub burst: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub client_max_body_size: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy_timeout_seconds: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub drain_timeout_seconds: Option<u32>,
 }
 
-pub fn extract_ingress_config(container: &serde_json::Value) -> Option<IngressConfig> {
+impl ToJson for IngressConfig {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "websocket": self.websocket,
+            "rateLimit": self.rate_limit,
+            "burst": self.burst,
+            "clientMaxBodySize": self.client_max_body_size,
+            "proxyTimeoutSeconds": self.proxy_timeout_seconds,
+            "drainTimeoutSeconds": self.drain_timeout_seconds
+        })
+    }
+}
+
+impl FromJson for IngressConfig {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            websocket: val.get_as_opt("websocket")?,
+            rate_limit: val.get_as_opt("rateLimit")?,
+            burst: val.get_as_opt("burst")?,
+            client_max_body_size: val.get_as_opt("clientMaxBodySize")?,
+            proxy_timeout_seconds: val.get_as_opt("proxyTimeoutSeconds")?,
+            drain_timeout_seconds: val.get_as_opt("drainTimeoutSeconds")?,
+        })
+    }
+}
+
+pub fn extract_ingress_config(container: &ConfigValue) -> Option<IngressConfig> {
     let ing_obj = container
         .get("ingress")
         .or_else(|| container.get("routing"))?;
@@ -176,20 +214,42 @@ fn default_port_step() -> u16
     1
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplicasConfig
 {
     pub count: u32,
-    #[serde(default = "default_replica_mode")]
     pub mode: String,
-    #[serde(default = "default_port_step", alias = "port_step", alias = "port_increment", alias = "portIncrement")]
     pub port_step: u16,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub hash: Option<String>,
 }
 
-pub fn extract_replicas_config( container: &serde_json::Value ) -> Option<ReplicasConfig>
+impl ToJson for ReplicasConfig
+{
+    fn to_json(&self) -> ConfigValue
+    {
+        webergency_stack_core::json!({
+            "count": self.count,
+            "mode": self.mode,
+            "portStep": self.port_step,
+            "hash": self.hash
+        })
+    }
+}
+
+impl FromJson for ReplicasConfig
+{
+    fn from_json(val: &ConfigValue) -> Result<Self, String>
+    {
+        Ok(Self {
+            count: val.get_or_default("count"),
+            mode: val.get_as_or("mode", default_replica_mode()),
+            port_step: val.get_as_or("portStep", default_port_step()),
+            hash: val.get_as_opt("hash")?,
+        })
+    }
+}
+
+pub fn extract_replicas_config( container: &ConfigValue ) -> Option<ReplicasConfig>
 {
     let rep_val = container.get( "replicas" ).or_else( || container.get( "replica" ) )?;
 
@@ -261,7 +321,7 @@ pub struct PodManifestFields {
     pub replicas: Option<ReplicasConfig>,
 }
 
-fn extract_ips_list(container: &serde_json::Value) -> Vec<String> {
+fn extract_ips_list(container: &ConfigValue) -> Vec<String> {
     let mut ips = Vec::new();
     if let Some(arr) = container
         .get("allowedIPs")
@@ -277,7 +337,7 @@ fn extract_ips_list(container: &serde_json::Value) -> Vec<String> {
     ips
 }
 
-fn extract_limits(container: &serde_json::Value) -> (Option<f64>, Option<String>) {
+fn extract_limits(container: &ConfigValue) -> (Option<f64>, Option<String>) {
     if let Some(limits_obj) = container.get("limits").or_else(|| container.get("resources")) {
         let cpu = limits_obj.get("cpu").and_then(|v| v.as_f64());
         let memory = limits_obj
@@ -289,7 +349,7 @@ fn extract_limits(container: &serde_json::Value) -> (Option<f64>, Option<String>
     }
 }
 
-pub fn extract_health_check(container: &serde_json::Value) -> Option<HealthCheckConfig> {
+pub fn extract_health_check(container: &ConfigValue) -> Option<HealthCheckConfig> {
     let hc_obj = container
         .get("healthCheck")
         .or_else(|| container.get("health_check"))
@@ -353,7 +413,7 @@ pub fn extract_health_check(container: &serde_json::Value) -> Option<HealthCheck
     None
 }
 
-pub fn extract_restart_policy(container: &serde_json::Value) -> Option<String> {
+pub fn extract_restart_policy(container: &ConfigValue) -> Option<String> {
     container
         .get("restartPolicy")
         .or_else(|| container.get("restart_policy"))
@@ -362,7 +422,7 @@ pub fn extract_restart_policy(container: &serde_json::Value) -> Option<String> {
         .map(|s| s.to_lowercase())
 }
 
-fn fields_from_container(container: &serde_json::Value) -> PodManifestFields {
+fn fields_from_container(container: &ConfigValue) -> PodManifestFields {
     let (limits_cpu, limits_memory) = extract_limits(container);
     PodManifestFields {
         ports: extract_ports_map(container),
@@ -395,7 +455,7 @@ pub fn load_pod_manifest(dir: &Path) -> Result<Option<PodManifestFields>, String
         let ypath = if yaml_yaml.exists() { yaml_yaml } else { yaml_yml };
         let content = fs::read_to_string(&ypath)
             .map_err(|e| format!("Error reading {}: {}", ypath.display(), e))?;
-        let yaml_val: serde_json::Value = crate::system::yaml::from_yaml_str(&content)
+        let yaml_val: ConfigValue = crate::system::yaml::from_yaml_str(&content)
             .map_err(|e| format!("Error parsing {}: {}", ypath.display(), e))?;
         let container = container_section(&yaml_val);
         return Ok(Some(fields_from_container(&container)));
@@ -404,7 +464,7 @@ pub fn load_pod_manifest(dir: &Path) -> Result<Option<PodManifestFields>, String
     if pkg_path.exists() {
         let content = fs::read_to_string(&pkg_path)
             .map_err(|e| format!("Error reading {}: {}", pkg_path.display(), e))?;
-        let pkg_json: serde_json::Value = serde_json::from_str(&content)
+        let pkg_json: ConfigValue = webergency_stack_core::config::json::from_str(&content)
             .map_err(|e| format!("Error parsing {}: {}", pkg_path.display(), e))?;
         if let Some(container) = pkg_json.get("container") {
             return Ok(Some(fields_from_container(container)));
@@ -423,22 +483,22 @@ mod tests {
     #[test]
     fn test_json_value_as_string() {
         assert_eq!(
-            json_value_as_string(&serde_json::json!("8080")),
+            json_value_as_string(&webergency_stack_core::json!("8080")),
             Some("8080".to_string())
         );
         assert_eq!(
-            json_value_as_string(&serde_json::json!(8080)),
+            json_value_as_string(&webergency_stack_core::json!(8080)),
             Some("8080".to_string())
         );
         assert_eq!(
-            json_value_as_string(&serde_json::json!(true)),
+            json_value_as_string(&webergency_stack_core::json!(true)),
             None
         );
     }
 
     #[test]
     fn test_extract_ports_numeric() {
-        let container = serde_json::json!({
+        let container = webergency_stack_core::json!({
             "ports": { "8080": "api.example.com", "443": 8443 }
         });
         let ports = extract_ports_map(&container);
@@ -475,7 +535,7 @@ mod tests {
 
     #[test]
     fn test_extract_health_check_and_restart_policy() {
-        let container = serde_json::json!({
+        let container = webergency_stack_core::json!({
             "restart": "on-failure",
             "healthCheck": {
                 "path": "/api/health",
@@ -499,7 +559,7 @@ mod tests {
 
     #[test]
     fn test_extract_health_check_string_shorthand() {
-        let container = serde_json::json!({
+        let container = webergency_stack_core::json!({
             "healthCheck": "/healthz"
         });
 
@@ -513,7 +573,7 @@ mod tests {
 
     #[test]
     fn test_extract_ingress_config() {
-        let container = serde_json::json!({
+        let container = webergency_stack_core::json!({
             "ingress": {
                 "websocket": true,
                 "rateLimit": "50r/s",
@@ -536,7 +596,7 @@ mod tests {
     #[test]
     fn test_extract_replicas_config_shorthand()
     {
-        let container = serde_json::json!({
+        let container = webergency_stack_core::json!({
             "replicas": 3
         });
 
@@ -550,7 +610,7 @@ mod tests {
     #[test]
     fn test_extract_replicas_config_full()
     {
-        let container = serde_json::json!({
+        let container = webergency_stack_core::json!({
             "replicas": {
                 "count": 4,
                 "mode": "process",

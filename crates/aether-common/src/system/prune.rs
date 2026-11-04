@@ -2,14 +2,14 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use serde::{Deserialize, Serialize};
+
+use webergency_stack_core::config::{ConfigValue, ToJson, FromJson};
 use crate::system::registry::load_instance_registry;
 use crate::system::config::get_instances_path;
 use crate::system::utils::match_domain_pattern;
 use crate::system::daemon_ext::{list_certificates, delete_certificate};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct PruneOptions {
     pub dry_run: bool,
     pub prune_instances: bool,
@@ -34,8 +34,36 @@ impl Default for PruneOptions {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+impl ToJson for PruneOptions {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "dryRun": self.dry_run,
+            "pruneInstances": self.prune_instances,
+            "pruneNginx": self.prune_nginx,
+            "pruneCerts": self.prune_certs,
+            "pruneContainers": self.prune_containers,
+            "pruneImages": self.prune_images,
+            "pruneNetns": self.prune_netns
+        })
+    }
+}
+
+impl FromJson for PruneOptions {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        let def = Self::default();
+        Ok(Self {
+            dry_run: val.get_as_or("dryRun", def.dry_run),
+            prune_instances: val.get_as_or("pruneInstances", def.prune_instances),
+            prune_nginx: val.get_as_or("pruneNginx", def.prune_nginx),
+            prune_certs: val.get_as_or("pruneCerts", def.prune_certs),
+            prune_containers: val.get_as_or("pruneContainers", def.prune_containers),
+            prune_images: val.get_as_or("pruneImages", def.prune_images),
+            prune_netns: val.get_as_or("pruneNetns", def.prune_netns),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct PruneResult {
     pub dry_run: bool,
     pub removed_instances: Vec<String>,
@@ -46,6 +74,38 @@ pub struct PruneResult {
     pub removed_netns: Vec<String>,
     pub errors: Vec<String>,
     pub reclaimed_bytes: u64,
+}
+
+impl ToJson for PruneResult {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "dryRun": self.dry_run,
+            "removedInstances": self.removed_instances,
+            "removedNginxConfigs": self.removed_nginx_configs,
+            "removedCerts": self.removed_certs,
+            "removedContainers": self.removed_containers,
+            "removedImages": self.removed_images,
+            "removedNetns": self.removed_netns,
+            "errors": self.errors,
+            "reclaimedBytes": self.reclaimed_bytes
+        })
+    }
+}
+
+impl FromJson for PruneResult {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            dry_run: val.get_or_default("dryRun"),
+            removed_instances: val.get_as_or("removedInstances", Vec::new()),
+            removed_nginx_configs: val.get_as_or("removedNginxConfigs", Vec::new()),
+            removed_certs: val.get_as_or("removedCerts", Vec::new()),
+            removed_containers: val.get_as_or("removedContainers", Vec::new()),
+            removed_images: val.get_as_or("removedImages", Vec::new()),
+            removed_netns: val.get_as_or("removedNetns", Vec::new()),
+            errors: val.get_as_or("errors", Vec::new()),
+            reclaimed_bytes: val.get_or_default("reclaimedBytes"),
+        })
+    }
 }
 
 pub fn get_dir_size(path: &Path) -> u64 {
@@ -437,7 +497,7 @@ mod tests {
         res.removed_nginx_configs.push("aether-inst1.conf".to_string());
         res.reclaimed_bytes = 1048576;
 
-        let json = serde_json::to_string(&res).expect("serialization failed");
+        let json = webergency_stack_core::config::json::to_string(&res);
         assert!(json.contains("removedInstances"));
         assert!(json.contains("removedNginxConfigs"));
         assert!(json.contains("reclaimedBytes"));

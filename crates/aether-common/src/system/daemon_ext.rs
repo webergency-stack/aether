@@ -1,11 +1,10 @@
-use serde::{Serialize, Deserialize};
+use webergency_stack_core::config::{ConfigValue, ToJson, FromJson};
 use crate::system::registry::{load_instance_registry, save_instance_registry, InstanceEvents};
 use crate::system::config::{get_instances_path, VpnSandboxConfig};
 use crate::system::metrics::{ProcessInfo, ConnectionInfo, get_process_connections, get_pod_resource_usage};
 use crate::system::container::{sanitize_image_name, start_pod};
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ReplicaInfo {
     pub index: usize,
     pub mode: String,
@@ -17,12 +16,46 @@ pub struct ReplicaInfo {
     pub pid: Option<u32>,
     pub cpu: f64,
     pub rss: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub health_status: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(rename_all = "camelCase")]
+impl ToJson for ReplicaInfo {
+    fn to_json(&self) -> ConfigValue {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("index".to_string(), self.index.to_json());
+        map.insert("mode".to_string(), self.mode.to_json());
+        if let Some(ref v) = self.slot { map.insert("slot".to_string(), v.to_json()); }
+        map.insert("ip".to_string(), self.ip.to_json());
+        map.insert("port".to_string(), self.port.to_json());
+        map.insert("containerName".to_string(), self.container_name.to_json());
+        map.insert("status".to_string(), self.status.to_json());
+        if let Some(ref v) = self.pid { map.insert("pid".to_string(), v.to_json()); }
+        map.insert("cpu".to_string(), self.cpu.to_json());
+        map.insert("rss".to_string(), self.rss.to_json());
+        if let Some(ref v) = self.health_status { map.insert("healthStatus".to_string(), v.to_json()); }
+        ConfigValue::Object(map)
+    }
+}
+
+impl FromJson for ReplicaInfo {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            index: val.get_as("index")?,
+            mode: val.get_as("mode")?,
+            slot: val.get_as_opt("slot")?,
+            ip: val.get_as("ip")?,
+            port: val.get_as("port")?,
+            container_name: val.get_as("containerName")?,
+            status: val.get_as("status")?,
+            pid: val.get_as_opt("pid")?,
+            cpu: val.get_or_default("cpu"),
+            rss: val.get_or_default("rss"),
+            health_status: val.get_as_opt("healthStatus")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct InstanceInfo {
     pub id: String,
     pub name: Option<String>,
@@ -34,38 +67,97 @@ pub struct InstanceInfo {
     pub command: Vec<String>,
     pub domains: Vec<String>,
     pub ips: Vec<String>,
-    #[serde(rename = "logPath")]
     pub log_path: String,
-    #[serde(rename = "sandboxId")]
     pub sandbox_id: Option<u32>,
     pub cpu: f64,
     pub mem: f64,
     pub rss: u64,
-    #[serde(rename = "startedAt", alias = "started_at", skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uptime: Option<u64>,
     pub vpn: Option<VpnSandboxConfig>,
     pub enabled: bool,
     pub events: Option<InstanceEvents>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub ports: Option<std::collections::HashMap<String, String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub restart_count: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub restart_policy: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub consecutive_failures: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub backoff_until: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub health_status: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub replicas: Option<crate::system::manifest::ReplicasConfig>,
-    #[serde(rename = "replicaSandboxes", alias = "replica_sandboxes", skip_serializing_if = "Option::is_none")]
     pub replica_sandboxes: Option<Vec<u32>>,
-    #[serde(rename = "replicaDetails", alias = "replica_details", skip_serializing_if = "Option::is_none")]
     pub replica_details: Option<Vec<ReplicaInfo>>,
+}
+
+impl ToJson for InstanceInfo {
+    fn to_json(&self) -> ConfigValue {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("id".to_string(), self.id.to_json());
+        if let Some(ref v) = self.name { map.insert("name".to_string(), v.to_json()); }
+        if let Some(ref v) = self.package { map.insert("package".to_string(), v.to_json()); }
+        map.insert("version".to_string(), self.version.to_json());
+        map.insert("status".to_string(), self.status.to_json());
+        if let Some(ref v) = self.pid { map.insert("pid".to_string(), v.to_json()); }
+        map.insert("image".to_string(), self.image.to_json());
+        map.insert("command".to_string(), self.command.to_json());
+        map.insert("domains".to_string(), self.domains.to_json());
+        map.insert("ips".to_string(), self.ips.to_json());
+        map.insert("logPath".to_string(), self.log_path.to_json());
+        if let Some(ref v) = self.sandbox_id { map.insert("sandboxId".to_string(), v.to_json()); }
+        map.insert("cpu".to_string(), self.cpu.to_json());
+        map.insert("mem".to_string(), self.mem.to_json());
+        map.insert("rss".to_string(), self.rss.to_json());
+        if let Some(ref v) = self.started_at { map.insert("startedAt".to_string(), v.to_json()); }
+        if let Some(ref v) = self.uptime { map.insert("uptime".to_string(), v.to_json()); }
+        if let Some(ref v) = self.vpn { map.insert("vpn".to_string(), v.to_json()); }
+        map.insert("enabled".to_string(), self.enabled.to_json());
+        if let Some(ref v) = self.events { map.insert("events".to_string(), v.to_json()); }
+        if let Some(ref v) = self.ports { map.insert("ports".to_string(), v.to_json()); }
+        if let Some(ref v) = self.restart_count { map.insert("restartCount".to_string(), v.to_json()); }
+        if let Some(ref v) = self.restart_policy { map.insert("restartPolicy".to_string(), v.to_json()); }
+        if let Some(ref v) = self.consecutive_failures { map.insert("consecutiveFailures".to_string(), v.to_json()); }
+        if let Some(ref v) = self.backoff_until { map.insert("backoffUntil".to_string(), v.to_json()); }
+        if let Some(ref v) = self.health_status { map.insert("healthStatus".to_string(), v.to_json()); }
+        if let Some(ref v) = self.replicas { map.insert("replicas".to_string(), v.to_json()); }
+        if let Some(ref v) = self.replica_sandboxes { map.insert("replicaSandboxes".to_string(), v.to_json()); }
+        if let Some(ref v) = self.replica_details { map.insert("replicaDetails".to_string(), v.to_json()); }
+        ConfigValue::Object(map)
+    }
+}
+
+impl FromJson for InstanceInfo {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            id: val.get_as("id")?,
+            name: val.get_as_opt("name")?,
+            package: val.get_as_opt("package")?,
+            version: val.get_as("version")?,
+            status: val.get_as("status")?,
+            pid: val.get_as_opt("pid")?,
+            image: val.get_as("image")?,
+            command: val.get_as_or("command", Vec::new()),
+            domains: val.get_as_or("domains", Vec::new()),
+            ips: val.get_as_or("ips", Vec::new()),
+            log_path: val.get_as_or("logPath", val.get_as_or("log_path", String::new())),
+            sandbox_id: val.get_as_opt("sandboxId")?.or_else(|| val.get_as_opt("sandbox_id").ok().flatten()),
+            cpu: val.get_or_default("cpu"),
+            mem: val.get_or_default("mem"),
+            rss: val.get_or_default("rss"),
+            started_at: val.get_as_opt("startedAt")?.or_else(|| val.get_as_opt("started_at").ok().flatten()),
+            uptime: val.get_as_opt("uptime")?,
+            vpn: val.get_as_opt("vpn")?,
+            enabled: val.get_or_default("enabled"),
+            events: val.get_as_opt("events")?,
+            ports: val.get_as_opt("ports")?,
+            restart_count: val.get_as_opt("restartCount")?,
+            restart_policy: val.get_as_opt("restartPolicy")?,
+            consecutive_failures: val.get_as_opt("consecutiveFailures")?,
+            backoff_until: val.get_as_opt("backoffUntil")?,
+            health_status: val.get_as_opt("healthStatus")?,
+            replicas: val.get_as_opt("replicas")?,
+            replica_sandboxes: val.get_as_opt("replicaSandboxes")?.or_else(|| val.get_as_opt("replica_sandboxes").ok().flatten()),
+            replica_details: val.get_as_opt("replicaDetails")?.or_else(|| val.get_as_opt("replica_details").ok().flatten()),
+        })
+    }
 }
 
 pub async fn list_instances(processes: &[ProcessInfo]) -> Vec<InstanceInfo> {
@@ -485,12 +577,31 @@ pub async fn get_pod_connections(pid: u32, processes: &[ProcessInfo]) -> Vec<Con
     get_process_connections(pid)
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct CertificateInfo {
     pub name: String,
     pub expiration: String,
     pub domains: Vec<String>,
+}
+
+impl ToJson for CertificateInfo {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "name": self.name,
+            "expiration": self.expiration,
+            "domains": self.domains
+        })
+    }
+}
+
+impl FromJson for CertificateInfo {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            name: val.get_as("name")?,
+            expiration: val.get_as("expiration")?,
+            domains: val.get_as_or("domains", Vec::new()),
+        })
+    }
 }
 
 static CERT_PARSE_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (std::time::SystemTime, String, Vec<String>)>>> = std::sync::OnceLock::new();
@@ -725,7 +836,7 @@ mod tests {
             replica_details: None,
         };
 
-        let json = serde_json::to_string(&info).expect("Failed to serialize InstanceInfo");
+        let json = webergency_stack_core::config::json::to_string(&info);
         assert!(json.contains("\"startedAt\":\"2026-09-04T11:25:11Z\""));
         assert!(!json.contains("\"uptime\""));
         assert!(json.contains("\"restartPolicy\":\"on-failure\""));
@@ -779,7 +890,7 @@ mod tests {
             rss: 1048576,
             health_status: Some("HEALTHY".to_string()),
         };
-        let json = serde_json::to_string(&rep).expect("Failed to serialize ReplicaInfo");
+        let json = webergency_stack_core::config::json::to_string(&rep);
         assert!(json.contains("\"healthStatus\":\"HEALTHY\""));
         assert!(json.contains("\"containerName\":\"aether-test-0\""));
     }

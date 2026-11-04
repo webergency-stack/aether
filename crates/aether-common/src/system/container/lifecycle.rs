@@ -128,9 +128,9 @@ pub fn create_instance(package: &str, instance_name: &str, version: Option<&str>
 
     crate::system::crypto::save_instance_env(&instance_id, &variables)?;
 
-    let config_json = serde_json::json!({});
+    let config_json = webergency_stack_core::json!({});
     let config_path = instances_path.join(&instance_id).join("config.json");
-    let _ = fs::write(&config_path, serde_json::to_string_pretty(&config_json).unwrap_or_default());
+    let _ = fs::write(&config_path, webergency_stack_core::config::json::to_string_pretty(&config_json));
 
     // Resolve the raw ports and other properties into the registry
     let _ = resolve_instance_sandbox_config(&instance_id);
@@ -360,13 +360,13 @@ pub fn update_instance_reconciled_with_progress(
     let _ = crate::system::crypto::save_env_to_dir(&history_dir, &current_vars);
     if old_config_path.exists() {
         if let Ok(content) = fs::read_to_string(&old_config_path) {
-            if let Ok(mut json_val) = serde_json::from_str::<serde_json::Value>(&content) {
+            if let Ok(mut json_val) = webergency_stack_core::config::json::from_str::<webergency_stack_core::config::ConfigValue>(&content) {
                 if let Some(obj) = json_val.as_object_mut() {
                     obj.remove("variables");
                 }
                 let _ = fs::write(
                     history_dir.join("config.json"),
-                    serde_json::to_string_pretty(&json_val).unwrap_or_default(),
+                    webergency_stack_core::config::json::to_string_pretty(&json_val),
                 );
             }
         }
@@ -439,17 +439,17 @@ pub fn update_instance_reconciled_with_progress(
 
     // 5. Write reconciled variables exclusively to encrypted .env.enc and strip any variables from config.json
     let mut config_obj = if let Ok(content) = fs::read_to_string(&old_config_path) {
-        serde_json::from_str::<serde_json::Value>(&content)
+        webergency_stack_core::config::json::from_str::<webergency_stack_core::config::ConfigValue>(&content)
             .ok()
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default()
     } else {
-        serde_json::Map::new()
+        std::collections::BTreeMap::new()
     };
     config_obj.remove("variables");
     let _ = fs::write(
         &old_config_path,
-        serde_json::to_string_pretty(&serde_json::Value::Object(config_obj)).unwrap_or_default(),
+        webergency_stack_core::config::json::to_string_pretty(&webergency_stack_core::config::ConfigValue::Object(config_obj)),
     );
 
     crate::system::crypto::save_instance_env(instance_id, &final_variables)?;

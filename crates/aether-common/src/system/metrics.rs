@@ -1,10 +1,9 @@
-use serde::{Serialize, Deserialize};
+use webergency_stack_core::config::{ConfigValue, ToJson, FromJson};
 pub use webergency_stack_core::service::{System, Disks, Pid, Process, Cpu, LoadAverage, ProcessStatus};
 use std::process::Command;
 use std::collections::HashSet;
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct ServiceInfo
 {
     pub name        : String,
@@ -12,14 +11,43 @@ pub struct ServiceInfo
     pub active      : String,
     pub sub         : String,
     pub description : String,
-    #[serde(rename = "startedAt", alias = "started_at", skip_serializing_if = "Option::is_none")]
     pub started_at  : Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uptime      : Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(rename_all = "camelCase")]
+impl ToJson for ServiceInfo
+{
+    fn to_json(&self) -> ConfigValue
+    {
+        webergency_stack_core::json!({
+            "name": self.name,
+            "load": self.load,
+            "active": self.active,
+            "sub": self.sub,
+            "description": self.description,
+            "startedAt": self.started_at,
+            "uptime": self.uptime
+        })
+    }
+}
+
+impl FromJson for ServiceInfo
+{
+    fn from_json(val: &ConfigValue) -> Result<Self, String>
+    {
+        Ok(Self {
+            name: val.get_as("name")?,
+            load: val.get_as("load")?,
+            active: val.get_as("active")?,
+            sub: val.get_as("sub")?,
+            description: val.get_as_or("description", String::new()),
+            started_at: val.get_as_opt("startedAt")?,
+            uptime: val.get_as_opt("uptime")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct MemoryStats
 {
     pub total       : u64,
@@ -30,8 +58,37 @@ pub struct MemoryStats
     pub percentage  : f64
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(rename_all = "camelCase")]
+impl ToJson for MemoryStats
+{
+    fn to_json(&self) -> ConfigValue
+    {
+        webergency_stack_core::json!({
+            "total": self.total,
+            "free": self.free,
+            "used": self.used,
+            "active": self.active,
+            "reclaimable": self.reclaimable,
+            "percentage": self.percentage
+        })
+    }
+}
+
+impl FromJson for MemoryStats
+{
+    fn from_json(val: &ConfigValue) -> Result<Self, String>
+    {
+        Ok(Self {
+            total: val.get_or_default("total"),
+            free: val.get_or_default("free"),
+            used: val.get_or_default("used"),
+            active: val.get_or_default("active"),
+            reclaimable: val.get_or_default("reclaimable"),
+            percentage: val.get_or_default("percentage"),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ProcessInfo
 {
     pub pid     : u32,
@@ -42,14 +99,49 @@ pub struct ProcessInfo
     pub state   : String,
     pub command : String,
     pub name    : String,
-    #[serde(rename = "startedAt", alias = "started_at", skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uptime  : Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(rename_all = "camelCase")]
+impl ToJson for ProcessInfo
+{
+    fn to_json(&self) -> ConfigValue
+    {
+        webergency_stack_core::json!({
+            "pid": self.pid,
+            "ppid": self.ppid,
+            "cpu": self.cpu,
+            "mem": self.mem,
+            "rss": self.rss,
+            "state": self.state,
+            "command": self.command,
+            "name": self.name,
+            "startedAt": self.started_at,
+            "uptime": self.uptime
+        })
+    }
+}
+
+impl FromJson for ProcessInfo
+{
+    fn from_json(val: &ConfigValue) -> Result<Self, String>
+    {
+        Ok(Self {
+            pid: val.get_or_default("pid"),
+            ppid: val.get_or_default("ppid"),
+            cpu: val.get_or_default("cpu"),
+            mem: val.get_or_default("mem"),
+            rss: val.get_or_default("rss"),
+            state: val.get_as_or("state", String::new()),
+            command: val.get_as_or("command", String::new()),
+            name: val.get_as_or("name", String::new()),
+            started_at: val.get_as_opt("startedAt")?,
+            uptime: val.get_as_opt("uptime")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ConnectionInfo
 {
     pub protocol    : String,
@@ -59,8 +151,35 @@ pub struct ConnectionInfo
     pub state       : String
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(rename_all = "camelCase")]
+impl ToJson for ConnectionInfo
+{
+    fn to_json(&self) -> ConfigValue
+    {
+        webergency_stack_core::json!({
+            "protocol": self.protocol,
+            "type": self.r#type,
+            "local": self.local,
+            "remote": self.remote,
+            "state": self.state
+        })
+    }
+}
+
+impl FromJson for ConnectionInfo
+{
+    fn from_json(val: &ConfigValue) -> Result<Self, String>
+    {
+        Ok(Self {
+            protocol: val.get_as_or("protocol", String::new()),
+            r#type: val.get_as_or("type", String::new()),
+            local: val.get_as_or("local", String::new()),
+            remote: val.get_as_or("remote", String::new()),
+            state: val.get_as_or("state", String::new()),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct DiskInfo
 {
     pub name        : String,
@@ -69,6 +188,36 @@ pub struct DiskInfo
     pub available   : u64,
     pub used        : u64,
     pub percentage  : f64
+}
+
+impl ToJson for DiskInfo
+{
+    fn to_json(&self) -> ConfigValue
+    {
+        webergency_stack_core::json!({
+            "name": self.name,
+            "mountPoint": self.mount_point,
+            "total": self.total,
+            "available": self.available,
+            "used": self.used,
+            "percentage": self.percentage
+        })
+    }
+}
+
+impl FromJson for DiskInfo
+{
+    fn from_json(val: &ConfigValue) -> Result<Self, String>
+    {
+        Ok(Self {
+            name: val.get_as_or("name", String::new()),
+            mount_point: val.get_as_or("mountPoint", String::new()),
+            total: val.get_or_default("total"),
+            available: val.get_or_default("available"),
+            used: val.get_or_default("used"),
+            percentage: val.get_or_default("percentage"),
+        })
+    }
 }
 
 pub struct CpuTracker

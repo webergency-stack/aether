@@ -511,7 +511,7 @@ pub fn format_log_line(line: &str, colorize: bool) -> String {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EgressEntry {
     pub timestamp: String,
     pub event_type: String, // "DNS" or "IP"
@@ -520,6 +520,34 @@ pub struct EgressEntry {
     pub details: String,    // resolved IPs, reason, or proto
     pub client: String,     // client IP:port
     pub raw: String,
+}
+
+impl webergency_stack_core::config::ToJson for EgressEntry {
+    fn to_json(&self) -> webergency_stack_core::config::ConfigValue {
+        webergency_stack_core::json!({
+            "timestamp": self.timestamp,
+            "eventType": self.event_type,
+            "status": self.status,
+            "target": self.target,
+            "details": self.details,
+            "client": self.client,
+            "raw": self.raw
+        })
+    }
+}
+
+impl webergency_stack_core::config::FromJson for EgressEntry {
+    fn from_json(val: &webergency_stack_core::config::ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            timestamp: val.get_as("timestamp")?,
+            event_type: val.get_as_or("eventType", val.get_as_or("event_type", String::new())),
+            status: val.get_as("status")?,
+            target: val.get_as("target")?,
+            details: val.get_as("details")?,
+            client: val.get_as("client")?,
+            raw: val.get_as("raw")?,
+        })
+    }
 }
 
 pub fn parse_egress_line(line: &str) -> Option<EgressEntry> {

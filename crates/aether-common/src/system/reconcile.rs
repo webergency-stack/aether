@@ -2,22 +2,41 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use serde::{Deserialize, Serialize};
 
+use webergency_stack_core::config::{ConfigValue, ToJson, FromJson};
 use crate::system::config::get_instances_path;
 use crate::system::crypto::load_instance_env;
 use crate::system::registry::load_instance_registry;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VariableChangeType {
     New,       // Exists in target, absent in current running environment
     Obsolete,  // Exists in current running environment, absent in target
     Modified,  // Exists in current and target/historical snapshot, but value differs
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+impl ToJson for VariableChangeType {
+    fn to_json(&self) -> ConfigValue {
+        ConfigValue::String(match self {
+            VariableChangeType::New => "new".to_string(),
+            VariableChangeType::Obsolete => "obsolete".to_string(),
+            VariableChangeType::Modified => "modified".to_string(),
+        })
+    }
+}
+
+impl FromJson for VariableChangeType {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        match val.as_str() {
+            Some("new") => Ok(VariableChangeType::New),
+            Some("obsolete") => Ok(VariableChangeType::Obsolete),
+            Some("modified") => Ok(VariableChangeType::Modified),
+            other => Err(format!("Unknown VariableChangeType: {:?}", other)),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct VariableDiff {
     pub key: String,
     pub change_type: VariableChangeType,
@@ -27,8 +46,33 @@ pub struct VariableDiff {
     pub is_required: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+impl ToJson for VariableDiff {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "key": self.key,
+            "changeType": self.change_type,
+            "currentValue": self.current_value,
+            "defaultValue": self.default_value,
+            "historicalValue": self.historical_value,
+            "isRequired": self.is_required
+        })
+    }
+}
+
+impl FromJson for VariableDiff {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            key: val.get_as("key")?,
+            change_type: val.get_as("changeType")?,
+            current_value: val.get_as_opt("currentValue")?,
+            default_value: val.get_as_opt("defaultValue")?,
+            historical_value: val.get_as_opt("historicalValue")?,
+            is_required: val.get_or_default("isRequired"),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct PortDiff {
     pub old_ports: HashMap<String, String>,
     pub new_ports: HashMap<String, String>,
@@ -36,8 +80,29 @@ pub struct PortDiff {
     pub auto_migrated_ports: HashMap<String, String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+impl ToJson for PortDiff {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "oldPorts": self.old_ports,
+            "newPorts": self.new_ports,
+            "autoMigrated": self.auto_migrated,
+            "autoMigratedPorts": self.auto_migrated_ports
+        })
+    }
+}
+
+impl FromJson for PortDiff {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            old_ports: val.get_as_or("oldPorts", HashMap::new()),
+            new_ports: val.get_as_or("newPorts", HashMap::new()),
+            auto_migrated: val.get_or_default("autoMigrated"),
+            auto_migrated_ports: val.get_as_or("autoMigratedPorts", HashMap::new()),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct MigrationPreview {
     pub instance_id: String,
     pub current_version: String,
@@ -46,6 +111,34 @@ pub struct MigrationPreview {
     pub has_history: bool,
     pub variable_diffs: Vec<VariableDiff>,
     pub port_diff: PortDiff,
+}
+
+impl ToJson for MigrationPreview {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "instanceId": self.instance_id,
+            "currentVersion": self.current_version,
+            "targetVersion": self.target_version,
+            "isDowngrade": self.is_downgrade,
+            "hasHistory": self.has_history,
+            "variableDiffs": self.variable_diffs,
+            "portDiff": self.port_diff
+        })
+    }
+}
+
+impl FromJson for MigrationPreview {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            instance_id: val.get_as("instanceId")?,
+            current_version: val.get_as("currentVersion")?,
+            target_version: val.get_as("targetVersion")?,
+            is_downgrade: val.get_or_default("isDowngrade"),
+            has_history: val.get_or_default("hasHistory"),
+            variable_diffs: val.get_as_or("variableDiffs", Vec::new()),
+            port_diff: val.get_as_or("portDiff", PortDiff::default()),
+        })
+    }
 }
 
 /// Parse key=default lines from a .env.example file
@@ -123,7 +216,7 @@ pub fn extract_manifest_template_vars(dir: &Path) -> (HashSet<String>, HashMap<S
 
     if let Some(ypath) = yaml_file {
         if let Ok(content) = fs::read_to_string(ypath) {
-            if let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<serde_json::Value>(&content) {
+            if let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<ConfigValue>(&content) {
                 let container = crate::system::manifest::container_section(&yaml_val);
                 raw_ports = crate::system::manifest::extract_ports_map(&container);
                 let domains = crate::system::manifest::extract_domains_list(&container);
@@ -139,7 +232,7 @@ pub fn extract_manifest_template_vars(dir: &Path) -> (HashSet<String>, HashMap<S
         }
     } else if pkg_path.exists() {
         if let Ok(content) = fs::read_to_string(&pkg_path) {
-            if let Ok(pkg_json) = serde_json::from_str::<serde_json::Value>(&content) {
+            if let Ok(pkg_json) = webergency_stack_core::config::json::from_str::<ConfigValue>(&content) {
                 if let Some(container) = pkg_json.get("container") {
                     raw_ports = crate::system::manifest::extract_ports_map(container);
                     let domains = crate::system::manifest::extract_domains_list(container);

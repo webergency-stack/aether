@@ -1,4 +1,4 @@
-use serde::{Serialize, Deserialize};
+use webergency_stack_core::config::{ConfigValue, ToJson, FromJson};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -7,73 +7,166 @@ use std::time::SystemTime;
 use crate::system::config::get_instances_path;
 use crate::system::VpnSandboxConfig;
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct InstanceEvents {
     pub created: String,
     pub updated: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub started: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub stopped: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(rename_all = "camelCase")]
+impl ToJson for InstanceEvents {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "created": self.created,
+            "updated": self.updated,
+            "started": self.started,
+            "stopped": self.stopped
+        })
+    }
+}
+
+impl FromJson for InstanceEvents {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            created: val.get_as("created")?,
+            updated: val.get_as("updated")?,
+            started: val.get_as_opt("started")?,
+            stopped: val.get_as_opt("stopped")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct PodLimits {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub memory: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(rename_all = "camelCase")]
+impl ToJson for PodLimits {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "cpu": self.cpu,
+            "memory": self.memory
+        })
+    }
+}
+
+impl FromJson for PodLimits {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            cpu: val.get_as_opt("cpu")?,
+            memory: val.get_as_opt("memory")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct SandboxRegistryConfig {
     pub id: u32,
     pub command: Vec<String>,
-    #[serde(rename = "allowedIPs")]
     pub allowed_ips: Vec<String>,
     pub allowed_domains: Vec<String>,
     pub ports: std::collections::HashMap<String, String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub vpn: Option<VpnSandboxConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub limits: Option<PodLimits>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub health_check: Option<crate::system::manifest::HealthCheckConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub ingress: Option<crate::system::manifest::IngressConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub replicas: Option<crate::system::manifest::ReplicasConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub replica_sandboxes: Option<Vec<u32>>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(rename_all = "camelCase")]
+impl ToJson for SandboxRegistryConfig {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "id": self.id,
+            "command": self.command,
+            "allowedIPs": self.allowed_ips,
+            "allowedDomains": self.allowed_domains,
+            "ports": self.ports,
+            "vpn": self.vpn,
+            "limits": self.limits,
+            "healthCheck": self.health_check,
+            "ingress": self.ingress,
+            "replicas": self.replicas,
+            "replicaSandboxes": self.replica_sandboxes
+        })
+    }
+}
+
+impl FromJson for SandboxRegistryConfig {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            id: val.get_as("id")?,
+            command: val.get_as_or("command", Vec::new()),
+            allowed_ips: val.get_as_or("allowedIPs", val.get_as_or("allowed_ips", Vec::new())),
+            allowed_domains: val.get_as_or("allowedDomains", val.get_as_or("allowed_domains", Vec::new())),
+            ports: val.get_as_or("ports", std::collections::HashMap::new()),
+            vpn: val.get_as_opt("vpn")?,
+            limits: val.get_as_opt("limits")?,
+            health_check: val.get_as_opt("healthCheck")?,
+            ingress: val.get_as_opt("ingress")?,
+            replicas: val.get_as_opt("replicas")?,
+            replica_sandboxes: val.get_as_opt("replicaSandboxes")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct InstanceEntry {
     pub name: String,
     pub package: String,
     pub version: String,
     pub enabled: bool,
     pub events: InstanceEvents,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<SandboxRegistryConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub restart_count: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_restart_secs: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub restart_policy: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub consecutive_failures: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub backoff_until: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub health_status: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub replica_health: Option<std::collections::HashMap<String, String>>,
+}
+
+impl ToJson for InstanceEntry {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "name": self.name,
+            "package": self.package,
+            "version": self.version,
+            "enabled": self.enabled,
+            "events": self.events,
+            "sandbox": self.sandbox,
+            "restartCount": self.restart_count,
+            "lastRestartSecs": self.last_restart_secs,
+            "restartPolicy": self.restart_policy,
+            "consecutiveFailures": self.consecutive_failures,
+            "backoffUntil": self.backoff_until,
+            "healthStatus": self.health_status,
+            "replicaHealth": self.replica_health
+        })
+    }
+}
+
+impl FromJson for InstanceEntry {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            name: val.get_as("name")?,
+            package: val.get_as("package")?,
+            version: val.get_as("version")?,
+            enabled: val.get_or_default("enabled"),
+            events: val.get_as("events")?,
+            sandbox: val.get_as_opt("sandbox")?,
+            restart_count: val.get_as_opt("restartCount")?,
+            last_restart_secs: val.get_as_opt("lastRestartSecs")?,
+            restart_policy: val.get_as_opt("restartPolicy")?,
+            consecutive_failures: val.get_as_opt("consecutiveFailures")?,
+            backoff_until: val.get_as_opt("backoffUntil")?,
+            health_status: val.get_as_opt("healthStatus")?,
+            replica_health: val.get_as_opt("replicaHealth")?,
+        })
+    }
 }
 
 // In-process cache storing (disk mtime, cached registry)
@@ -108,7 +201,7 @@ pub fn get_registry_file_path() -> PathBuf {
 
 pub fn load_instance_registry_from_path(path: &Path) -> std::collections::HashMap<String, InstanceEntry> {
     if let Ok(content) = fs::read_to_string(path) {
-        serde_json::from_str::<std::collections::HashMap<String, InstanceEntry>>(&content)
+        webergency_stack_core::config::json::from_str::<std::collections::HashMap<String, InstanceEntry>>(&content)
             .unwrap_or_default()
     } else {
         std::collections::HashMap::new()
@@ -127,13 +220,7 @@ pub fn save_instance_registry_to_path(reg: &std::collections::HashMap<String, In
         None => PathBuf::from(format!(".instances.json.tmp.{}.{}", std::process::id(), nonce)),
     };
 
-    let serialized = match serde_json::to_string_pretty(reg) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("Error serializing instance registry: {}", e);
-            return false;
-        }
-    };
+    let serialized = webergency_stack_core::config::json::to_string_pretty(reg);
 
     // 1. Write to temporary staging file
     let write_ok = (|| -> std::io::Result<()> {
@@ -213,9 +300,25 @@ pub fn resolve_instance_id(name_or_id: &str) -> Result<String, String> {
     resolve_instance_id_from_registry(&registry, name_or_id)
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct PackageRegistry {
-    pub packages: std::collections::HashMap<String, serde_json::Value>,
+    pub packages: std::collections::HashMap<String, ConfigValue>,
+}
+
+impl ToJson for PackageRegistry {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "packages": self.packages
+        })
+    }
+}
+
+impl FromJson for PackageRegistry {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(Self {
+            packages: val.get_as_or("packages", std::collections::HashMap::new()),
+        })
+    }
 }
 pub fn load_package_registry() -> PackageRegistry { PackageRegistry::default() }
 pub fn save_package_registry(_reg: &PackageRegistry) -> bool { true }
