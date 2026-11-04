@@ -46,7 +46,7 @@ impl ServeDir
             };
         }
 
-        match tokio::fs::read( &target_path ).await
+        match std::fs::read( &target_path )
         {
             Ok( bytes ) =>
             {

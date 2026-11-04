@@ -5,5 +5,4 @@ edition = "2024"
 
 [dependencies]
 webergency-stack-core = { workspace = true }
-tokio = { workspace = true }
 aether-common = { workspace = true }

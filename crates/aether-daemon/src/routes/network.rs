@@ -2,6 +2,10 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::Duration;
+use webergency_stack_core::rt::task::{spawn, spawn_blocking};
+use webergency_stack_core::rt::sync::mpsc;
+use webergency_stack_core::rt::time::{interval, MissedTickBehavior};
+use webergency_stack_core::rt::select;
 use aether_common::system;
 use webergency_stack_core::config::{ConfigValue, FromJson, ToJson};
 use webergency_stack_core::config::json as json_engine;
@@ -63,7 +67,7 @@ pub async fn handle_get_allowlist(
         }
     };
 
-    let res = tokio::task::spawn_blocking(move || {
+    let res = spawn_blocking(move || {
         let instances_path = system::get_instances_path();
         let config_path = instances_path.join(&id).join("config.json");
 
@@ -150,7 +154,7 @@ pub async fn handle_update_allowlist(
         }
     };
 
-    let res = tokio::task::spawn_blocking(move || {
+    let res = spawn_blocking(move || {
         let instances_path = system::get_instances_path();
         let inst_dir = instances_path.join(&id);
         if !inst_dir.exists() {
@@ -510,7 +514,7 @@ pub async fn handle_instance_egress_get(
     let limit = query.limit.unwrap_or(50);
     let filter = query.filter.clone();
 
-    let res = tokio::task::spawn_blocking(move || {
+    let res = spawn_blocking(move || {
         let config = system::load_daemon_config();
         let instances_path = std::path::Path::new(&config.instances_path);
         let log_path = instances_path.join(&resolved_id).join("egress.log");
@@ -588,24 +592,22 @@ async fn create_egress_stream_filtered(
     filter: Option<String>,
 ) -> Response
 {
-    use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
+    let ( tx, rx ) = mpsc::channel::<Vec<u8>>( 64 );
 
-    let ( tx, rx ) = tokio::sync::mpsc::channel::<Vec<u8>>( 64 );
-
-    tokio::spawn( async move {
+    spawn( async move {
         let mut last_offset = 0u64;
-        let mut current_file: Option<tokio::fs::File> = tokio::fs::File::open( &log_path ).await.ok();
+        let mut current_file: Option<std::fs::File> = std::fs::File::open( &log_path ).ok();
 
         if let Some( ref mut file ) = current_file
         {
-            if let Ok( metadata ) = file.metadata().await
+            if let Ok( metadata ) = file.metadata()
             {
                 let file_len = metadata.len();
                 let seek_start = if( file_len > 16384 ){ file_len - 16384 } else { 0 };
-                let _ = file.seek( SeekFrom::Start( seek_start ) ).await;
+                let _ = file.seek( SeekFrom::Start( seek_start ) );
                 let mut buf = vec![0u8; ( file_len - seek_start ) as usize];
 
-                if( file.read_exact( &mut buf ).await.is_ok() )
+                if( file.read_exact( &mut buf ).is_ok() )
                 {
                     let content = String::from_utf8_lossy( &buf );
 
@@ -629,45 +631,45 @@ async fn create_egress_stream_filtered(
             }
         }
 
-        let mut interval = tokio::time::interval( Duration::from_millis( 250 ) );
-        interval.set_missed_tick_behavior( tokio::time::MissedTickBehavior::Skip );
-        let mut keepalive_timer = tokio::time::interval( Duration::from_secs( 15 ) );
-        keepalive_timer.set_missed_tick_behavior( tokio::time::MissedTickBehavior::Skip );
+        let mut poll_interval = interval( Duration::from_millis( 250 ) );
+        poll_interval.set_missed_tick_behavior( MissedTickBehavior::Skip );
+        let mut keepalive_timer = interval( Duration::from_secs( 15 ) );
+        keepalive_timer.set_missed_tick_behavior( MissedTickBehavior::Skip );
 
         loop
         {
-            tokio::select! {
+            select! {
                 _ = keepalive_timer.tick() => {
                     if( tx.send( b": keepalive\n\n".to_vec() ).await.is_err() )
                     {
                         break;
                     }
-                }
-                _ = interval.tick() => {
+                },
+                _ = poll_interval.tick() => {
                     if( current_file.is_none() )
                     {
-                        current_file = tokio::fs::File::open( &log_path ).await.ok();
+                        current_file = std::fs::File::open( &log_path ).ok();
                     }
 
                     if let Some( ref mut file ) = current_file
                     {
-                        if let Ok( meta ) = file.metadata().await
+                        if let Ok( meta ) = file.metadata()
                         {
                             let cur_len = meta.len();
 
                             if( cur_len < last_offset )
                             {
                                 last_offset = 0;
-                                let _ = file.seek( SeekFrom::Start( 0 ) ).await;
+                                let _ = file.seek( SeekFrom::Start( 0 ) );
                             }
 
                             if( cur_len > last_offset )
                             {
-                                let _ = file.seek( SeekFrom::Start( last_offset ) ).await;
+                                let _ = file.seek( SeekFrom::Start( last_offset ) );
                                 let to_read = std::cmp::min( cur_len - last_offset, 65536 ) as usize;
                                 let mut buf = vec![0u8; to_read];
 
-                                if let Ok( read_bytes ) = file.read( &mut buf ).await
+                                if let Ok( read_bytes ) = file.read( &mut buf )
                                 {
                                     if( read_bytes > 0 )
                                     {
@@ -700,7 +702,7 @@ async fn create_egress_stream_filtered(
                             current_file = None;
                         }
                     }
-                }
+                },
             }
         }
     } );

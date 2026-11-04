@@ -7,7 +7,6 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::signal;
 use aether_common::system;
 use webergency_stack_core::config::ConfigValue;
 
@@ -26,8 +25,13 @@ use oci::{
     get_podman_args, parse_yaml, run_cmd_args, spawn_log_forwarders, write_log_marker,
 };
 
-#[tokio::main]
-async fn main()
+fn main()
+{
+    let rt = webergency_stack_core::rt::Runtime::new().expect( "Failed to initialize runtime" );
+    rt.block_on( async_main() );
+}
+
+async fn async_main()
 {
     let args: Vec<String> = std::env::args().collect();
     
@@ -515,8 +519,8 @@ async fn main()
     let listen_addr_str = format!( "{}:{}", listen_host, dns_port );
     let std_udp_socket = UdpSocket::bind( &listen_addr_str ).expect( "Failed to bind UDP DNS socket" );
     std_udp_socket.set_nonblocking( true ).expect( "Failed to set UDP DNS socket non-blocking" );
-    let udp_socket = Arc::new( tokio::net::UdpSocket::from_std( std_udp_socket ).expect( "Failed to wrap Tokio UDP socket" ) );
-    let tcp_listener = tokio::net::TcpListener::bind( &listen_addr_str ).await.expect( "Failed to bind TCP DNS listener" );
+    let udp_socket = Arc::new( webergency_stack_core::rt::net::UdpSocket::from_std( std_udp_socket ).expect( "Failed to wrap UDP socket" ) );
+    let tcp_listener = webergency_stack_core::rt::net::TcpListener::bind( &listen_addr_str ).expect( "Failed to bind TCP DNS listener" );
     println!( "DNS UDP+TCP Proxy listening on {}", listen_addr_str );
 
     let system_dns = get_system_dns();
@@ -563,21 +567,21 @@ async fn main()
         env_vars: env_vars.clone(),
         egress_log_path: egress_log_path.clone(),
         is_dry_run,
-        semaphore: tokio::sync::Semaphore::new( 64 ),
+        semaphore: webergency_stack_core::rt::sync::Semaphore::new( 64 ),
     });
 
     // Spawn concurrent UDP DNS listener
     {
         let udp_sock = udp_socket.clone();
         let ctx = dns_ctx.clone();
-        tokio::spawn( async move {
+        webergency_stack_core::rt::spawn( async move {
             let mut buf = [0u8; 4096];
             loop {
                 if let Ok(( amt, src )) = udp_sock.recv_from( &mut buf ).await {
                     let packet = buf[..amt].to_vec();
                     let sock_clone = udp_sock.clone();
                     let ctx_clone = ctx.clone();
-                    tokio::spawn( async move {
+                    webergency_stack_core::rt::spawn( async move {
                         let _permit = ctx_clone.semaphore.acquire().await;
                         if let Some( resp ) = process_dns_query( ctx_clone.clone(), packet, src, false ).await {
                             let _ = sock_clone.send_to( &resp, src ).await;
@@ -591,15 +595,14 @@ async fn main()
     // Spawn concurrent TCP DNS listener (RFC 1035 2-byte length prefix)
     {
         let ctx = dns_ctx.clone();
-        tokio::spawn( async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        webergency_stack_core::rt::spawn( async move {
             loop {
                 if let Ok(( mut stream, src )) = tcp_listener.accept().await {
                     let ctx_clone = ctx.clone();
-                    tokio::spawn( async move {
+                    webergency_stack_core::rt::spawn( async move {
                         let _permit = ctx_clone.semaphore.acquire().await;
                         let mut len_buf = [0u8; 2];
-                        if !matches!( tokio::time::timeout( Duration::from_secs( 3 ), stream.read_exact( &mut len_buf ) ).await, Ok( Ok( _ ) ) ) {
+                        if !matches!( webergency_stack_core::rt::time::timeout( Duration::from_secs( 3 ), stream.read_exact( &mut len_buf ) ).await, Ok( Ok( _ ) ) ) {
                             return;
                         }
                         let msg_len = u16::from_be_bytes( len_buf ) as usize;
@@ -607,7 +610,7 @@ async fn main()
                             return;
                         }
                         let mut msg_buf = vec![0u8; msg_len];
-                        if !matches!( tokio::time::timeout( Duration::from_secs( 3 ), stream.read_exact( &mut msg_buf ) ).await, Ok( Ok( _ ) ) ) {
+                        if !matches!( webergency_stack_core::rt::time::timeout( Duration::from_secs( 3 ), stream.read_exact( &mut msg_buf ) ).await, Ok( Ok( _ ) ) ) {
                             return;
                         }
                         if let Some( resp ) = process_dns_query( ctx_clone.clone(), msg_buf, src, true ).await {
@@ -940,7 +943,7 @@ async fn main()
         std::process::exit( 0 );
     };
 
-    let ( wait_tx, wait_rx ) = tokio::sync::oneshot::channel();
+    let ( wait_tx, wait_rx ) = webergency_stack_core::rt::sync::oneshot::channel();
     std::thread::spawn( move || {
         loop
         {
@@ -972,43 +975,39 @@ async fn main()
         }
     });
 
-    let mut wait_rx = wait_rx;
+    let ( sig_tx, mut sig_rx ) = webergency_stack_core::rt::sync::mpsc::channel( 4 );
+    {
+        static SIG_SENDER: std::sync::Mutex<Option<webergency_stack_core::rt::sync::mpsc::Sender<bool>>> = std::sync::Mutex::new( None );
+        *SIG_SENDER.lock().unwrap() = Some( sig_tx );
+        extern "C" fn handle_signal( _: std::ffi::c_int ) {
+            if let Ok( guard ) = SIG_SENDER.lock() {
+                if let Some( ref tx ) = *guard {
+                    let _ = tx.try_send( true );
+                }
+            }
+        }
+        #[cfg(unix)]
+        unsafe {
+            unsafe extern "C" {
+                fn signal( sig: std::ffi::c_int, handler: extern "C" fn( std::ffi::c_int ) ) -> usize;
+            }
+            signal( 2, handle_signal );  // SIGINT
+            signal( 15, handle_signal ); // SIGTERM
+        }
+    }
 
-    #[cfg(unix)]
-    let mut sigterm = signal::unix::signal( signal::unix::SignalKind::terminate() ).expect( "Failed to register SIGTERM handler" );
-
-    #[cfg(unix)]
-    let received_signal = tokio::select! {
-        _ = signal::ctrl_c() => {
+    let received_signal = webergency_stack_core::rt::select! {
+        _ = sig_rx.recv() => {
             println!( "\nReceived shutdown signal." );
             true
-        }
-        _ = sigterm.recv() => {
-            println!( "\nReceived SIGTERM." );
-            true
-        }
-        result = &mut wait_rx => {
+        },
+        result = wait_rx => {
             if let Ok( Some( s ) ) = result
             {
                 println!( "Sandbox process exited with status: {}", s );
             }
             false
-        }
-    };
-
-    #[cfg(not(unix))]
-    let received_signal = tokio::select! {
-        _ = signal::ctrl_c() => {
-            println!( "\nReceived shutdown signal." );
-            true
-        }
-        result = &mut wait_rx => {
-            if let Ok( Some( s ) ) = result
-            {
-                println!( "Sandbox process exited with status: {}", s );
-            }
-            false
-        }
+        },
     };
 
     if received_signal
@@ -1031,7 +1030,7 @@ async fn main()
         }
 
         println!( "Waiting for containers to stop..." );
-        let _ = tokio::time::timeout( tokio::time::Duration::from_secs( 3 ), wait_rx ).await;
+        std::thread::sleep( Duration::from_millis( 500 ) );
 
         if is_process_mode
         {

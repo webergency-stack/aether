@@ -323,26 +323,25 @@ pub struct DnsProxyContext {
     pub env_vars: HashMap<String, String>,
     pub egress_log_path: PathBuf,
     pub is_dry_run: bool,
-    pub semaphore: tokio::sync::Semaphore,
+    pub semaphore: webergency_stack_core::rt::sync::Semaphore,
 }
 
 pub async fn query_upstream_tcp( upstream_addr: std::net::SocketAddr, query: &[u8] ) -> Option<Vec<u8>> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut stream = tokio::time::timeout(
+    let mut stream = webergency_stack_core::rt::time::timeout(
         Duration::from_secs( 3 ),
-        tokio::net::TcpStream::connect( upstream_addr ),
+        webergency_stack_core::rt::net::TcpStream::connect( upstream_addr ),
     ).await.ok()?.ok()?;
     let len_bytes = ( query.len() as u16 ).to_be_bytes();
-    tokio::time::timeout( Duration::from_secs( 3 ), stream.write_all( &len_bytes ) ).await.ok()?.ok()?;
-    tokio::time::timeout( Duration::from_secs( 3 ), stream.write_all( query ) ).await.ok()?.ok()?;
+    webergency_stack_core::rt::time::timeout( Duration::from_secs( 3 ), stream.write_all( &len_bytes ) ).await.ok()?.ok()?;
+    webergency_stack_core::rt::time::timeout( Duration::from_secs( 3 ), stream.write_all( query ) ).await.ok()?.ok()?;
     let mut resp_len_buf = [0u8; 2];
-    tokio::time::timeout( Duration::from_secs( 3 ), stream.read_exact( &mut resp_len_buf ) ).await.ok()?.ok()?;
+    webergency_stack_core::rt::time::timeout( Duration::from_secs( 3 ), stream.read_exact( &mut resp_len_buf ) ).await.ok()?.ok()?;
     let resp_len = u16::from_be_bytes( resp_len_buf ) as usize;
     if resp_len < 12 || resp_len > 65535 {
         return None;
     }
     let mut resp_buf = vec![0u8; resp_len];
-    tokio::time::timeout( Duration::from_secs( 3 ), stream.read_exact( &mut resp_buf ) ).await.ok()?.ok()?;
+    webergency_stack_core::rt::time::timeout( Duration::from_secs( 3 ), stream.read_exact( &mut resp_buf ) ).await.ok()?.ok()?;
     if verify_upstream_dns_response( query, &resp_buf, upstream_addr, upstream_addr ) {
         Some( resp_buf )
     } else {
@@ -359,16 +358,16 @@ pub async fn query_upstream_udp_or_tcp(
         return query_upstream_tcp( upstream_addr, query ).await;
     }
     let bind_addr = if upstream_addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
-    let ephemeral = tokio::net::UdpSocket::bind( bind_addr ).await.ok()?;
+    let ephemeral = webergency_stack_core::rt::net::UdpSocket::bind( bind_addr ).await.ok()?;
     ephemeral.send_to( query, upstream_addr ).await.ok()?;
     let mut resp_buf = vec![0u8; 4096];
-    let deadline = tokio::time::Instant::now() + Duration::from_secs( 2 );
+    let deadline = std::time::Instant::now() + Duration::from_secs( 2 );
     loop {
-        let remaining = deadline.saturating_duration_since( tokio::time::Instant::now() );
+        let remaining = deadline.saturating_duration_since( std::time::Instant::now() );
         if remaining.is_zero() {
             return None;
         }
-        let Ok( Ok(( resp_amt, recv_src )) ) = tokio::time::timeout(
+        let Ok( Ok(( resp_amt, recv_src )) ) = webergency_stack_core::rt::time::timeout(
             remaining,
             ephemeral.recv_from( &mut resp_buf ),
         ).await else {

@@ -8,7 +8,7 @@ pub enum ResponseBody
 {
     Empty,
     Bytes( Vec<u8> ),
-    Stream( tokio::sync::mpsc::Receiver<Vec<u8>> ),
+    Stream( webergency_stack_core::rt::sync::mpsc::Receiver<Vec<u8>> ),
 }
 
 impl ResponseBody

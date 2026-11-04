@@ -58,7 +58,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let runtime = webergency_stack_core::rt::Builder::new_multi_thread()
         .worker_threads(4)
         .max_blocking_threads(16)
         .enable_all()
@@ -190,7 +190,7 @@ async fn async_main() {
         webergency_stack_core::config::ConfigValue::Array(vec![]),
     );
 
-    let (event_tx, _) = tokio::sync::broadcast::channel(1024);
+    let (event_tx, _) = webergency_stack_core::rt::sync::broadcast::channel(1024);
 
     let state = Arc::new(RwLock::new(DaemonState {
         instance_history: HashMap::new(),
@@ -213,7 +213,7 @@ async fn async_main() {
         identity: Arc::new(system::IdentityStore::open(system::default_identity_dir())),
         machine_token: system::get_api_token(),
         sign_in_limiter: Arc::new(SignInRateLimiter::new()),
-        argon2_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+        argon2_semaphore: Arc::new(webergency_stack_core::rt::sync::Semaphore::new(4)),
     }));
 
     match system::crypto::ensure_encryption_initialized() {
@@ -248,8 +248,7 @@ async fn async_main() {
     let app = build_app(state);
 
     let daemon_config = system::load_daemon_config();
-    let listener = tokio::net::TcpListener::bind(&daemon_config.api_bind)
-        .await
+    let listener = webergency_stack_core::rt::net::TcpListener::bind(&daemon_config.api_bind)
         .unwrap();
     println!(
         "Aether Daemon (Rust) running at http://{}",
@@ -423,30 +422,32 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_event_bus_broadcast() {
-        let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+    #[test]
+    fn test_event_bus_broadcast() {
+        webergency_stack_core::rt::block_on(async {
+            let (tx, mut rx) = webergency_stack_core::rt::sync::broadcast::channel(16);
 
-        let event = DaemonEvent::InstanceHealthChanged {
-            id: "svc-1".to_string(),
-            health_status: "HEALTHY".to_string(),
-            message: None,
-        };
+            let event = DaemonEvent::InstanceHealthChanged {
+                id: "svc-1".to_string(),
+                health_status: "HEALTHY".to_string(),
+                message: None,
+            };
 
-        tx.send(event).expect("send event");
-        let received = rx.recv().await.expect("receive event");
+            tx.send(event).expect("send event");
+            let received = rx.recv().await.expect("receive event");
 
-        match received {
-            DaemonEvent::InstanceHealthChanged {
-                id,
-                health_status,
-                message: _,
-            } => {
-                assert_eq!(id, "svc-1");
-                assert_eq!(health_status, "HEALTHY");
+            match received {
+                DaemonEvent::InstanceHealthChanged {
+                    id,
+                    health_status,
+                    message: _,
+                } => {
+                    assert_eq!(id, "svc-1");
+                    assert_eq!(health_status, "HEALTHY");
+                }
+                _ => panic!("Expected InstanceHealthChanged"),
             }
-            _ => panic!("Expected InstanceHealthChanged"),
-        }
+        });
     }
 
     #[test]
@@ -490,7 +491,7 @@ mod tests {
             "env".into(),
             webergency_stack_core::json!({"DB_PASSWORD":"secret-env"}),
         );
-        let (event_tx, _) = tokio::sync::broadcast::channel(8);
+        let (event_tx, _) = webergency_stack_core::rt::sync::broadcast::channel(8);
         Arc::new(RwLock::new(DaemonState {
             instance_history: HashMap::new(),
             instance_network_history: HashMap::new(),
@@ -507,7 +508,7 @@ mod tests {
             identity: Arc::new(system::IdentityStore::open(dir)),
             machine_token: token.map(|t| t.to_string()),
             sign_in_limiter: Arc::new(SignInRateLimiter::new()),
-            argon2_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            argon2_semaphore: Arc::new(webergency_stack_core::rt::sync::Semaphore::new(4)),
         }))
     }
 
@@ -555,253 +556,265 @@ mod tests {
             .to_string()
     }
 
-    #[tokio::test]
-    async fn no_identity_refuses_status_and_start() {
-        let app = build_app(access_state(None));
-        let status = call(app, "GET", "/api/state", None, false, None, None).await;
-        assert_eq!(status.status(), crate::web::StatusCode::UNAUTHORIZED);
-        let app = build_app(access_state(None));
-        let start = call(app, "POST", "/api/start", None, false, None, Some("{}")).await;
-        assert_eq!(start.status(), crate::web::StatusCode::UNAUTHORIZED);
-        let app = build_app(access_state(None));
-        let page = call(app, "GET", "/", None, false, None, None).await;
-        assert_eq!(page.status(), crate::web::StatusCode::OK);
-        let page_body = crate::web::body::to_bytes(page.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let page_text = String::from_utf8(page_body.to_vec()).unwrap();
-        assert!(
-            page_text.to_lowercase().contains("sign in")
-                || page_text.contains("id=\"app\"")
-                || page_text.contains("Aether")
-        );
-    }
-
-    #[tokio::test]
-    async fn readonly_sees_state_without_secrets_and_cannot_stop() {
-        let state = access_state(None);
-        state
-            .read()
-            .unwrap()
-            .identity
-            .create_user("look", "correct-horse", system::Role::Readonly)
-            .unwrap();
-        let app = build_app(state.clone());
-        let signed = call(
-            app,
-            "POST",
-            "/api/session/sign-in",
-            None,
-            true,
-            None,
-            Some(r#"{"name":"look","password":"correct-horse"}"#),
-        )
-        .await;
-        let cookie = cookie_of(&signed);
-        let app = build_app(state.clone());
-        let health = call(app, "GET", "/api/state", Some(&cookie), false, None, None).await;
-        assert_eq!(health.status(), crate::web::StatusCode::OK);
-        let bytes = crate::web::body::to_bytes(health.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let text = String::from_utf8(bytes.to_vec()).unwrap();
-        assert!(text.contains("instances"));
-        assert!(!text.contains("secret-token"));
-        assert!(!text.contains("secret-env"));
-        let app = build_app(state.clone());
-        let backups_res = call(app, "GET", "/api/backups", Some(&cookie), false, None, None).await;
-        assert_eq!(backups_res.status(), crate::web::StatusCode::OK);
-        let backups_bytes = crate::web::body::to_bytes(backups_res.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let backups_text = String::from_utf8(backups_bytes.to_vec()).unwrap();
-        assert!(backups_text.contains("\"success\":true"));
-        assert!(backups_text.contains("\"backups\":"));
-        let app = build_app(state.clone());
-        let secret = call(
-            app,
-            "GET",
-            "/api/config/daemon/raw",
-            Some(&cookie),
-            false,
-            None,
-            None,
-        )
-        .await;
-        assert_eq!(secret.status(), crate::web::StatusCode::FORBIDDEN);
-        let app = build_app(state.clone());
-        let stop = call(app, "POST", "/api/stop", Some(&cookie), true, None, Some("{}")).await;
-        assert_eq!(stop.status(), crate::web::StatusCode::FORBIDDEN);
-
-        // Readonly is also blocked from log and SSE streams (R8)
-        for blocked_uri in [
-            "/api/events",
-            "/api/instance/app1/logs/stream",
-            "/api/daemon/logs/stream",
-        ] {
-            let app = build_app(state.clone());
-            let res = call(app, "GET", blocked_uri, Some(&cookie), false, None, None).await;
-            assert_eq!(
-                res.status(),
-                crate::web::StatusCode::FORBIDDEN,
-                "Expected 403 for Readonly on {}",
-                blocked_uri
+    #[test]
+    fn no_identity_refuses_status_and_start() {
+        webergency_stack_core::rt::block_on(async {
+            let app = build_app(access_state(None));
+            let status = call(app, "GET", "/api/state", None, false, None, None).await;
+            assert_eq!(status.status(), crate::web::StatusCode::UNAUTHORIZED);
+            let app = build_app(access_state(None));
+            let start = call(app, "POST", "/api/start", None, false, None, Some("{}")).await;
+            assert_eq!(start.status(), crate::web::StatusCode::UNAUTHORIZED);
+            let app = build_app(access_state(None));
+            let page = call(app, "GET", "/", None, false, None, None).await;
+            assert_eq!(page.status(), crate::web::StatusCode::OK);
+            let page_body = crate::web::body::to_bytes(page.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let page_text = String::from_utf8(page_body.to_vec()).unwrap();
+            assert!(
+                page_text.to_lowercase().contains("sign in")
+                    || page_text.contains("id=\"app\"")
+                    || page_text.contains("Aether")
             );
-        }
-        let app = build_app(state.clone());
-        let post_logs = call(
-            app,
-            "POST",
-            "/api/instance/logs",
-            Some(&cookie),
-            true,
-            None,
-            Some(r#"{"id":"app1"}"#),
-        )
-        .await;
-        assert_eq!(post_logs.status(), crate::web::StatusCode::FORBIDDEN);
-
-        let app = build_app(state);
-        let sign_out = call(
-            app,
-            "POST",
-            "/api/session/sign-out",
-            Some(&cookie),
-            true,
-            None,
-            None,
-        )
-        .await;
-        assert_eq!(sign_out.status(), crate::web::StatusCode::OK);
+        });
     }
 
-    #[tokio::test]
-    async fn edit_session_creates_user_and_cookie_mutation_needs_csrf() {
-        let state = access_state(None);
-        state
-            .read()
-            .unwrap()
-            .identity
-            .create_user("ada", "correct-horse", system::Role::Edit)
-            .unwrap();
-        let app = build_app(state.clone());
-        let signed = call(
-            app,
-            "POST",
-            "/api/session/sign-in",
-            None,
-            true,
-            None,
-            Some(r#"{"name":"ada","password":"correct-horse"}"#),
-        )
-        .await;
-        let cookie = cookie_of(&signed);
-        let app = build_app(state.clone());
-        let missing_csrf = call(
-            app,
-            "POST",
-            "/api/users",
-            Some(&cookie),
-            false,
-            None,
-            Some(r#"{"name":"look","password":"correct-horse","role":"readonly"}"#),
-        )
-        .await;
-        assert_eq!(missing_csrf.status(), crate::web::StatusCode::FORBIDDEN);
-        let app = build_app(state.clone());
-        let created = call(
-            app,
-            "POST",
-            "/api/users",
-            Some(&cookie),
-            true,
-            None,
-            Some(r#"{"name":"look","password":"correct-horse","role":"readonly"}"#),
-        )
-        .await;
-        assert_eq!(created.status(), crate::web::StatusCode::OK);
-        let app = build_app(state);
-        let stop = call(app, "POST", "/api/stop", Some(&cookie), true, None, Some("{}")).await;
-        assert_ne!(stop.status(), crate::web::StatusCode::UNAUTHORIZED);
-        assert_ne!(stop.status(), crate::web::StatusCode::FORBIDDEN);
+    #[test]
+    fn readonly_sees_state_without_secrets_and_cannot_stop() {
+        webergency_stack_core::rt::block_on(async {
+            let state = access_state(None);
+            state
+                .read()
+                .unwrap()
+                .identity
+                .create_user("look", "correct-horse", system::Role::Readonly)
+                .unwrap();
+            let app = build_app(state.clone());
+            let signed = call(
+                app,
+                "POST",
+                "/api/session/sign-in",
+                None,
+                true,
+                None,
+                Some(r#"{"name":"look","password":"correct-horse"}"#),
+            )
+            .await;
+            let cookie = cookie_of(&signed);
+            let app = build_app(state.clone());
+            let health = call(app, "GET", "/api/state", Some(&cookie), false, None, None).await;
+            assert_eq!(health.status(), crate::web::StatusCode::OK);
+            let bytes = crate::web::body::to_bytes(health.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            assert!(text.contains("instances"));
+            assert!(!text.contains("secret-token"));
+            assert!(!text.contains("secret-env"));
+            let app = build_app(state.clone());
+            let backups_res = call(app, "GET", "/api/backups", Some(&cookie), false, None, None).await;
+            assert_eq!(backups_res.status(), crate::web::StatusCode::OK);
+            let backups_bytes = crate::web::body::to_bytes(backups_res.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let backups_text = String::from_utf8(backups_bytes.to_vec()).unwrap();
+            assert!(backups_text.contains("\"success\":true"));
+            assert!(backups_text.contains("\"backups\":"));
+            let app = build_app(state.clone());
+            let secret = call(
+                app,
+                "GET",
+                "/api/config/daemon/raw",
+                Some(&cookie),
+                false,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(secret.status(), crate::web::StatusCode::FORBIDDEN);
+            let app = build_app(state.clone());
+            let stop = call(app, "POST", "/api/stop", Some(&cookie), true, None, Some("{}")).await;
+            assert_eq!(stop.status(), crate::web::StatusCode::FORBIDDEN);
+
+            // Readonly is also blocked from log and SSE streams (R8)
+            for blocked_uri in [
+                "/api/events",
+                "/api/instance/app1/logs/stream",
+                "/api/daemon/logs/stream",
+            ] {
+                let app = build_app(state.clone());
+                let res = call(app, "GET", blocked_uri, Some(&cookie), false, None, None).await;
+                assert_eq!(
+                    res.status(),
+                    crate::web::StatusCode::FORBIDDEN,
+                    "Expected 403 for Readonly on {}",
+                    blocked_uri
+                );
+            }
+            let app = build_app(state.clone());
+            let post_logs = call(
+                app,
+                "POST",
+                "/api/instance/logs",
+                Some(&cookie),
+                true,
+                None,
+                Some(r#"{"id":"app1"}"#),
+            )
+            .await;
+            assert_eq!(post_logs.status(), crate::web::StatusCode::FORBIDDEN);
+
+            let app = build_app(state);
+            let sign_out = call(
+                app,
+                "POST",
+                "/api/session/sign-out",
+                Some(&cookie),
+                true,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(sign_out.status(), crate::web::StatusCode::OK);
+        });
     }
 
-    #[tokio::test]
-    async fn machine_token_wins_over_readonly_session() {
-        let state = access_state(Some("machine-token"));
-        state
-            .read()
-            .unwrap()
-            .identity
-            .create_user("look", "correct-horse", system::Role::Readonly)
-            .unwrap();
-        let id = state
-            .read()
-            .unwrap()
-            .identity
-            .sign_in("look", "correct-horse", system::unix_now())
-            .unwrap();
-        let app = build_app(state);
-        let created = call(
-            app,
-            "POST",
-            "/api/users",
-            Some(&id),
-            false,
-            Some("machine-token"),
-            Some(r#"{"name":"ada","password":"correct-horse","role":"edit"}"#),
-        )
-        .await;
-        assert_eq!(created.status(), crate::web::StatusCode::OK);
+    #[test]
+    fn edit_session_creates_user_and_cookie_mutation_needs_csrf() {
+        webergency_stack_core::rt::block_on(async {
+            let state = access_state(None);
+            state
+                .read()
+                .unwrap()
+                .identity
+                .create_user("ada", "correct-horse", system::Role::Edit)
+                .unwrap();
+            let app = build_app(state.clone());
+            let signed = call(
+                app,
+                "POST",
+                "/api/session/sign-in",
+                None,
+                true,
+                None,
+                Some(r#"{"name":"ada","password":"correct-horse"}"#),
+            )
+            .await;
+            let cookie = cookie_of(&signed);
+            let app = build_app(state.clone());
+            let missing_csrf = call(
+                app,
+                "POST",
+                "/api/users",
+                Some(&cookie),
+                false,
+                None,
+                Some(r#"{"name":"look","password":"correct-horse","role":"readonly"}"#),
+            )
+            .await;
+            assert_eq!(missing_csrf.status(), crate::web::StatusCode::FORBIDDEN);
+            let app = build_app(state.clone());
+            let created = call(
+                app,
+                "POST",
+                "/api/users",
+                Some(&cookie),
+                true,
+                None,
+                Some(r#"{"name":"look","password":"correct-horse","role":"readonly"}"#),
+            )
+            .await;
+            assert_eq!(created.status(), crate::web::StatusCode::OK);
+            let app = build_app(state);
+            let stop = call(app, "POST", "/api/stop", Some(&cookie), true, None, Some("{}")).await;
+            assert_ne!(stop.status(), crate::web::StatusCode::UNAUTHORIZED);
+            assert_ne!(stop.status(), crate::web::StatusCode::FORBIDDEN);
+        });
     }
 
-    #[tokio::test]
-    async fn expired_session_is_refused() {
-        let state = access_state(None);
-        state
-            .read()
-            .unwrap()
-            .identity
-            .create_user("ada", "correct-horse", system::Role::Edit)
-            .unwrap();
-        let id = state
-            .read()
-            .unwrap()
-            .identity
-            .sign_in("ada", "correct-horse", 1)
-            .unwrap();
-        let app = build_app(state);
-        let status = call(app, "GET", "/api/state", Some(&id), false, None, None).await;
-        assert_eq!(status.status(), crate::web::StatusCode::UNAUTHORIZED);
+    #[test]
+    fn machine_token_wins_over_readonly_session() {
+        webergency_stack_core::rt::block_on(async {
+            let state = access_state(Some("machine-token"));
+            state
+                .read()
+                .unwrap()
+                .identity
+                .create_user("look", "correct-horse", system::Role::Readonly)
+                .unwrap();
+            let id = state
+                .read()
+                .unwrap()
+                .identity
+                .sign_in("look", "correct-horse", system::unix_now())
+                .unwrap();
+            let app = build_app(state);
+            let created = call(
+                app,
+                "POST",
+                "/api/users",
+                Some(&id),
+                false,
+                Some("machine-token"),
+                Some(r#"{"name":"ada","password":"correct-horse","role":"edit"}"#),
+            )
+            .await;
+            assert_eq!(created.status(), crate::web::StatusCode::OK);
+        });
     }
 
-    #[tokio::test]
-    async fn bearer_session_can_change_without_csrf() {
-        let state = access_state(None);
-        state
-            .read()
-            .unwrap()
-            .identity
-            .create_user("ada", "correct-horse", system::Role::Edit)
-            .unwrap();
-        let id = state
-            .read()
-            .unwrap()
-            .identity
-            .sign_in("ada", "correct-horse", system::unix_now())
-            .unwrap();
-        let app = build_app(state);
-        let created = call(
-            app,
-            "POST",
-            "/api/users",
-            None,
-            false,
-            Some(&id),
-            Some(r#"{"name":"look","password":"correct-horse","role":"readonly"}"#),
-        )
-        .await;
-        assert_eq!(created.status(), crate::web::StatusCode::OK);
+    #[test]
+    fn expired_session_is_refused() {
+        webergency_stack_core::rt::block_on(async {
+            let state = access_state(None);
+            state
+                .read()
+                .unwrap()
+                .identity
+                .create_user("ada", "correct-horse", system::Role::Edit)
+                .unwrap();
+            let id = state
+                .read()
+                .unwrap()
+                .identity
+                .sign_in("ada", "correct-horse", 1)
+                .unwrap();
+            let app = build_app(state);
+            let status = call(app, "GET", "/api/state", Some(&id), false, None, None).await;
+            assert_eq!(status.status(), crate::web::StatusCode::UNAUTHORIZED);
+        });
+    }
+
+    #[test]
+    fn bearer_session_can_change_without_csrf() {
+        webergency_stack_core::rt::block_on(async {
+            let state = access_state(None);
+            state
+                .read()
+                .unwrap()
+                .identity
+                .create_user("ada", "correct-horse", system::Role::Edit)
+                .unwrap();
+            let id = state
+                .read()
+                .unwrap()
+                .identity
+                .sign_in("ada", "correct-horse", system::unix_now())
+                .unwrap();
+            let app = build_app(state);
+            let created = call(
+                app,
+                "POST",
+                "/api/users",
+                None,
+                false,
+                Some(&id),
+                Some(r#"{"name":"look","password":"correct-horse","role":"readonly"}"#),
+            )
+            .await;
+            assert_eq!(created.status(), crate::web::StatusCode::OK);
+        });
     }
 
     #[test]
@@ -828,112 +841,118 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn test_sign_in_rate_limiter_blocks_after_ten_failures() {
-        let state = access_state(None);
-        state
-            .read()
-            .unwrap()
-            .identity
-            .create_user("ada", "correct-horse", system::Role::Edit)
-            .unwrap();
+    #[test]
+    fn test_sign_in_rate_limiter_blocks_after_ten_failures() {
+        webergency_stack_core::rt::block_on(async {
+            let state = access_state(None);
+            state
+                .read()
+                .unwrap()
+                .identity
+                .create_user("ada", "correct-horse", system::Role::Edit)
+                .unwrap();
 
-        for _ in 0..10 {
-            let app = build_app(state.clone());
-            let res = call(
+            for _ in 0..10 {
+                let app = build_app(state.clone());
+                let res = call(
+                    app,
+                    "POST",
+                    "/api/session/sign-in",
+                    None,
+                    true,
+                    None,
+                    Some(r#"{"name":"ada","password":"wrong-password"}"#),
+                )
+                .await;
+                assert_eq!(res.status(), crate::web::StatusCode::UNAUTHORIZED);
+            }
+
+            let app = build_app(state);
+            let eleventh = call(
                 app,
                 "POST",
                 "/api/session/sign-in",
                 None,
                 true,
                 None,
-                Some(r#"{"name":"ada","password":"wrong-password"}"#),
+                Some(r#"{"name":"ada","password":"correct-horse"}"#),
             )
             .await;
-            assert_eq!(res.status(), crate::web::StatusCode::UNAUTHORIZED);
-        }
-
-        let app = build_app(state);
-        let eleventh = call(
-            app,
-            "POST",
-            "/api/session/sign-in",
-            None,
-            true,
-            None,
-            Some(r#"{"name":"ada","password":"correct-horse"}"#),
-        )
-        .await;
-        assert_eq!(
-            eleventh.status(),
-            crate::web::StatusCode::TOO_MANY_REQUESTS
-        );
+            assert_eq!(
+                eleventh.status(),
+                crate::web::StatusCode::TOO_MANY_REQUESTS
+            );
+        });
     }
 
-    #[tokio::test]
-    async fn test_service_allowlist_accepts_aether_and_rejects_sshd_or_flags() {
-        assert!(validate_allowed_service("nginx").is_ok());
-        assert!(validate_allowed_service("podman.service").is_ok());
-        assert!(validate_allowed_service("aether-worker").is_ok());
-        assert!(validate_allowed_service("sshd").is_err());
-        assert!(validate_allowed_service("--version").is_err());
+    #[test]
+    fn test_service_allowlist_accepts_aether_and_rejects_sshd_or_flags() {
+        webergency_stack_core::rt::block_on(async {
+            assert!(validate_allowed_service("nginx").is_ok());
+            assert!(validate_allowed_service("podman.service").is_ok());
+            assert!(validate_allowed_service("aether-worker").is_ok());
+            assert!(validate_allowed_service("sshd").is_err());
+            assert!(validate_allowed_service("--version").is_err());
 
-        let state = access_state(Some("machine-token"));
-        let app = build_app(state.clone());
-        let sshd_res = call(
-            app,
-            "POST",
-            "/api/service/stop",
-            None,
-            false,
-            Some("machine-token"),
-            Some(r#"{"name":"sshd"}"#),
-        )
-        .await;
-        assert_eq!(sshd_res.status(), crate::web::StatusCode::FORBIDDEN);
+            let state = access_state(Some("machine-token"));
+            let app = build_app(state.clone());
+            let sshd_res = call(
+                app,
+                "POST",
+                "/api/service/stop",
+                None,
+                false,
+                Some("machine-token"),
+                Some(r#"{"name":"sshd"}"#),
+            )
+            .await;
+            assert_eq!(sshd_res.status(), crate::web::StatusCode::FORBIDDEN);
 
-        let app = build_app(state);
-        let flag_res = call(
-            app,
-            "POST",
-            "/api/service/restart",
-            None,
-            false,
-            Some("machine-token"),
-            Some(r#"{"name":"--help"}"#),
-        )
-        .await;
-        assert_eq!(flag_res.status(), crate::web::StatusCode::BAD_REQUEST);
+            let app = build_app(state);
+            let flag_res = call(
+                app,
+                "POST",
+                "/api/service/restart",
+                None,
+                false,
+                Some("machine-token"),
+                Some(r#"{"name":"--help"}"#),
+            )
+            .await;
+            assert_eq!(flag_res.status(), crate::web::StatusCode::BAD_REQUEST);
+        });
     }
 
-    #[tokio::test]
-    async fn test_kill_endpoint_rejects_pid_1_and_unrelated_pids() {
-        let state = access_state(Some("machine-token"));
-        let app = build_app(state.clone());
-        let res_pid1 = call(
-            app,
-            "POST",
-            "/api/kill",
-            None,
-            false,
-            Some("machine-token"),
-            Some(r#"{"pid":1}"#),
-        )
-        .await;
-        assert_eq!(res_pid1.status(), crate::web::StatusCode::FORBIDDEN);
+    #[test]
+    fn test_kill_endpoint_rejects_pid_1_and_unrelated_pids() {
+        webergency_stack_core::rt::block_on(async {
+            let state = access_state(Some("machine-token"));
+            let app = build_app(state.clone());
+            let res_pid1 = call(
+                app,
+                "POST",
+                "/api/kill",
+                None,
+                false,
+                Some("machine-token"),
+                Some(r#"{"pid":1}"#),
+            )
+            .await;
+            assert_eq!(res_pid1.status(), crate::web::StatusCode::FORBIDDEN);
 
-        let app = build_app(state);
-        let res_unrelated = call(
-            app,
-            "POST",
-            "/api/kill",
-            None,
-            false,
-            Some("machine-token"),
-            Some(r#"{"pid":999999}"#),
-        )
-        .await;
-        assert_eq!(res_unrelated.status(), crate::web::StatusCode::FORBIDDEN);
+            let app = build_app(state);
+            let res_unrelated = call(
+                app,
+                "POST",
+                "/api/kill",
+                None,
+                false,
+                Some("machine-token"),
+                Some(r#"{"pid":999999}"#),
+            )
+            .await;
+            assert_eq!(res_unrelated.status(), crate::web::StatusCode::FORBIDDEN);
+        });
     }
 
     #[test]
@@ -1003,78 +1022,82 @@ mod tests {
         let _ = std::fs::remove_dir_all(&fake_proc);
     }
 
-    #[tokio::test]
-    async fn test_instance_routes_reject_path_traversal_and_unknown_ids() {
-        let state = access_state(Some("machine-token"));
+    #[test]
+    fn test_instance_routes_reject_path_traversal_and_unknown_ids() {
+        webergency_stack_core::rt::block_on(async {
+            let state = access_state(Some("machine-token"));
 
-        let app = build_app(state.clone());
-        let remove_traversal = call(
-            app,
-            "POST",
-            "/api/instance/remove",
-            None,
-            false,
-            Some("machine-token"),
-            Some(r#"{"id":"../../etc/nginx"}"#),
-        )
-        .await;
-        assert_eq!(remove_traversal.status(), crate::web::StatusCode::BAD_REQUEST);
+            let app = build_app(state.clone());
+            let remove_traversal = call(
+                app,
+                "POST",
+                "/api/instance/remove",
+                None,
+                false,
+                Some("machine-token"),
+                Some(r#"{"id":"../../etc/nginx"}"#),
+            )
+            .await;
+            assert_eq!(remove_traversal.status(), crate::web::StatusCode::BAD_REQUEST);
 
-        let app = build_app(state.clone());
-        let unknown_raw = call(
-            app,
-            "GET",
-            "/api/config/instance/nonexistent_id_123/raw",
-            None,
-            false,
-            Some("machine-token"),
-            None,
-        )
-        .await;
-        assert_eq!(unknown_raw.status(), crate::web::StatusCode::NOT_FOUND);
+            let app = build_app(state.clone());
+            let unknown_raw = call(
+                app,
+                "GET",
+                "/api/config/instance/nonexistent_id_123/raw",
+                None,
+                false,
+                Some("machine-token"),
+                None,
+            )
+            .await;
+            assert_eq!(unknown_raw.status(), crate::web::StatusCode::NOT_FOUND);
 
-        let app = build_app(state);
-        let override_start = call(
-            app,
-            "POST",
-            "/api/start",
-            None,
-            false,
-            Some("machine-token"),
-            Some(r#"{"id":"my-app","image":"evil:latest","command":["sh","-c","id"]}"#),
-        )
-        .await;
-        assert_eq!(override_start.status(), crate::web::StatusCode::BAD_REQUEST);
+            let app = build_app(state);
+            let override_start = call(
+                app,
+                "POST",
+                "/api/start",
+                None,
+                false,
+                Some("machine-token"),
+                Some(r#"{"id":"my-app","image":"evil:latest","command":["sh","-c","id"]}"#),
+            )
+            .await;
+            assert_eq!(override_start.status(), crate::web::StatusCode::BAD_REQUEST);
+        });
     }
 
-    #[tokio::test]
-    async fn test_backup_and_restore_routes_reject_outside_paths() {
-        let state = access_state(Some("machine-token"));
-        let app = build_app(state.clone());
-        let backup_outside = call(
-            app,
-            "POST",
-            "/api/instance/backup",
-            None,
-            false,
-            Some("machine-token"),
-            Some(r#"{"id":"app","outputPath":"/etc/cron.d/pwn"}"#),
-        )
-        .await;
-        assert_eq!(backup_outside.status(), crate::web::StatusCode::BAD_REQUEST);
+    #[test]
+    fn test_backup_and_restore_routes_reject_outside_paths() {
+        webergency_stack_core::rt::block_on(async {
+            let state = access_state(Some("machine-token"));
+            let app = build_app(state.clone());
+            let backup_outside = call(
+                app,
+                "POST",
+                "/api/instance/backup",
+                None,
+                false,
+                Some("machine-token"),
+                Some(r#"{"id":"app","outputPath":"/etc/cron.d/pwn"}"#),
+            )
+            .await;
+            assert_eq!(backup_outside.status(), crate::web::StatusCode::BAD_REQUEST);
 
-        let app = build_app(state);
-        let restore_outside = call(
-            app,
-            "POST",
-            "/api/instance/restore",
-            None,
-            false,
-            Some("machine-token"),
-            Some(r#"{"backupPath":"/root/.ssh/id_rsa"}"#),
-        )
-        .await;
-        assert_eq!(restore_outside.status(), crate::web::StatusCode::BAD_REQUEST);
+            let app = build_app(state);
+            let restore_outside = call(
+                app,
+                "POST",
+                "/api/instance/restore",
+                None,
+                false,
+                Some("machine-token"),
+                Some(r#"{"backupPath":"/root/.ssh/id_rsa"}"#),
+            )
+            .await;
+            assert_eq!(restore_outside.status(), crate::web::StatusCode::BAD_REQUEST);
+        });
     }
 
     #[test]

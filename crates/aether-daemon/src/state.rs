@@ -334,11 +334,11 @@ pub struct DaemonState {
     pub client_wants_processes: std::sync::atomic::AtomicBool,
     pub last_crash_restart: HashMap<String, Instant>,
     pub restarting_instances: HashSet<String>,
-    pub event_tx: tokio::sync::broadcast::Sender<DaemonEvent>,
+    pub event_tx: webergency_stack_core::rt::sync::broadcast::Sender<DaemonEvent>,
     pub identity: Arc<system::IdentityStore>,
     pub machine_token: Option<String>,
     pub sign_in_limiter: Arc<SignInRateLimiter>,
-    pub argon2_semaphore: Arc<tokio::sync::Semaphore>,
+    pub argon2_semaphore: Arc<webergency_stack_core::rt::sync::Semaphore>,
 }
 
 pub fn read_state(state: &Arc<RwLock<DaemonState>>) -> std::sync::RwLockReadGuard<'_, DaemonState> {

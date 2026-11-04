@@ -1,6 +1,7 @@
 #![allow(unused_parens)]
 
 use webergency_stack_core::config::{ConfigValue, FromJson};
+use webergency_stack_core::rt::task::spawn_blocking;
 use aether_common::system;
 use crate::state::ActionResponse;
 use crate::web::{IntoResponse, Json, Response, StatusCode};
@@ -57,7 +58,7 @@ pub async fn handle_generate_certs(
         }
     };
 
-    let res = tokio::task::spawn_blocking( move || system::generate_instance_certs( &id ) ).await;
+    let res = spawn_blocking( move || system::generate_instance_certs( &id ) ).await;
 
     match res
     {
@@ -112,7 +113,7 @@ pub async fn handle_clear_certificate(
 
     let name = payload.name.clone();
     let name_for_task = name.clone();
-    let res = tokio::task::spawn_blocking( move || {
+    let res = spawn_blocking( move || {
         let cert_path = format!( "/etc/letsencrypt/live/{}/cert.pem", name_for_task );
 
         if( !std::path::Path::new( &cert_path ).exists() )

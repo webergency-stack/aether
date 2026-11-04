@@ -3,6 +3,10 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use webergency_stack_core::rt::task::{spawn, spawn_blocking};
+use webergency_stack_core::rt::sync::{broadcast, mpsc};
+use webergency_stack_core::rt::time::{interval, MissedTickBehavior};
+use webergency_stack_core::rt::select;
 use aether_common::system::System;
 use aether_common::{npm, system};
 use webergency_stack_core::config::{ConfigValue, FromJson, ToJson};
@@ -133,21 +137,19 @@ pub(crate) async fn create_log_stream_filtered(
     log_path: std::path::PathBuf,
     replica: Option<usize>,
 ) -> Response {
-    use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
+    let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
 
-    let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-
-    tokio::spawn(async move {
+    spawn(async move {
         let mut last_offset = 0u64;
-        let mut current_file: Option<tokio::fs::File> = tokio::fs::File::open(&log_path).await.ok();
+        let mut current_file: Option<std::fs::File> = std::fs::File::open(&log_path).ok();
 
         if let Some(ref mut file) = current_file {
-            if let Ok(metadata) = file.metadata().await {
+            if let Ok(metadata) = file.metadata() {
                 let file_len = metadata.len();
                 let seek_start = if file_len > 16384 { file_len - 16384 } else { 0 };
-                let _ = file.seek(SeekFrom::Start(seek_start)).await;
+                let _ = file.seek(SeekFrom::Start(seek_start));
                 let mut buf = vec![0u8; (file_len - seek_start) as usize];
-                if file.read_exact(&mut buf).await.is_ok() {
+                if file.read_exact(&mut buf).is_ok() {
                     let content = String::from_utf8_lossy(&buf);
                     for line in content.lines() {
                         if let Some(r_idx) = replica {
@@ -165,35 +167,35 @@ pub(crate) async fn create_log_stream_filtered(
             }
         }
 
-        let mut interval = tokio::time::interval(Duration::from_millis(250));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut keepalive_timer = tokio::time::interval(Duration::from_secs(15));
-        keepalive_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut poll_interval = interval(Duration::from_millis(250));
+        poll_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut keepalive_timer = interval(Duration::from_secs(15));
+        keepalive_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         loop {
-            tokio::select! {
+            select! {
                 _ = keepalive_timer.tick() => {
                     if tx.send(b": keepalive\n\n".to_vec()).await.is_err() {
                         break;
                     }
-                }
-                _ = interval.tick() => {
+                },
+                _ = poll_interval.tick() => {
                     if current_file.is_none() {
-                        current_file = tokio::fs::File::open(&log_path).await.ok();
+                        current_file = std::fs::File::open(&log_path).ok();
                     }
 
                     if let Some(ref mut file) = current_file {
-                        if let Ok(meta) = file.metadata().await {
+                        if let Ok(meta) = file.metadata() {
                             let cur_len = meta.len();
                             if cur_len < last_offset {
                                 last_offset = 0;
-                                let _ = file.seek(SeekFrom::Start(0)).await;
+                                let _ = file.seek(SeekFrom::Start(0));
                             }
                             if cur_len > last_offset {
-                                let _ = file.seek(SeekFrom::Start(last_offset)).await;
+                                let _ = file.seek(SeekFrom::Start(last_offset));
                                 let to_read = std::cmp::min(cur_len - last_offset, 65536) as usize;
                                 let mut buf = vec![0u8; to_read];
-                                if let Ok(read_bytes) = file.read(&mut buf).await {
+                                if let Ok(read_bytes) = file.read(&mut buf) {
                                     if read_bytes > 0 {
                                         last_offset += read_bytes as u64;
                                         let text = String::from_utf8_lossy(&buf[..read_bytes]);
@@ -217,7 +219,7 @@ pub(crate) async fn create_log_stream_filtered(
                             current_file = None;
                         }
                     }
-                }
+                },
             }
         }
     });
@@ -231,7 +233,7 @@ pub async fn handle_dashboard_index() -> Response {
             .unwrap_or_else(|_| "aether-dashboard/dist".to_string()),
     );
     let index = dist.join("index.html");
-    if let Ok(raw) = tokio::task::spawn_blocking(move || std::fs::read_to_string(&index))
+    if let Ok(raw) = spawn_blocking(move || std::fs::read_to_string(&index))
         .await
         .unwrap_or(Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing")))
     {
@@ -272,24 +274,24 @@ pub async fn handle_events_sse(
         timestamp: now_secs,
     };
 
-    let (tx, rx_mpsc) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let (tx, rx_mpsc) = mpsc::channel::<Vec<u8>>(64);
 
-    tokio::spawn(async move {
+    spawn(async move {
         let init_json = json_engine::to_string(&init_event);
         if tx.send(format!("data: {}\n\n", init_json).into_bytes()).await.is_err() {
             return;
         }
 
-        let mut keepalive_timer = tokio::time::interval(Duration::from_secs(15));
-        keepalive_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut keepalive_timer = interval(Duration::from_secs(15));
+        keepalive_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         loop {
-            tokio::select! {
+            select! {
                 _ = keepalive_timer.tick() => {
                     if tx.send(b": keepalive\n\n".to_vec()).await.is_err() {
                         break;
                     }
-                }
+                },
                 msg = rx.recv() => {
                     match msg {
                         Ok(event) => {
@@ -298,10 +300,10 @@ pub async fn handle_events_sse(
                                 break;
                             }
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        Err(broadcast::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::RecvError::Closed) => break,
                     }
-                }
+                },
             }
         }
     });
@@ -389,7 +391,7 @@ pub async fn handle_state(
     if (view_mode == "instances" || view_mode == "pods") && !selected_instance.is_empty() {
         if let Some(log_path_str) = found_log_path {
             if !is_readonly && log_lines_count > 0 {
-                let (inst_lines, aether_lines) = tokio::task::spawn_blocking(move || {
+                let (inst_lines, aether_lines) = spawn_blocking(move || {
                     let log_p = Path::new(&log_path_str);
                     let inst_lines = if log_p.exists() {
                         read_last_lines(log_p, log_lines_count)
@@ -421,7 +423,7 @@ pub async fn handle_state(
         if !is_readonly {
             if let Ok(valid_svc) = validate_allowed_service(&selected_service) {
                 instance_log_lines =
-                    tokio::task::spawn_blocking(move || system::get_service_status(&valid_svc))
+                    spawn_blocking(move || system::get_service_status(&valid_svc))
                         .await
                         .unwrap_or_default();
             } else {
@@ -431,7 +433,7 @@ pub async fn handle_state(
         }
     } else if selected_pid > 0 {
         selected_connections =
-            tokio::task::spawn_blocking(move || system::get_process_connections(selected_pid))
+            spawn_blocking(move || system::get_process_connections(selected_pid))
                 .await
                 .unwrap_or_default();
     }
@@ -447,7 +449,7 @@ pub async fn handle_state(
             .map(|a| a.is_empty())
             .unwrap_or(true);
         if is_empty {
-            let procs = tokio::task::spawn_blocking(|| {
+            let procs = spawn_blocking(|| {
                 let mut temp_sys = System::new();
                 temp_sys.refresh_processes();
                 system::get_process_list(&mut temp_sys)
@@ -495,7 +497,7 @@ pub async fn handle_state(
 }
 
 pub async fn handle_install_container_tool() -> Json<ActionResponse> {
-    let res = tokio::task::spawn_blocking(|| {
+    let res = spawn_blocking(|| {
         if std::path::Path::new("/usr/bin/apt-get").exists() {
             let _ = std::process::Command::new("/usr/bin/apt-get")
                 .arg("update")
@@ -558,7 +560,7 @@ impl FromJson for ConfigRuntimePayload {
 pub async fn handle_configure_runtime(
     Json(payload): Json<ConfigRuntimePayload>,
 ) -> Json<ActionResponse> {
-    let success = tokio::task::spawn_blocking(move || {
+    let success = spawn_blocking(move || {
         let mut config = system::load_daemon_config();
         config.runtime = payload.runtime;
         system::save_daemon_config(&config)
@@ -603,7 +605,7 @@ impl FromJson for SaveConfigPayload {
 pub async fn handle_save_config(
     Json(payload): Json<SaveConfigPayload>,
 ) -> Json<ActionResponse> {
-    let success = tokio::task::spawn_blocking(move || {
+    let success = spawn_blocking(move || {
         let mut config = system::load_daemon_config();
         config.runtime = payload.runtime;
         config.api_bind = payload.api_bind;
@@ -662,7 +664,7 @@ impl FromJson for SaveRawConfigPayload {
 }
 
 pub async fn handle_get_daemon_config_raw() -> Json<GetRawConfigResponse> {
-    let res = tokio::task::spawn_blocking(|| {
+    let res = spawn_blocking(|| {
         let path = std::path::Path::new("/etc/aether/aether.yml");
         if !path.exists() {
             return GetRawConfigResponse {
@@ -700,7 +702,7 @@ pub async fn handle_post_daemon_config_raw(
     Json(payload): Json<SaveRawConfigPayload>,
 ) -> Json<ActionResponse> {
     let content = payload.content;
-    let res = tokio::task::spawn_blocking(move || system::save_daemon_config_raw(&content)).await;
+    let res = spawn_blocking(move || system::save_daemon_config_raw(&content)).await;
     match res {
         Ok(Ok(())) => Json(ActionResponse {
             success: true,
@@ -774,7 +776,7 @@ impl FromJson for DeleteOrganizationPayload {
 pub async fn handle_save_registry(
     Json(payload): Json<SaveRegistryPayload>,
 ) -> Json<ActionResponse> {
-    let success = tokio::task::spawn_blocking(move || {
+    let success = spawn_blocking(move || {
         let mut config = system::load_daemon_config();
         config.npm.registries.insert(
             payload.name,
@@ -804,7 +806,7 @@ pub async fn handle_save_registry(
 pub async fn handle_delete_registry(
     Json(payload): Json<DeleteRegistryPayload>,
 ) -> Json<ActionResponse> {
-    let success = tokio::task::spawn_blocking(move || {
+    let success = spawn_blocking(move || {
         let mut config = system::load_daemon_config();
         config.npm.registries.remove(&payload.name);
         system::save_daemon_config(&config)
@@ -828,7 +830,7 @@ pub async fn handle_delete_registry(
 pub async fn handle_save_organization(
     Json(payload): Json<SaveOrganizationPayload>,
 ) -> Json<ActionResponse> {
-    let success = tokio::task::spawn_blocking(move || {
+    let success = spawn_blocking(move || {
         let mut config = system::load_daemon_config();
         let scope_clean = payload
             .scope
@@ -858,7 +860,7 @@ pub async fn handle_save_organization(
 pub async fn handle_delete_organization(
     Json(payload): Json<DeleteOrganizationPayload>,
 ) -> Json<ActionResponse> {
-    let success = tokio::task::spawn_blocking(move || {
+    let success = spawn_blocking(move || {
         let mut config = system::load_daemon_config();
         let scope_clean = payload
             .scope
@@ -925,7 +927,7 @@ pub async fn handle_npm_view(Json(payload): Json<NpmViewPayload>) -> Json<NpmVie
     }
 
     let package = payload.package.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let res = spawn_blocking(move || {
         let config = system::load_daemon_config();
         let client = npm::NpmClient::from_config(&config.npm);
         client.view(&package)
@@ -1016,7 +1018,7 @@ async fn execute_allowed_service_action(
     };
 
     let svc_for_task = valid_service.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let res = spawn_blocking(move || {
         std::process::Command::new("systemctl")
             .arg(action)
             .arg(&svc_for_task)
@@ -1122,7 +1124,7 @@ pub async fn handle_audit_logs(
     Query(params): Query<AuditQuery>,
 ) -> Json<Vec<system::audit::AuditEntry>> {
     let limit = params.limit.unwrap_or(100);
-    let entries = tokio::task::spawn_blocking(move || system::audit::read_audit_logs(limit))
+    let entries = spawn_blocking(move || system::audit::read_audit_logs(limit))
         .await
         .unwrap_or_default();
     Json(entries)
@@ -1135,7 +1137,7 @@ pub async fn handle_system_prune(
     let options = payload.map(|Json(o)| o).unwrap_or_default();
     let is_dry_run = options.dry_run;
 
-    let res = tokio::task::spawn_blocking(move || system::prune_system(&options))
+    let res = spawn_blocking(move || system::prune_system(&options))
         .await
         .unwrap_or_else(|e| {
             let mut err_res = system::PruneResult::default();

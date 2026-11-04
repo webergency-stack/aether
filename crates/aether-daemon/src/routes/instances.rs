@@ -1,6 +1,8 @@
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
+use webergency_stack_core::rt::task::{spawn, spawn_blocking};
+use webergency_stack_core::rt::sync::mpsc;
 use crate::web::{IntoResponse, Json, Path as AxumPath, Query, Response, State, StatusCode};
 use webergency_stack_core::config::{ConfigValue, FromJson, ToJson};
 use webergency_stack_core::config::json as json_engine;
@@ -176,7 +178,7 @@ pub async fn handle_start(
     let id_for_task = id.clone();
     let img_for_task = image.clone();
     let cmd_for_task = command.clone();
-    let success = tokio::task::spawn_blocking(move || {
+    let success = spawn_blocking(move || {
         system::start_pod(&id_for_task, &img_for_task, &cmd_for_task)
     })
     .await
@@ -193,7 +195,7 @@ pub async fn handle_start(
 
     if success {
         let id_for_info = id.clone();
-        let (started_at, pid, reg_count) = tokio::task::spawn_blocking(move || {
+        let (started_at, pid, reg_count) = spawn_blocking(move || {
             let reg = system::load_instance_registry();
             let started_at = reg
                 .get(&id_for_info)
@@ -281,7 +283,7 @@ pub async fn handle_stop(
 
     if payload.pid != 0 {
         let check_pid = payload.pid;
-        let is_managed = tokio::task::spawn_blocking(move || {
+        let is_managed = spawn_blocking(move || {
             let managed_pids = collect_managed_pids();
             is_aether_managed_pid(check_pid, &managed_pids)
         })
@@ -318,7 +320,7 @@ pub async fn handle_stop(
 
     let pid = if payload.pid == 0 {
         let inst_id_lookup = instance_id.clone();
-        let found_pid = tokio::task::spawn_blocking(move || {
+        let found_pid = spawn_blocking(move || {
             let fast_procs = system::metrics::find_instance_processes_fast();
             let mut matching_procs: Vec<_> = fast_procs
                 .into_iter()
@@ -339,7 +341,7 @@ pub async fn handle_stop(
             None => {
                 if !instance_id.is_empty() {
                     let inst_id_task = instance_id.clone();
-                    let reg_count = tokio::task::spawn_blocking(move || {
+                    let reg_count = spawn_blocking(move || {
                         let mut reg = system::load_instance_registry();
                         if let Some(entry) = reg.get_mut(&inst_id_task) {
                             entry.enabled = false;
@@ -382,7 +384,7 @@ pub async fn handle_stop(
 
     if !instance_id.is_empty() {
         let inst_id_task = instance_id.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        let _ = spawn_blocking(move || {
             let mut reg = system::load_instance_registry();
             if let Some(entry) = reg.get_mut(&inst_id_task) {
                 entry.enabled = false;
@@ -407,7 +409,7 @@ pub async fn handle_stop(
     }
 
     let inst_id_for_stop = instance_id.clone();
-    let success = tokio::task::spawn_blocking(move || system::stop_pod(pid, &inst_id_for_stop))
+    let success = spawn_blocking(move || system::stop_pod(pid, &inst_id_for_stop))
         .await
         .unwrap_or(false);
 
@@ -472,7 +474,7 @@ pub async fn handle_kill(
 
     let pid = payload.pid;
     let instance_id_audit = payload.instance_id.clone();
-    let check_and_kill = tokio::task::spawn_blocking(move || {
+    let check_and_kill = spawn_blocking(move || {
         let managed_pids = collect_managed_pids();
         if !is_aether_managed_pid(pid, &managed_pids) {
             return Err(format!(
@@ -547,7 +549,7 @@ pub async fn handle_get_instance_config_raw(
         }
     };
 
-    let res = tokio::task::spawn_blocking(move || {
+    let res = spawn_blocking(move || {
         let instances_path = system::get_instances_path();
         let path = instances_path.join(&id).join("config.json");
         if !path.exists() {
@@ -625,7 +627,7 @@ pub async fn handle_post_instance_config_raw(
 
     let sanitized_content = json_engine::to_string_pretty(&parsed_val);
 
-    let res = tokio::task::spawn_blocking(move || {
+    let res = spawn_blocking(move || {
         let instances_path = system::get_instances_path();
         let path = instances_path.join(&id).join("config.json");
         if !path.exists() {
@@ -696,7 +698,7 @@ pub async fn handle_get_instance_env_raw(
         }
     };
 
-    let res = tokio::task::spawn_blocking(move || match system::crypto::load_instance_env(&id) {
+    let res = spawn_blocking(move || match system::crypto::load_instance_env(&id) {
         Ok(variables) => {
             let env_content = system::crypto::serialize_env_str(&variables);
             GetRawConfigResponse {
@@ -745,7 +747,7 @@ pub async fn handle_post_instance_env_raw(
         }
     };
 
-    let res = tokio::task::spawn_blocking(move || {
+    let res = spawn_blocking(move || {
         let mut variables = system::crypto::load_instance_env(&id).unwrap_or_default();
         variables.extend(system::crypto::parse_env_str(&payload.content));
 
@@ -797,7 +799,7 @@ pub async fn handle_get_instance_env_example_raw(
         }
     };
 
-    let res = tokio::task::spawn_blocking(move || {
+    let res = spawn_blocking(move || {
         let instances_path = system::get_instances_path();
         let path = instances_path.join(&id).join(".env.example");
         if !path.exists() {
@@ -908,7 +910,7 @@ pub async fn handle_create_instance(
     let pkg_for_task = package.clone();
     let id_for_task = instance_id.clone();
     let ver_for_task = version.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let res = spawn_blocking(move || {
         system::create_instance(&pkg_for_task, &id_for_task, ver_for_task.as_deref(), start)
     })
     .await;
@@ -1019,7 +1021,7 @@ pub async fn handle_update_preview(
     };
     let version = payload.version;
 
-    let res = tokio::task::spawn_blocking(move || system::compute_migration_preview(&id, &version))
+    let res = spawn_blocking(move || system::compute_migration_preview(&id, &version))
         .await;
 
     match res {
@@ -1098,7 +1100,7 @@ pub async fn handle_resolve_version(
     }
 
     let req_version = payload.version.unwrap_or_else(|| "latest".to_string());
-    let res = tokio::task::spawn_blocking(move || {
+    let res = spawn_blocking(move || {
         if let Some(ref id) = payload.id {
             let registry = system::load_instance_registry();
             let real_id = system::resolve_instance_id_from_registry(&registry, id)
@@ -1230,7 +1232,7 @@ pub async fn handle_update_instance(
 
     let id_for_ver = id.clone();
     let req_ver = payload.version.clone();
-    let version = match tokio::task::spawn_blocking(move || {
+    let version = match spawn_blocking(move || {
         system::resolve_instance_target_version(&id_for_ver, &req_ver)
     })
     .await
@@ -1292,7 +1294,7 @@ pub async fn handle_update_instance(
     let is_streaming = query.stream.unwrap_or(false);
 
     if is_streaming {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
         let id_task = id.clone();
         let ver_task = version.clone();
         let state_task = state.clone();
@@ -1310,10 +1312,10 @@ pub async fn handle_update_instance(
             .to_string(),
         );
 
-        tokio::spawn(async move {
+        spawn(async move {
             let id_inner = id_task.clone();
             let ver_inner = ver_task.clone();
-            let res = tokio::task::spawn_blocking(move || {
+            let res = spawn_blocking(move || {
                 let progress_cb = move |stage: &str, msg: &str, pct: Option<u8>| {
                     let _ = ev_tx.send(DaemonEvent::RollingUpdateProgress {
                         id: id_progress.clone(),
@@ -1418,7 +1420,7 @@ pub async fn handle_update_instance(
         let ev_tx = event_tx.clone();
         let id_ev = id.clone();
 
-        let res = tokio::task::spawn_blocking(move || {
+        let res = spawn_blocking(move || {
             let progress_cb = move |stage: &str, msg: &str, pct: Option<u8>| {
                 let _ = ev_tx.send(DaemonEvent::RollingUpdateProgress {
                     id: id_ev.clone(),
@@ -1574,7 +1576,7 @@ pub async fn handle_remove_instance(
     };
 
     let id_for_task = id.clone();
-    let res = tokio::task::spawn_blocking(move || system::remove_instance(&id_for_task)).await;
+    let res = spawn_blocking(move || system::remove_instance(&id_for_task)).await;
 
     match res {
         Ok(Ok(())) => {
@@ -1661,7 +1663,7 @@ async fn set_instance_enabled(
     };
 
     let id_for_task = id.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let res = spawn_blocking(move || {
         let mut registry = system::load_instance_registry();
         if let Some(entry) = registry.get_mut(&id_for_task) {
             entry.enabled = enabled;
@@ -1867,7 +1869,7 @@ pub async fn handle_restart_instance(
         );
 
         if query.stream.unwrap_or(false) {
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let (tx, rx) = mpsc::unbounded_channel::<String>();
             let id_task = id.clone();
             let image_task = image.clone();
             let state_task = state.clone();
@@ -1884,8 +1886,8 @@ pub async fn handle_restart_instance(
                 .to_string(),
             );
 
-            tokio::spawn(async move {
-                let res = tokio::task::spawn_blocking(move || {
+            spawn(async move {
+                let res = spawn_blocking(move || {
                     let progress_cb = move |stage: &str, msg: &str, pct: Option<u8>| {
                         let _ = ev_tx.send(DaemonEvent::RollingUpdateProgress {
                             id: id_progress.clone(),
@@ -2023,7 +2025,7 @@ pub async fn handle_restart_instance(
         let id_for_task = id.clone();
         let image_for_task = image.clone();
 
-        let res = tokio::task::spawn_blocking(move || {
+        let res = spawn_blocking(move || {
             system::rollout_pod_blue_green(&id_for_task, &image_for_task, None)
         })
         .await;
@@ -2120,7 +2122,7 @@ pub async fn handle_restart_instance(
         println!("[RESTART] Executing In-Place restart for '{}'...", id);
 
         let id_for_task = id.clone();
-        let res = tokio::task::spawn_blocking(move || {
+        let res = spawn_blocking(move || {
             let fast_procs = system::metrics::find_instance_processes_fast();
             let mut matching_procs: Vec<_> = fast_procs
                 .iter()
@@ -2365,7 +2367,7 @@ pub async fn handle_scale_instance(
     let id_for_cfg = id.clone();
     let mode_for_cfg = mode.clone();
     let count_for_cfg = payload.count;
-    let _ = tokio::task::spawn_blocking(move || {
+    let _ = spawn_blocking(move || {
         let instances_path = system::get_instances_path();
         let config_path = instances_path.join(&id_for_cfg).join("config.json");
         if config_path.exists() {
@@ -2409,7 +2411,7 @@ pub async fn handle_scale_instance(
         );
         sync_instance_state(&state).await;
         if query.stream.unwrap_or(false) {
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, rx) = mpsc::unbounded_channel();
             let line1 = json!({
                 "stage": "Completed",
                 "message": format!("Scaled stopped instance '{}' to {} replicas (mode: {})", id, payload.count, mode),
@@ -2456,7 +2458,7 @@ pub async fn handle_scale_instance(
     let is_streaming = query.stream.unwrap_or(false);
 
     if is_streaming {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
         let id_task = id.clone();
         let image_task = image.clone();
         let state_task = state.clone();
@@ -2475,8 +2477,8 @@ pub async fn handle_scale_instance(
             .to_string(),
         );
 
-        tokio::spawn(async move {
-            let res = tokio::task::spawn_blocking(move || {
+        spawn(async move {
+            let res = spawn_blocking(move || {
                 let progress_cb = move |stage: &str, msg: &str, pct: Option<u8>| {
                     let _ = ev_tx.send(DaemonEvent::RollingUpdateProgress {
                         id: id_progress.clone(),
@@ -2617,7 +2619,7 @@ pub async fn handle_scale_instance(
         let id_for_task = id.clone();
         let image_for_task = image.clone();
 
-        let res = tokio::task::spawn_blocking(move || {
+        let res = spawn_blocking(move || {
             system::rollout_pod_blue_green(&id_for_task, &image_for_task, None)
         })
         .await;
@@ -2775,7 +2777,7 @@ pub async fn handle_instance_logs(
     let limit = payload.limit.unwrap_or(20000);
     let replica = payload.replica;
 
-    let res = tokio::task::spawn_blocking(move || {
+    let res = spawn_blocking(move || {
         let config = system::load_daemon_config();
         let instances_path = std::path::Path::new(&config.instances_path);
         let log_path = instances_path.join(&id).join("instance.log");
@@ -2935,7 +2937,7 @@ pub async fn handle_instance_backup(
     let out_opt = payload.output_path.clone();
     let pass_opt = payload.passphrase.clone();
     let id_for_task = id.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let res = spawn_blocking(move || {
         let out_path = out_opt
             .as_deref()
             .filter(|s| !s.trim().is_empty())
@@ -3066,7 +3068,7 @@ pub async fn handle_instance_restore(
     let b_path = payload.backup_path.clone();
     let pass_opt = payload.passphrase.clone();
     let b_path_for_task = b_path.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let res = spawn_blocking(move || {
         system::restore_instance_backup(std::path::Path::new(&b_path_for_task), pass_opt.as_deref())
     })
     .await;
@@ -3141,7 +3143,7 @@ impl ToJson for ListBackupsResponse
 
 pub async fn handle_list_backups() -> Response
 {
-    let res = tokio::task::spawn_blocking( system::list_managed_backups ).await;
+    let res = spawn_blocking( system::list_managed_backups ).await;
 
     match res
     {

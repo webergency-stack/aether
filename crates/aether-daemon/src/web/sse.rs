@@ -124,7 +124,7 @@ impl IntoResponse for Sse
 
 impl Response
 {
-    pub fn sse( rx: tokio::sync::mpsc::Receiver<Vec<u8>> ) -> Response
+    pub fn sse( rx: webergency_stack_core::rt::sync::mpsc::Receiver<Vec<u8>> ) -> Response
     {
         let mut headers = HeaderMap::new();
         headers.insert( header::CONTENT_TYPE, "text/event-stream" );
@@ -139,7 +139,7 @@ impl Response
         }
     }
 
-    pub fn ndjson( rx: tokio::sync::mpsc::Receiver<Vec<u8>> ) -> Response
+    pub fn ndjson( rx: webergency_stack_core::rt::sync::mpsc::Receiver<Vec<u8>> ) -> Response
     {
         let mut headers = HeaderMap::new();
         headers.insert( header::CONTENT_TYPE, "application/x-ndjson" );
@@ -153,11 +153,11 @@ impl Response
         }
     }
 
-    pub fn ndjson_lines( mut rx: tokio::sync::mpsc::UnboundedReceiver<String> ) -> Response
+    pub fn ndjson_lines( mut rx: webergency_stack_core::rt::sync::mpsc::UnboundedReceiver<String> ) -> Response
     {
-        let ( tx, rx_bytes ) = tokio::sync::mpsc::channel( 64 );
+        let ( tx, rx_bytes ) = webergency_stack_core::rt::sync::mpsc::channel( 64 );
 
-        tokio::spawn( async move {
+        webergency_stack_core::rt::task::spawn( async move {
             while let Some( line ) = rx.recv().await
             {
                 if( tx.send( format!( "{}\n", line ).into_bytes() ).await.is_err() )

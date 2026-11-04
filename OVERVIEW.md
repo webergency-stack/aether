@@ -22,7 +22,7 @@ aether/
 ### 1. [aether-daemon](file:///Users/tomaskorenko/Projects/Github/webergency/aether/aether-daemon) (Rust)
 The core controller runs as a system daemon written in Rust. It performs two main roles:
 *   **Orchestration & Sandboxing**: Spins up pods using **Podman** containers running inside custom **Linux Network Namespaces** (labeled `aether_ns_`) to isolate network traffic, mount points, users, and process IDs. It creates a pair of virtual ethernet interfaces (`veth_host_` and `veth_sandbox_`) for each pod, assigns routing tables, and limits networking.
-*   **Daemon Control API**: Exposes an [Axum](https://github.com/tokio-rs/axum)-based HTTP JSON API (`localhost:3000`) containing status, metrics, control, and historical usage endpoints.
+*   **Daemon Control API**: Exposes an HTTP JSON API (`localhost:3000`) powered by native zero-dependency async routing containing status, metrics, control, and historical usage endpoints.
 *   **Strict Egress DNS Proxying**: Inside the daemon's sandbox runner ([main.rs](file:///Users/tomaskorenko/Projects/Github/webergency/aether/aether-sandbox/src/main.rs)), it sets up a local DNS server inside the namespace that intercepts all requests. It evaluates incoming lookup requests against the pod's `allowedDomains` wildcard matches (e.g., `*.ramp.global`) and explicitly authorized IP lists. If resolved successfully and allowed, it inserts allowed IPs into the pod's `nftables` kernel set dynamically; otherwise, the request is blocked.
 
 ### 2. [aether-bundler](file:///Users/tomaskorenko/Projects/Github/webergency/aether/aether-bundler) (Rust)

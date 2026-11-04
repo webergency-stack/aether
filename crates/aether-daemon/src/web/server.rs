@@ -1,8 +1,8 @@
 #![allow(unused_parens)]
 
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use webergency_stack_core::rt::net::{TcpListener, TcpStream};
+use webergency_stack_core::rt::task::spawn;
 use crate::web::request::{Request, Method, Uri};
 use crate::web::response::ResponseBody;
 use crate::web::headers::{HeaderMap, header};
@@ -17,7 +17,7 @@ pub async fn serve( listener: TcpListener, router: Router ) -> Result<(), std::i
         let ( stream, _ ) = listener.accept().await?;
         let router_clone = router.clone();
 
-        tokio::spawn( async move {
+        spawn( async move {
             let _ = handle_connection( stream, router_clone ).await;
         } );
     }

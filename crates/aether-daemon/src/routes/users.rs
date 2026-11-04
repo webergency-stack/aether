@@ -3,6 +3,7 @@
 use std::sync::{Arc, RwLock};
 use webergency_stack_core::config::{ConfigValue, FromJson};
 use webergency_stack_core::json;
+use webergency_stack_core::rt::task::spawn_blocking;
 use aether_common::system;
 use crate::auth::{
     extract_client_ip, is_tls_request, presented_token, session_cookie, session_cookie_header,
@@ -74,7 +75,7 @@ pub async fn handle_sign_in(
     let name = body.name.clone();
     let password = body.password.clone();
     let store_for_task = store.clone();
-    let sign_in_res = tokio::task::spawn_blocking( move || {
+    let sign_in_res = spawn_blocking( move || {
         store_for_task.sign_in( &name, &password, now_secs )
     } )
     .await;
@@ -126,7 +127,7 @@ pub async fn handle_sign_out(
 
     if let Some( id ) = session_cookie( &req ).or_else( || presented_token( &req ) )
     {
-        let _ = tokio::task::spawn_blocking( move || store.sign_out( &id ) ).await;
+        let _ = spawn_blocking( move || store.sign_out( &id ) ).await;
     }
 
     (
@@ -170,7 +171,7 @@ pub async fn handle_create_user(
     };
 
     let _permit = semaphore.acquire().await.ok();
-    let res = tokio::task::spawn_blocking( move || {
+    let res = spawn_blocking( move || {
         store.create_user( &body.name, &body.password, body.role )
     } )
     .await;
@@ -215,7 +216,7 @@ pub async fn handle_set_role(
 ) -> Response
 {
     let store = read_state( &state ).identity.clone();
-    let res = tokio::task::spawn_blocking( move || store.set_role( &body.name, body.role ) ).await;
+    let res = spawn_blocking( move || store.set_role( &body.name, body.role ) ).await;
 
     match res
     {
@@ -255,7 +256,7 @@ pub async fn handle_remove_user(
 ) -> Response
 {
     let store = read_state( &state ).identity.clone();
-    let res = tokio::task::spawn_blocking( move || store.remove_user( &body.name ) ).await;
+    let res = spawn_blocking( move || store.remove_user( &body.name ) ).await;
 
     match res
     {

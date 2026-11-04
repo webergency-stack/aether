@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use webergency_stack_core::config::ToJson;
+use webergency_stack_core::rt::task::{spawn, spawn_blocking};
+use webergency_stack_core::rt::time::sleep;
 use aether_common::system::{self, System, Pid};
 use crate::state::{
     DaemonEvent, DaemonState, UsageSample, any_instance_updating, broadcast_event,
@@ -73,7 +75,7 @@ pub async fn handle_fast_crash_event(inst_id: &str, state: &Arc<RwLock<DaemonSta
         if !still_running {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        sleep(Duration::from_millis(50)).await;
     }
 
     if still_running {
@@ -139,7 +141,7 @@ pub async fn handle_fast_crash_event(inst_id: &str, state: &Arc<RwLock<DaemonSta
     );
 
     let inst_id_owned = inst_id.to_string();
-    let restarted = tokio::task::spawn_blocking(move || {
+    let restarted = spawn_blocking(move || {
         system::restart_pod_on_crash(
             &inst_id_owned,
             &image,
@@ -158,106 +160,113 @@ pub async fn handle_fast_crash_event(inst_id: &str, state: &Arc<RwLock<DaemonSta
 }
 
 pub fn start_container_event_monitor(state: Arc<RwLock<DaemonState>>) {
-    tokio::spawn(async move {
-        loop {
-            let config = system::load_daemon_config();
-            let runtime = if config.runtime == "docker" {
-                "docker"
-            } else {
-                "podman"
-            };
+    std::thread::Builder::new()
+        .name("container-event-monitor".to_string())
+        .spawn(move || {
+            use std::io::BufRead;
+            loop {
+                let config = system::load_daemon_config();
+                let runtime = if config.runtime == "docker" {
+                    "docker"
+                } else {
+                    "podman"
+                };
 
-            let mut cmd = tokio::process::Command::new(runtime);
-            cmd.args([
-                "events",
-                "--filter",
-                "type=container",
-                "--filter",
-                "event=died",
-                "--filter",
-                "event=die",
-                "--format",
-                "{{json .}}",
-            ]);
-            cmd.stdout(std::process::Stdio::piped());
-            cmd.stderr(std::process::Stdio::null());
-            cmd.kill_on_drop(true);
+                let mut cmd = std::process::Command::new(runtime);
+                cmd.args([
+                    "events",
+                    "--filter",
+                    "type=container",
+                    "--filter",
+                    "event=died",
+                    "--filter",
+                    "event=die",
+                    "--format",
+                    "{{json .}}",
+                ]);
+                cmd.stdout(std::process::Stdio::piped());
+                cmd.stderr(std::process::Stdio::null());
 
-            let mut child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!(
-                        "[EVENTS] Failed to spawn container event listener ({}): {}. Retrying in 3s...",
-                        runtime, e
-                    );
-                    tokio::time::sleep(Duration::from_secs(3)).await;
-                    continue;
-                }
-            };
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!(
+                            "[EVENTS] Failed to spawn container event listener ({}): {}. Retrying in 3s...",
+                            runtime, e
+                        );
+                        std::thread::sleep(Duration::from_secs(3));
+                        continue;
+                    }
+                };
 
-            let stdout = match child.stdout.take() {
-                Some(s) => s,
-                None => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    tokio::time::sleep(Duration::from_secs(3)).await;
-                    continue;
-                }
-            };
+                let stdout = match child.stdout.take() {
+                    Some(s) => s,
+                    None => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        std::thread::sleep(Duration::from_secs(3));
+                        continue;
+                    }
+                };
 
-            use tokio::io::AsyncBufReadExt;
-            let reader = tokio::io::BufReader::new(stdout);
-            let mut lines = reader.lines();
+                let reader = std::io::BufReader::new(stdout);
+                println!("[EVENTS] Container event stream active ({})", runtime);
 
-            println!("[EVENTS] Container event stream active ({})", runtime);
+                for line_res in reader.lines() {
+                    let line = match line_res {
+                        Ok(l) => l,
+                        Err(_) => break,
+                    };
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
 
-            while let Ok(Some(line)) = lines.next_line().await {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
+                    if let Ok(val) = webergency_stack_core::config::json::from_str::<webergency_stack_core::config::ConfigValue>(trimmed) {
+                        let name = val
+                            .get("Name")
+                            .and_then(|n| n.as_str())
+                            .or_else(|| {
+                                val.get("Actor")
+                                    .and_then(|a| a.get("Attributes"))
+                                    .and_then(|attr| attr.get("name"))
+                                    .and_then(|n| n.as_str())
+                            });
 
-                if let Ok(val) = webergency_stack_core::config::json::from_str::<webergency_stack_core::config::ConfigValue>(trimmed) {
-                    let name = val
-                        .get("Name")
-                        .and_then(|n| n.as_str())
-                        .or_else(|| {
-                            val.get("Actor")
-                                .and_then(|a| a.get("Attributes"))
-                                .and_then(|attr| attr.get("name"))
-                                .and_then(|n| n.as_str())
-                        });
+                        if let Some(raw_name) = name {
+                            if let Some((inst_id, _suffix)) =
+                                system::container::extract_instance_id_from_container_name(raw_name)
+                            {
+                                let status = val
+                                    .get("Status")
+                                    .and_then(|s| s.as_str())
+                                    .or_else(|| val.get("Action").and_then(|a| a.as_str()))
+                                    .unwrap_or("");
 
-                    if let Some(raw_name) = name {
-                        if let Some((inst_id, _suffix)) =
-                            system::container::extract_instance_id_from_container_name(raw_name)
-                        {
-                            let status = val
-                                .get("Status")
-                                .and_then(|s| s.as_str())
-                                .or_else(|| val.get("Action").and_then(|a| a.as_str()))
-                                .unwrap_or("");
-
-                            if status == "died" || status == "die" {
-                                handle_fast_crash_event(&inst_id, &state).await;
+                                if status == "died" || status == "die" {
+                                    let state_clone = state.clone();
+                                    spawn(async move {
+                                        handle_fast_crash_event(&inst_id, &state_clone).await;
+                                    });
+                                }
                             }
                         }
                     }
                 }
+
+                let _ = child.kill();
+                let _ = child.wait();
+
+                eprintln!("[EVENTS] Event stream closed. Reconnecting in 2s...");
+                std::thread::sleep(Duration::from_secs(2));
             }
-
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-
-            eprintln!("[EVENTS] Event stream closed. Reconnecting in 2s...");
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-    });
+        })
+        .expect("Failed to spawn container-event-monitor thread");
 }
 
 #[cfg(target_os = "linux")]
 pub fn start_kmsg_egress_listener(instances_path: std::path::PathBuf) {
-    tokio::task::spawn_blocking(move || {
+    spawn_blocking(move || {
         use std::fs::File;
         use std::io::{BufRead, Seek, SeekFrom, Write};
 
@@ -313,7 +322,7 @@ pub fn start_background_monitor(
     has_podman: bool,
     has_docker: bool,
 ) {
-    tokio::spawn(async move {
+    spawn(async move {
         let mut sys = System::new();
         let mut iter_count: u32 = 0;
         let mut service_tick: u32 = 0;
@@ -449,7 +458,7 @@ pub fn start_background_monitor(
             let disk_threshold = if client_attached { 15 } else { 300 };
             disk_tick += 1;
             if disk_tick >= disk_threshold {
-                cached_disks = tokio::task::spawn_blocking(system::get_disk_list)
+                cached_disks = spawn_blocking(system::get_disk_list)
                     .await
                     .unwrap_or_default();
                 disk_tick = 0;
@@ -485,7 +494,7 @@ pub fn start_background_monitor(
             cert_tick += 1;
             if cert_tick >= 5 || cached_certs.is_empty() {
                 cert_tick = 0;
-                cached_certs = tokio::task::spawn_blocking(system::list_certificates)
+                cached_certs = spawn_blocking(system::list_certificates)
                     .await
                     .unwrap_or_default();
             }
@@ -606,7 +615,7 @@ pub fn start_background_monitor(
                                 },
                             );
                             let inst_id_owned = inst_id.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
+                            let _ = spawn_blocking(move || {
                                 system::restart_pod_on_crash(
                                     &inst_id_owned,
                                     &image,
@@ -699,7 +708,7 @@ pub fn start_background_monitor(
                                     };
 
                                 let probe_results: Vec<(usize, bool)> =
-                                    tokio::task::spawn_blocking(move || {
+                                    spawn_blocking(move || {
                                         let probe_client = webergency_stack_core::http::HttpClient::new()
                                             .timeout(Duration::from_secs(timeout));
                                         replica_targets
@@ -770,7 +779,7 @@ pub fn start_background_monitor(
                     system::save_instance_registry(&reg);
                 }
                 for inst_id in nginx_sync_ids {
-                    let _ = tokio::task::spawn_blocking(move || {
+                    let _ = spawn_blocking(move || {
                         system::sync_nginx_upstream_health(&inst_id);
                     })
                     .await;
@@ -780,7 +789,7 @@ pub fn start_background_monitor(
             // 3. Periodic TLS Certificate Renewal Check
             if system::certificate_renewal_due(last_tls_renewal.elapsed().as_secs()) {
                 last_tls_renewal = std::time::Instant::now();
-                tokio::task::spawn_blocking(|| {
+                spawn_blocking(|| {
                     let _ = system::renew_certificates_and_reload();
                 });
             }
@@ -792,7 +801,7 @@ pub fn start_background_monitor(
                 let max_log_bytes = 20 * 1024 * 1024;
                 let max_log_files = 5;
 
-                tokio::task::spawn_blocking(move || {
+                spawn_blocking(move || {
                     let daemon_log = std::path::Path::new("/var/log/aether/daemon.log");
                     let _ = system::rotate_log_if_needed(daemon_log, max_log_bytes, max_log_files);
 
@@ -1061,7 +1070,7 @@ pub fn start_background_monitor(
             }
 
             let sleep_ms = if client_attached { 1000 } else { 2500 };
-            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+            sleep(Duration::from_millis(sleep_ms)).await;
         }
     });
 }
