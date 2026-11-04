@@ -4,7 +4,9 @@ use crossterm::{
     event::{EnableMouseCapture, DisableMouseCapture},
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen}
 };
-use serde_json::json;
+use webergency_stack_core::config::ConfigValue;
+use webergency_stack_core::config::json as json_engine;
+use webergency_stack_core::json;
 use crate::terminal::forms::{RegistryForm, CreateInstanceForm, OrganizationForm, SettingsForm, PortVariablesForm, PortVariableField, ActiveForm};
 use crate::terminal::fields::{SelectField, InputField};
 use crate::terminal::{TerminalManager, Activity, ActivityStep};
@@ -738,7 +740,7 @@ impl TerminalManager {
 
     pub(crate) fn check_port_variables_and_continue(&mut self, instance_id: &str) {
         if let Ok(raw_json) = self.client.fetch_instance_config_raw(instance_id) {
-            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw_json) {
+            if let Ok(json) = json_engine::from_str::<ConfigValue>(&raw_json) {
                 let mut variables = Vec::new();
                 if let Some(vars) = json.get("variables").and_then(|v| v.as_object()) {
                     for (k, v) in vars {
@@ -785,35 +787,35 @@ impl TerminalManager {
 
     pub(crate) fn submit_port_variables(&mut self, form: PortVariablesForm) {
         let instance_id = form.instance_id.clone();
-        if let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&form.raw_config_json) {
-            if let Some(vars) = json.get_mut("variables").and_then(|p| p.as_object_mut()) {
+        if let Ok(mut json) = json_engine::from_str::<ConfigValue>(&form.raw_config_json) {
+            if let Some(ConfigValue::Object(vars)) = json.get_mut("variables") {
                 for var in &form.variables {
-                    vars.insert(var.original_key.clone(), serde_json::Value::String(var.field.value.trim().to_string()));
+                    vars.insert(var.original_key.clone(), ConfigValue::String(var.field.value.trim().to_string()));
                 }
             }
-            if let Ok(updated_text) = serde_json::to_string_pretty(&json) {
-                match self.client.save_instance_config_raw(&form.instance_id, &updated_text) {
-                    Ok(success) => {
-                        if success {
-                            self.show_status("VARIABLES SAVED. GENERATING CERTIFICATES...", 5000);
-                            
-                            let act_id = format!("generate-certs-{}", instance_id);
-                            self.activities.retain(|act| act.id != act_id);
+            let updated_text = json_engine::to_string_pretty(&json);
+            match self.client.save_instance_config_raw(&form.instance_id, &updated_text) {
+                Ok(success) => {
+                    if success {
+                        self.show_status("VARIABLES SAVED. GENERATING CERTIFICATES...", 5000);
+                        
+                        let act_id = format!("generate-certs-{}", instance_id);
+                        self.activities.retain(|act| act.id != act_id);
 
-                            let mut activity = Activity::new(act_id.clone(), "Generating SSL certs", self.format_instance_display_name(&instance_id));
-                            activity.push_step(ActivityStep::Spinner { status: "Generating certificates...".to_string() });
-                            self.activities.push(activity);
+                        let mut activity = Activity::new(act_id.clone(), "Generating SSL certs", self.format_instance_display_name(&instance_id));
+                        activity.push_step(ActivityStep::Spinner { status: "Generating certificates...".to_string() });
+                        self.activities.push(activity);
 
-                            let client = self.client.clone();
-                            let tx = self.task_tx.clone();
-                            let instance_id_clone = instance_id.clone();
-                            let act_id_clone = act_id.clone();
+                        let client = self.client.clone();
+                        let tx = self.task_tx.clone();
+                        let instance_id_clone = instance_id.clone();
+                        let act_id_clone = act_id.clone();
 
-                            std::thread::spawn(move || {
-                                let cert_ok = client.send_command(
-                                    "/api/instance/generate-certs",
-                                    serde_json::json!({ "id": instance_id_clone }),
-                                );
+                        std::thread::spawn(move || {
+                            let cert_ok = client.send_command(
+                                "/api/instance/generate-certs",
+                                webergency_stack_core::json!({ "id": instance_id_clone }),
+                            );
                                 if cert_ok {
                                     let _ = tx.send(crate::terminal::TaskResult::ActivitySuccess {
                                         id: act_id_clone,
@@ -837,7 +839,6 @@ impl TerminalManager {
                 }
             }
         }
-    }
 
     pub(crate) fn execute_backup_instance( &mut self, instance_id: &str )
     {

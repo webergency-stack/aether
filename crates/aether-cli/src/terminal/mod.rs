@@ -854,7 +854,7 @@ impl TerminalManager
         }
     }
 
-    fn send_daemon_command( &self, endpoint: &str, body: serde_json::Value ) -> bool
+    fn send_daemon_command( &self, endpoint: &str, body: webergency_stack_core::config::ConfigValue ) -> bool
     {
         self.client.send_command( endpoint, body )
     }
@@ -1066,7 +1066,7 @@ mod tests
             "startedAt": "2026-09-04T12:00:00Z"
         }"#;
 
-        let parsed: types::InstanceInfo = serde_json::from_str(json_data).expect("Must deserialize");
+        let parsed: types::InstanceInfo = webergency_stack_core::config::json::from_str(json_data).expect("Must deserialize");
         assert_eq!(parsed.id, "inst-1");
         assert_eq!(parsed.started_at, Some("2026-09-04T12:00:00Z".to_string()));
         assert_eq!(parsed.uptime, None);

@@ -2,6 +2,8 @@
 
 use crate::types;
 use webergency_stack_core::http::{HttpClient, ClientResponse};
+use webergency_stack_core::config::{json, ConfigValue, FromJson, ToJson};
+use webergency_stack_core::json;
 
 #[derive(Clone)]
 pub struct DaemonClient
@@ -33,42 +35,44 @@ pub fn session_from_set_cookie( header: &str ) -> Option<String>
 pub fn build_start_instance_payload(
     id: &str,
     approve_certs: Option<std::collections::HashMap<String, bool>>,
-) -> serde_json::Value
+) -> ConfigValue
 {
-    serde_json::json!({
+    json!({
         "id": id,
         "approveCerts": approve_certs,
     })
 }
 
 #[cfg(test)]
-pub fn parse_cert_check_failure( json: &serde_json::Value ) -> Option<Vec<String>>
+pub fn parse_cert_check_failure( json: &ConfigValue ) -> Option<Vec<String>>
 {
     let cert_check_failed = json
         .get( "certCheckFailed" )
         .or_else( || json.get( "cert_check_failed" ) )
         .and_then( |v| v.as_bool() )
         .unwrap_or( false );
+
     if( !cert_check_failed )
     {
         return None;
     }
-    let missing_domains = json
+
+    let arr = json
         .get( "missingDomains" )
         .or_else( || json.get( "missing_domains" ) )
-        .and_then( |v| v.as_array() )
-        .map( |arr| {
-            arr.iter()
-                .filter_map( |d| d.as_str().map( |s| s.to_string() ) )
-                .collect()
-        } )
-        .unwrap_or_default();
-    Some( missing_domains )
+        .and_then( |v| v.as_array() )?;
+
+    let domains: Vec<String> = arr
+        .iter()
+        .filter_map( |v| v.as_str().map( |s| s.to_string() ) )
+        .collect();
+
+    Some( domains )
 }
 
 fn extract_response_error( resp: &ClientResponse ) -> String
 {
-    if let Ok( val ) = serde_json::from_slice::<serde_json::Value>( &resp.body )
+    if let Ok( val ) = json::from_slice::<ConfigValue>( &resp.body )
     {
         if let Some( err ) = val.get( "error" ).and_then( |e| e.as_str() )
         {
@@ -135,9 +139,9 @@ impl DaemonClient
         self.execute( "GET", path_or_url, None, None )
     }
 
-    fn http_post_json( &self, path_or_url: &str, payload: &serde_json::Value ) -> Result<ClientResponse, String>
+    fn http_post_json( &self, path_or_url: &str, payload: &ConfigValue ) -> Result<ClientResponse, String>
     {
-        let body = serde_json::to_vec( payload ).map_err( |e| e.to_string() )?;
+        let body = json::to_vec( payload );
         self.execute( "POST", path_or_url, Some( body ), None )
     }
 
@@ -145,11 +149,11 @@ impl DaemonClient
     fn http_post_json_timeout(
         &self,
         path_or_url: &str,
-        payload: &serde_json::Value,
+        payload: &ConfigValue,
         timeout: std::time::Duration,
     ) -> Result<ClientResponse, String>
     {
-        let body = serde_json::to_vec( payload ).map_err( |e| e.to_string() )?;
+        let body = json::to_vec( payload );
         self.execute( "POST", path_or_url, Some( body ), Some( timeout ) )
     }
 
@@ -158,7 +162,7 @@ impl DaemonClient
         path_and_query: &str,
     ) -> Result<std::io::BufReader<std::net::TcpStream>, String>
     {
-        use std::io::{BufRead, Write};
+        use std::io::{BufRead, BufReader, Write};
         use std::net::TcpStream;
 
         let host = self.base_url
@@ -180,27 +184,29 @@ impl DaemonClient
         req.push_str( "\r\n" );
 
         stream.write_all( req.as_bytes() )
-            .map_err( |e| format!( "Failed to send SSE request: {}", e ) )?;
-        stream.flush().ok();
+            .map_err( |e| format!( "Failed to write request: {}", e ) )?;
 
-        let mut reader = std::io::BufReader::new( stream );
+        let mut reader = BufReader::new( stream );
 
+        // Verify status code line (must be 200)
         let mut status_line = String::new();
         reader.read_line( &mut status_line )
             .map_err( |e| format!( "Failed to read response status: {}", e ) )?;
-        if( !status_line.contains( "200" ) )
+        let parts: Vec<&str> = status_line.split_whitespace().collect();
+        if( parts.len() < 2 || parts[1] != "200" )
         {
-            return Err( format!( "SSE connection returned non-200 status: {}", status_line.trim() ) );
+            return Err( format!( "Server returned error: {}", status_line.trim() ) );
         }
 
+        // Consume headers until empty line
         loop
         {
-            let mut line = String::new();
-            if( reader.read_line( &mut line ).map_err( |e| e.to_string() )? == 0 )
+            let mut header_line = String::new();
+            if( reader.read_line( &mut header_line ).map_err( |e| e.to_string() )? == 0 )
             {
-                return Err( "Unexpected EOF reading headers".to_string() );
+                break;
             }
-            if( line == "\r\n" || line == "\n" )
+            if( header_line.trim().is_empty() )
             {
                 break;
             }
@@ -212,7 +218,7 @@ impl DaemonClient
     fn execute_post_stream<F>(
         &self,
         path_and_query: &str,
-        payload: &serde_json::Value,
+        payload: &ConfigValue,
         timeout: std::time::Duration,
         mut on_line: F,
     ) -> Result<(), String>
@@ -227,7 +233,7 @@ impl DaemonClient
             .unwrap_or( &self.base_url );
         let host = host.strip_prefix( "https://" ).unwrap_or( host );
 
-        let body = serde_json::to_vec( payload ).map_err( |e| e.to_string() )?;
+        let body = json::to_vec( payload );
 
         let stream = TcpStream::connect( host )
             .map_err( |e| format!( "Failed to connect to {}: {}", host, e ) )?;
@@ -244,27 +250,34 @@ impl DaemonClient
         }
         req.push_str( "\r\n" );
 
-        let mut stream = stream;
-        stream.write_all( req.as_bytes() ).map_err( |e| e.to_string() )?;
-        stream.write_all( &body ).map_err( |e| e.to_string() )?;
-        stream.flush().ok();
+        let mut writer = stream.try_clone().map_err( |e| e.to_string() )?;
+        writer.write_all( req.as_bytes() )
+            .map_err( |e| format!( "Failed to write request: {}", e ) )?;
+        writer.write_all( &body )
+            .map_err( |e| format!( "Failed to write body: {}", e ) )?;
 
         let mut reader = std::io::BufReader::new( stream );
+
+        // Read status line
         let mut status_line = String::new();
-        reader.read_line( &mut status_line ).map_err( |e| e.to_string() )?;
-        let status_code: u16 = status_line.split_whitespace().nth( 1 )
+        reader.read_line( &mut status_line )
+            .map_err( |e| format!( "Failed to read response status: {}", e ) )?;
+        let status_code: u16 = status_line
+            .split_whitespace()
+            .nth( 1 )
             .and_then( |s| s.parse().ok() )
             .unwrap_or( 500 );
 
+        // Read headers to determine chunked encoding
         let mut is_chunked = false;
         loop
         {
-            let mut line = String::new();
-            if( reader.read_line( &mut line ).map_err( |e| e.to_string() )? == 0 )
+            let mut header_line = String::new();
+            if( reader.read_line( &mut header_line ).map_err( |e| e.to_string() )? == 0 )
             {
                 break;
             }
-            let trimmed = line.trim();
+            let trimmed = header_line.trim();
             if( trimmed.is_empty() )
             {
                 break;
@@ -279,7 +292,7 @@ impl DaemonClient
         {
             let mut err_body = String::new();
             reader.read_to_string( &mut err_body ).ok();
-            if let Ok( v ) = serde_json::from_str::<serde_json::Value>( &err_body )
+            if let Ok( v ) = json::from_str::<ConfigValue>( &err_body )
             {
                 if let Some( err ) = v.get( "error" ).and_then( |e| e.as_str() )
                 {
@@ -298,25 +311,33 @@ impl DaemonClient
                 {
                     break;
                 }
-                let hex_str = size_line.trim().split( ';' ).next().unwrap_or( "" );
-                let size = usize::from_str_radix( hex_str, 16 ).unwrap_or( 0 );
-                if( size == 0 )
+                let trimmed_size = size_line.trim();
+                if( trimmed_size.is_empty() )
+                {
+                    continue;
+                }
+                let chunk_size = usize::from_str_radix( trimmed_size, 16 )
+                    .map_err( |e| format!( "Invalid chunk size {}: {}", trimmed_size, e ) )?;
+                if( chunk_size == 0 )
                 {
                     break;
                 }
-                let mut chunk = vec![0u8; size];
-                reader.read_exact( &mut chunk ).map_err( |e| e.to_string() )?;
+
+                let mut chunk_buf = vec![0u8; chunk_size];
+                reader.read_exact( &mut chunk_buf )
+                    .map_err( |e| format!( "Failed to read chunk of size {}: {}", chunk_size, e ) )?;
+
+                // Read trailing \r\n after chunk
                 let mut crlf = [0u8; 2];
                 reader.read_exact( &mut crlf ).ok();
 
-                if let Ok( text ) = std::str::from_utf8( &chunk )
+                let chunk_str = String::from_utf8_lossy( &chunk_buf );
+                for line in chunk_str.lines()
                 {
-                    for line in text.lines()
+                    let trimmed = line.trim();
+                    if( !trimmed.is_empty() )
                     {
-                        if( !line.trim().is_empty() )
-                        {
-                            on_line( line.trim() );
-                        }
+                        on_line( trimmed );
                     }
                 }
             }
@@ -325,12 +346,16 @@ impl DaemonClient
         {
             for line_res in reader.lines()
             {
-                if let Ok( line ) = line_res
+                match line_res
                 {
-                    if( !line.trim().is_empty() )
-                    {
-                        on_line( line.trim() );
+                    Ok( line ) => {
+                        let trimmed = line.trim();
+                        if( !trimmed.is_empty() )
+                        {
+                            on_line( trimmed );
+                        }
                     }
+                    Err( _ ) => break,
                 }
             }
         }
@@ -344,15 +369,19 @@ impl DaemonClient
         {
             return;
         }
-        let Ok( name ) = std::env::var( "AETHER_USER" ) else { return };
-        let Ok( password ) = std::env::var( "AETHER_PASSWORD" ) else { return };
-        let _ = self.sign_in( &name, &password );
+
+        let user = std::env::var( "AETHER_USERNAME" ).ok();
+        let pass = std::env::var( "AETHER_PASSWORD" ).ok();
+        if let ( Some( u ), Some( p ) ) = ( user, pass )
+        {
+            let _ = self.sign_in( &u, &p );
+        }
     }
 
     pub fn sign_in( &mut self, name: &str, password: &str ) -> Result<(), String>
     {
         let url = format!( "{}/api/session/sign-in", self.base_url );
-        let payload = serde_json::json!({ "name": name, "password": password });
+        let payload = json!({ "name": name, "password": password });
         let resp = self.http_post_json( &url, &payload )?;
         if( !resp.is_success() )
         {
@@ -370,13 +399,13 @@ impl DaemonClient
     pub fn create_user( &self, name: &str, password: &str, role: &str ) -> Result<(), String>
     {
         let url = format!( "{}/api/users", self.base_url );
-        let payload = serde_json::json!({ "name": name, "password": password, "role": role });
+        let payload = json!({ "name": name, "password": password, "role": role });
         let resp = self.http_post_json( &url, &payload )?;
         if( !resp.is_success() )
         {
             return Err( extract_response_error( &resp ) );
         }
-        let json: serde_json::Value = serde_json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
+        let json: ConfigValue = json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
         if( json["success"].as_bool().unwrap_or( false ) )
         {
             Ok( () )
@@ -395,7 +424,7 @@ impl DaemonClient
         {
             return Err( extract_response_error( &resp ) );
         }
-        let json: serde_json::Value = serde_json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
+        let json: ConfigValue = json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
         if( json["success"].as_bool().unwrap_or( false ) )
         {
             Ok( json["content"].as_str().unwrap_or( "" ).to_string() )
@@ -409,13 +438,13 @@ impl DaemonClient
     pub fn save_daemon_config_raw( &self, text: &str ) -> Result<bool, String>
     {
         let url = format!( "{}/api/config/daemon/raw", self.base_url );
-        let payload = serde_json::json!({ "content": text });
+        let payload = json!({ "content": text });
         let resp = self.http_post_json( &url, &payload )?;
         if( !resp.is_success() )
         {
             return Err( extract_response_error( &resp ) );
         }
-        let json: serde_json::Value = serde_json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
+        let json: ConfigValue = json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
         if( json["success"].as_bool().unwrap_or( false ) )
         {
             Ok( true )
@@ -435,7 +464,7 @@ impl DaemonClient
         {
             return Err( extract_response_error( &resp ) );
         }
-        let json: serde_json::Value = serde_json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
+        let json: ConfigValue = json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
         if( json["success"].as_bool().unwrap_or( false ) )
         {
             Ok( json["content"].as_str().unwrap_or( "" ).to_string() )
@@ -450,13 +479,13 @@ impl DaemonClient
     {
         let real_id = self.resolve_instance_id( id ).unwrap_or_else( |_| id.to_string() );
         let url = format!( "{}/api/config/instance/{}/raw", self.base_url, real_id );
-        let payload = serde_json::json!({ "content": text });
+        let payload = json!({ "content": text });
         let resp = self.http_post_json( &url, &payload )?;
         if( !resp.is_success() )
         {
             return Err( extract_response_error( &resp ) );
         }
-        let json: serde_json::Value = serde_json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
+        let json: ConfigValue = json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
         if( json["success"].as_bool().unwrap_or( false ) )
         {
             Ok( true )
@@ -476,7 +505,7 @@ impl DaemonClient
         {
             return Err( extract_response_error( &resp ) );
         }
-        let json: serde_json::Value = serde_json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
+        let json: ConfigValue = json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
         if( json["success"].as_bool().unwrap_or( false ) )
         {
             Ok( json["content"].as_str().unwrap_or( "" ).to_string() )
@@ -496,7 +525,7 @@ impl DaemonClient
         {
             return Err( extract_response_error( &resp ) );
         }
-        let json: serde_json::Value = serde_json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
+        let json: ConfigValue = json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
         if( json["success"].as_bool().unwrap_or( false ) )
         {
             Ok( json["content"].as_str().unwrap_or( "" ).to_string() )
@@ -511,13 +540,13 @@ impl DaemonClient
     {
         let real_id = self.resolve_instance_id( id ).unwrap_or_else( |_| id.to_string() );
         let url = format!( "{}/api/config/instance/{}/env", self.base_url, real_id );
-        let payload = serde_json::json!({ "content": text });
+        let payload = json!({ "content": text });
         let resp = self.http_post_json( &url, &payload )?;
         if( !resp.is_success() )
         {
             return Err( extract_response_error( &resp ) );
         }
-        let json: serde_json::Value = serde_json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
+        let json: ConfigValue = json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
         if( json["success"].as_bool().unwrap_or( false ) )
         {
             Ok( true )
@@ -551,16 +580,17 @@ impl DaemonClient
         {
             return Err( Box::<dyn std::error::Error>::from( extract_response_error( &resp ) ) );
         }
-        let state: types::StateResponse = serde_json::from_slice( &resp.body )?;
+        let state: types::StateResponse = json::from_slice( &resp.body )
+            .map_err( |e| Box::<dyn std::error::Error>::from( e ) )?;
         Ok( state )
     }
 
-    pub fn send_command( &self, endpoint: &str, body: serde_json::Value ) -> bool
+    pub fn send_command( &self, endpoint: &str, body: ConfigValue ) -> bool
     {
         let url = format!( "{}{}", self.base_url, endpoint );
         if let Ok( resp ) = self.http_post_json( &url, &body )
         {
-            if let Ok( json ) = serde_json::from_slice::<serde_json::Value>( &resp.body )
+            if let Ok( json ) = json::from_slice::<ConfigValue>( &resp.body )
             {
                 return json.get( "success" ).and_then( |v| v.as_bool() ).unwrap_or( false );
             }
@@ -572,13 +602,13 @@ impl DaemonClient
         &self,
         id: &str,
         approve_certs: Option<std::collections::HashMap<String, bool>>,
-    ) -> Result<serde_json::Value, String>
+    ) -> Result<ConfigValue, String>
     {
         let url = format!( "{}/api/start", self.base_url );
         let payload = build_start_instance_payload( id, approve_certs );
         let resp = self.http_post_json( &url, &payload )?;
 
-        if let Ok( json ) = serde_json::from_slice::<serde_json::Value>( &resp.body )
+        if let Ok( json ) = json::from_slice::<ConfigValue>( &resp.body )
         {
             if( resp.is_success() )
             {
@@ -594,10 +624,12 @@ impl DaemonClient
                 return Ok( json );
             }
 
-            if let Some( err ) = json.get( "error" ).and_then( |e| e.as_str() )
-            {
-                return Err( err.to_string() );
-            }
+            let err = json
+                .get( "error" )
+                .and_then( |v| v.as_str() )
+                .unwrap_or( "Start failed" )
+                .to_string();
+            return Err( err );
         }
 
         if( !resp.is_success() )
@@ -611,14 +643,14 @@ impl DaemonClient
     pub fn create_instance( &self, package: &str, id: &str, version: Option<&str>, start: bool ) -> Result<String, String>
     {
         let url = format!( "{}/api/instance/create", self.base_url );
-        let payload = serde_json::json!({
+        let payload = json!({
             "package": package,
             "id": id,
             "version": version,
             "start": start
         });
         let resp = self.http_post_json( &url, &payload )?;
-        if let Ok( json ) = serde_json::from_slice::<serde_json::Value>( &resp.body )
+        if let Ok( json ) = json::from_slice::<ConfigValue>( &resp.body )
         {
             let success = json.get( "success" ).and_then( |v| v.as_bool() ).unwrap_or( false );
             if( success )
@@ -660,22 +692,15 @@ impl DaemonClient
 
     pub fn resolve_version( &self, id: &str, version: &str ) -> Result<String, String>
     {
-        let v_trimmed = version.trim();
-        let v_clean = v_trimmed.strip_prefix( 'v' ).unwrap_or( v_trimmed );
-        if( !v_clean.is_empty() && v_clean != "latest" )
-        {
-            return Ok( v_clean.to_string() );
-        }
-
         let real_id = self.resolve_instance_id( id ).unwrap_or_else( |_| id.to_string() );
         let url = format!( "{}/api/instance/resolve-version", self.base_url );
-        let payload = serde_json::json!({
+        let payload = json!({
             "id": real_id,
             "version": version
         });
 
         let resp = self.http_post_json( &url, &payload )?;
-        let json: serde_json::Value = serde_json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
+        let json: ConfigValue = json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
         if( json["success"].as_bool().unwrap_or( false ) )
         {
             json["version"].as_str().map( |s| s.to_string() ).ok_or_else( || "Missing version in response".to_string() )
@@ -690,7 +715,7 @@ impl DaemonClient
     {
         let real_id = self.resolve_instance_id( id ).unwrap_or_else( |_| id.to_string() );
         let url = format!( "{}/api/instance/update/preview", self.base_url );
-        let payload = serde_json::json!({
+        let payload = json!({
             "id": real_id,
             "version": version
         });
@@ -699,7 +724,7 @@ impl DaemonClient
         {
             return Err( extract_response_error( &resp ) );
         }
-        serde_json::from_slice( &resp.body )
+        json::from_slice( &resp.body )
             .map_err( |e| format!( "Failed to parse preview response: {}", e ) )
     }
 
@@ -727,24 +752,24 @@ impl DaemonClient
     {
         let real_id = self.resolve_instance_id( id ).unwrap_or_else( |_| id.to_string() );
         let path = "/api/instance/update?stream=true";
-        let mut payload = serde_json::json!({
+        let mut payload = json!({
             "id": real_id,
             "version": version
         });
         if let Some( vars ) = variables
         {
-            payload["variables"] = serde_json::to_value( vars ).unwrap_or( serde_json::Value::Null );
+            payload["variables"] = vars.to_json();
         }
         if let Some( p ) = ports
         {
-            payload["ports"] = serde_json::to_value( p ).unwrap_or( serde_json::Value::Null );
+            payload["ports"] = p.to_json();
         }
 
         let mut last_error = None;
         let mut succeeded = false;
 
         self.execute_post_stream( path, &payload, std::time::Duration::from_secs( 300 ), |line| {
-            if let Ok( v ) = serde_json::from_str::<serde_json::Value>( line )
+            if let Ok( v ) = json::from_str::<ConfigValue>( line )
             {
                 if let Some( msg ) = v.get( "message" ).and_then( |m| m.as_str() )
                 {
@@ -785,11 +810,11 @@ impl DaemonClient
     {
         let real_id = self.resolve_instance_id( id ).unwrap_or_else( |_| id.to_string() );
         let url = format!( "{}/api/instance/remove", self.base_url );
-        let payload = serde_json::json!({
+        let payload = json!({
             "id": real_id
         });
         let resp = self.http_post_json( &url, &payload )?;
-        if let Ok( json ) = serde_json::from_slice::<serde_json::Value>( &resp.body )
+        if let Ok( json ) = json::from_slice::<ConfigValue>( &resp.body )
         {
             let success = json.get( "success" ).and_then( |v| v.as_bool() ).unwrap_or( false );
             if( success )
@@ -811,10 +836,10 @@ impl DaemonClient
         }
     }
 
-    pub fn npm_view( &self, package: &str ) -> Result<serde_json::Value, String>
+    pub fn npm_view( &self, package: &str ) -> Result<ConfigValue, String>
     {
         let url = format!( "{}/api/npm/view", self.base_url );
-        let payload = serde_json::json!({
+        let payload = json!({
             "package": package
         });
         let resp = self.http_post_json( &url, &payload )?;
@@ -822,7 +847,7 @@ impl DaemonClient
         {
             return Err( extract_response_error( &resp ) );
         }
-        let res: types::NpmViewResponse = serde_json::from_slice( &resp.body )
+        let res: types::NpmViewResponse = json::from_slice( &resp.body )
             .map_err( |e| format!( "Failed to parse registry payload: {}", e ) )?;
         if( res.success )
         {
@@ -844,11 +869,11 @@ impl DaemonClient
     pub fn clear_certificate( &self, name: &str ) -> Result<(), String>
     {
         let url = format!( "{}/api/certificates/clear", self.base_url );
-        let payload = serde_json::json!({
+        let payload = json!({
             "name": name
         });
         let resp = self.http_post_json( &url, &payload )?;
-        if let Ok( json ) = serde_json::from_slice::<serde_json::Value>( &resp.body )
+        if let Ok( json ) = json::from_slice::<ConfigValue>( &resp.body )
         {
             let success = json.get( "success" ).and_then( |v| v.as_bool() ).unwrap_or( false );
             if( success )
@@ -873,20 +898,20 @@ impl DaemonClient
     {
         let real_id = self.resolve_instance_id( id ).unwrap_or_else( |_| id.to_string() );
         let url = format!( "{}/api/instance/logs", self.base_url );
-        let mut payload = serde_json::json!({
+        let mut payload = json!({
             "id": real_id,
             "limit": limit
         });
         if let Some( rep ) = replica
         {
-            payload["replica"] = serde_json::Value::from( rep );
+            payload["replica"] = rep.to_json();
         }
         let resp = self.http_post_json( &url, &payload )?;
         if( !resp.is_success() )
         {
             return Err( extract_response_error( &resp ) );
         }
-        let json: serde_json::Value = serde_json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
+        let json: ConfigValue = json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
         let success = json.get( "success" ).and_then( |v| v.as_bool() ).unwrap_or( false );
         if( success )
         {
@@ -933,8 +958,8 @@ impl DaemonClient
                                         let json_str = data.trim();
                                         if( !json_str.is_empty() )
                                         {
-                                            if let Ok( event ) = serde_json::from_str::<types::DaemonEvent>( json_str )
-                                            {
+                                            if let Ok( event ) = json::from_str::<types::DaemonEvent>( json_str )
+                                             {
                                                 if( tx.send( crate::terminal::TaskResult::DaemonEvent( event ) ).is_err() )
                                                 {
                                                     return;
@@ -960,15 +985,15 @@ impl DaemonClient
     {
         let real_id = self.resolve_instance_id( id ).unwrap_or_else( |_| id.to_string() );
         let url = format!( "{}/api/instance/backup", self.base_url );
-        let mut payload = serde_json::json!({
+        let mut payload = json!({
             "id": real_id,
         });
         if let Some( pass ) = passphrase
         {
-            payload["passphrase"] = serde_json::Value::String( pass.to_string() );
+            payload["passphrase"] = pass.to_json();
         }
         let resp = self.http_post_json( &url, &payload )?;
-        if let Ok( json ) = serde_json::from_slice::<serde_json::Value>( &resp.body )
+        if let Ok( json ) = json::from_slice::<ConfigValue>( &resp.body )
         {
             let success = json.get( "success" ).and_then( |v| v.as_bool() ).unwrap_or( false );
             if( success )
@@ -992,15 +1017,15 @@ impl DaemonClient
     pub fn restore_backup( &self, backup_path: &str, passphrase: Option<&str> ) -> Result<String, String>
     {
         let url = format!( "{}/api/instance/restore", self.base_url );
-        let mut payload = serde_json::json!({
+        let mut payload = json!({
             "backupPath": backup_path,
         });
         if let Some( pass ) = passphrase
         {
-            payload["passphrase"] = serde_json::Value::String( pass.to_string() );
+            payload["passphrase"] = pass.to_json();
         }
         let resp = self.http_post_json( &url, &payload )?;
-        if let Ok( json ) = serde_json::from_slice::<serde_json::Value>( &resp.body )
+        if let Ok( json ) = json::from_slice::<ConfigValue>( &resp.body )
         {
             let success = json.get( "success" ).and_then( |v| v.as_bool() ).unwrap_or( false );
             if( success )
@@ -1028,12 +1053,12 @@ impl DaemonClient
         {
             return Err( extract_response_error( &resp ) );
         }
-        let json: serde_json::Value = serde_json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
+        let json: ConfigValue = json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
         let success = json.get( "success" ).and_then( |v| v.as_bool() ).unwrap_or( false );
         if( success )
         {
-            let backups_val = json.get( "backups" ).cloned().unwrap_or_else( || serde_json::json!( [] ) );
-            serde_json::from_value( backups_val ).map_err( |e| e.to_string() )
+            let backups_val = json.get( "backups" ).cloned().unwrap_or_else( || json!( [] ) );
+            Vec::<aether_common::system::BackupArchiveInfo>::from_json( &backups_val ).map_err( |e| e.to_string() )
         }
         else
         {
@@ -1045,13 +1070,13 @@ impl DaemonClient
     pub fn prune_system( &self, options: &aether_common::system::PruneOptions ) -> Result<aether_common::system::PruneResult, String>
     {
         let url = format!( "{}/api/system/prune", self.base_url );
-        let payload = serde_json::to_value( options ).map_err( |e| e.to_string() )?;
+        let payload = options.to_json();
         let resp = self.http_post_json( &url, &payload )?;
         if( !resp.is_success() )
         {
             return Err( extract_response_error( &resp ) );
         }
-        serde_json::from_slice( &resp.body )
+        json::from_slice( &resp.body )
             .map_err( |e| format!( "Failed to parse prune response: {}", e ) )
     }
 
@@ -1066,13 +1091,13 @@ impl DaemonClient
     {
         let real_id = self.resolve_instance_id( id ).unwrap_or_else( |_| id.to_string() );
         let url = format!( "{}/api/instance/start", self.base_url );
-        let payload = serde_json::json!({ "id": real_id });
+        let payload = json!({ "id": real_id });
         let resp = self.http_post_json( &url, &payload )?;
         if( !resp.is_success() )
         {
             return Err( extract_response_error( &resp ) );
         }
-        let json: serde_json::Value = serde_json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
+        let json: ConfigValue = json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
         if( json["success"].as_bool().unwrap_or( false ) )
         {
             Ok( () )
@@ -1087,13 +1112,13 @@ impl DaemonClient
     {
         let real_id = self.resolve_instance_id( id ).unwrap_or_else( |_| id.to_string() );
         let url = format!( "{}/api/instance/stop", self.base_url );
-        let payload = serde_json::json!({ "id": real_id, "instanceId": real_id, "pid": 0 });
+        let payload = json!({ "id": real_id, "instanceId": real_id, "pid": 0 });
         let resp = self.http_post_json( &url, &payload )?;
         if( !resp.is_success() )
         {
             return Err( extract_response_error( &resp ) );
         }
-        let json: serde_json::Value = serde_json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
+        let json: ConfigValue = json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
         if( json["success"].as_bool().unwrap_or( false ) )
         {
             Ok( () )
@@ -1115,17 +1140,17 @@ impl DaemonClient
     {
         let real_id = self.resolve_instance_id( id ).unwrap_or_else( |_| id.to_string() );
         let path = "/api/instance/restart?stream=true";
-        let mut body = serde_json::json!({ "id": real_id });
+        let mut body = json!({ "id": real_id });
         if let Some( m ) = mode
         {
-            body["mode"] = serde_json::Value::String( m.to_string() );
+            body["mode"] = m.to_json();
         }
 
         let mut last_error = None;
         let mut succeeded = false;
 
         self.execute_post_stream( path, &body, std::time::Duration::from_secs( 300 ), |line| {
-            if let Ok( v ) = serde_json::from_str::<serde_json::Value>( line )
+            if let Ok( v ) = json::from_str::<ConfigValue>( line )
             {
                 if let Some( msg ) = v.get( "message" ).and_then( |m| m.as_str() )
                 {
@@ -1160,13 +1185,13 @@ impl DaemonClient
     {
         let real_id = self.resolve_instance_id( id ).unwrap_or_else( |_| id.to_string() );
         let url = format!( "{}/api/instance/enable", self.base_url );
-        let payload = serde_json::json!({ "id": real_id });
+        let payload = json!({ "id": real_id });
         let resp = self.http_post_json( &url, &payload )?;
         if( !resp.is_success() )
         {
             return Err( extract_response_error( &resp ) );
         }
-        let json: serde_json::Value = serde_json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
+        let json: ConfigValue = json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
         if( json["success"].as_bool().unwrap_or( false ) )
         {
             Ok( () )
@@ -1181,13 +1206,13 @@ impl DaemonClient
     {
         let real_id = self.resolve_instance_id( id ).unwrap_or_else( |_| id.to_string() );
         let url = format!( "{}/api/instance/disable", self.base_url );
-        let payload = serde_json::json!({ "id": real_id });
+        let payload = json!({ "id": real_id });
         let resp = self.http_post_json( &url, &payload )?;
         if( !resp.is_success() )
         {
             return Err( extract_response_error( &resp ) );
         }
-        let json: serde_json::Value = serde_json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
+        let json: ConfigValue = json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
         if( json["success"].as_bool().unwrap_or( false ) )
         {
             Ok( () )
@@ -1210,20 +1235,20 @@ impl DaemonClient
     {
         let real_id = self.resolve_instance_id( id ).unwrap_or_else( |_| id.to_string() );
         let path = "/api/instance/scale?stream=true";
-        let mut body = serde_json::json!({
+        let mut body = json!({
             "id": real_id,
             "count": count
         });
         if let Some( m ) = mode
         {
-            body["mode"] = serde_json::Value::String( m.to_string() );
+            body["mode"] = m.to_json();
         }
 
         let mut last_error = None;
         let mut succeeded = false;
 
         self.execute_post_stream( path, &body, std::time::Duration::from_secs( 300 ), |line| {
-            if let Ok( v ) = serde_json::from_str::<serde_json::Value>( line )
+            if let Ok( v ) = json::from_str::<ConfigValue>( line )
             {
                 if let Some( msg ) = v.get( "message" ).and_then( |m| m.as_str() )
                 {
@@ -1275,7 +1300,7 @@ impl DaemonClient
                     if let Some( data ) = trimmed.strip_prefix( "data:" )
                     {
                         let data_str = data.trim();
-                        if let Ok( val ) = serde_json::from_str::<serde_json::Value>( data_str )
+                        if let Ok( val ) = json::from_str::<ConfigValue>( data_str )
                         {
                             if let Some( text ) = val.get( "line" ).and_then( |l| l.as_str() )
                             {
@@ -1305,7 +1330,7 @@ impl DaemonClient
         {
             return Err( extract_response_error( &resp ) );
         }
-        let json: AllowlistInfo = serde_json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
+        let json: AllowlistInfo = json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
         if( json.success )
         {
             Ok( json )
@@ -1325,7 +1350,7 @@ impl DaemonClient
     {
         let real_id = self.resolve_instance_id( id ).unwrap_or_else( |_| id.to_string() );
         let url = format!( "{}/api/instance/allowlist", self.base_url );
-        let payload = serde_json::json!({
+        let payload = json!({
             "id": real_id,
             "allow": allow,
             "disallow": disallow,
@@ -1336,7 +1361,7 @@ impl DaemonClient
         {
             return Err( extract_response_error( &resp ) );
         }
-        let json: AllowlistInfo = serde_json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
+        let json: AllowlistInfo = json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
         if( json.success )
         {
             Ok( json )
@@ -1365,7 +1390,7 @@ impl DaemonClient
         {
             return Err( extract_response_error( &resp ) );
         }
-        let json: serde_json::Value = serde_json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
+        let json: ConfigValue = json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
         let success = json.get( "success" ).and_then( |v| v.as_bool() ).unwrap_or( false );
         if( success )
         {
@@ -1412,7 +1437,7 @@ impl DaemonClient
                     if let Some( data ) = trimmed.strip_prefix( "data:" )
                     {
                         let data_str = data.trim();
-                        if let Ok( val ) = serde_json::from_str::<serde_json::Value>( data_str )
+                        if let Ok( val ) = json::from_str::<ConfigValue>( data_str )
                         {
                             if let Some( text ) = val.get( "line" ).and_then( |l| l.as_str() )
                             {
@@ -1434,16 +1459,39 @@ impl DaemonClient
     }
 }
 
-#[derive(serde::Deserialize, serde::Serialize, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct AllowlistInfo
 {
     pub success: bool,
-    #[serde(rename = "allowedDomains", default)]
     pub allowed_domains: Vec<String>,
-    #[serde(rename = "allowedIPs", default)]
     pub allowed_ips: Vec<String>,
-    #[serde(default)]
     pub error: Option<String>,
+}
+
+impl ToJson for AllowlistInfo
+{
+    fn to_json( &self ) -> ConfigValue
+    {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert( "success".to_string(), self.success.to_json() );
+        map.insert( "allowedDomains".to_string(), self.allowed_domains.to_json() );
+        map.insert( "allowedIPs".to_string(), self.allowed_ips.to_json() );
+        if let Some( v ) = &self.error { map.insert( "error".to_string(), v.to_json() ); }
+        ConfigValue::Object( map )
+    }
+}
+
+impl FromJson for AllowlistInfo
+{
+    fn from_json( val: &ConfigValue ) -> Result<Self, String>
+    {
+        Ok( AllowlistInfo {
+            success: val.get_or_default( "success" ),
+            allowed_domains: val.get_flexible( "allowedDomains" ).or_else( || val.get_flexible( "allowed_domains" ) ).and_then( |v| Vec::<String>::from_json( v ).ok() ).unwrap_or_default(),
+            allowed_ips: val.get_flexible( "allowedIPs" ).or_else( || val.get_flexible( "allowed_ips" ) ).and_then( |v| Vec::<String>::from_json( v ).ok() ).unwrap_or_default(),
+            error: val.get_as_opt( "error" )?,
+        } )
+    }
 }
 
 #[cfg(test)]
@@ -1488,7 +1536,7 @@ mod tests
     #[test]
     fn cert_check_failure_extracts_camel_case_and_snake_case()
     {
-        let camel_payload = serde_json::json!({
+        let camel_payload = json!({
             "success": false,
             "certCheckFailed": true,
             "missingDomains": ["app.local", "api.local"]
@@ -1498,7 +1546,7 @@ mod tests
             Some( vec!["app.local".to_string(), "api.local".to_string()] )
         );
 
-        let snake_payload = serde_json::json!({
+        let snake_payload = json!({
             "success": false,
             "cert_check_failed": true,
             "missing_domains": ["legacy.local"]
@@ -1508,7 +1556,7 @@ mod tests
             Some( vec!["legacy.local".to_string()] )
         );
 
-        let ok_payload = serde_json::json!({
+        let ok_payload = json!({
             "success": true
         });
         assert_eq!( parse_cert_check_failure( &ok_payload ), None );

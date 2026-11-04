@@ -66,14 +66,14 @@ impl TextEditor {
             self.error_message = None;
             self.error_line = None;
         } else if self.file_type == "json" {
-            match serde_json::from_str::<serde_json::Value>(&full_text) {
+            match webergency_stack_core::config::json::from_str::<webergency_stack_core::config::ConfigValue>(&full_text) {
                 Ok(_) => {
                     self.error_message = None;
                     self.error_line = None;
                 }
                 Err(e) => {
-                    self.error_message = Some(e.to_string());
-                    self.error_line = Some(e.line());
+                    self.error_message = Some(e);
+                    self.error_line = None;
                 }
             }
         } else {

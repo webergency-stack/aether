@@ -1,4 +1,5 @@
 use crossterm::event::{KeyEvent, KeyCode, KeyModifiers};
+use webergency_stack_core::config::{json, ConfigValue, ToJson};
 use crate::client::DaemonClient;
 use crate::terminal::utils::strip_ansi;
 
@@ -39,7 +40,7 @@ pub struct CapabilitiesEditor {
 
 impl CapabilitiesEditor {
     pub fn new(pod_id: String, pod_name: String, content: String) -> Self {
-        let json: serde_json::Value = serde_json::from_str(&content).unwrap_or(serde_json::Value::Null);
+        let json: ConfigValue = json::from_str(&content).unwrap_or(ConfigValue::Null);
         
         // Parse domains
         let domains = if let Some(arr) = json.get("allowedDomains").or_else(|| json.get("domains")).and_then(|v| v.as_array()) {
@@ -140,7 +141,7 @@ impl CapabilitiesEditor {
             }
         };
 
-        let mut json: serde_json::Value = match serde_json::from_str(&raw_content) {
+        let mut json: ConfigValue = match json::from_str(&raw_content) {
             Ok(j) => j,
             Err(e) => {
                 self.set_status(&format!("Error parsing pod json: {}", e));
@@ -154,38 +155,32 @@ impl CapabilitiesEditor {
 
         // Update domains
         if json.get("allowedDomains").is_some() {
-            json["allowedDomains"] = serde_json::to_value(&self.domains).unwrap();
+            json["allowedDomains"] = self.domains.to_json();
         }
-        json["domains"] = serde_json::to_value(&self.domains).unwrap();
+        json["domains"] = self.domains.to_json();
 
         // Update ips
         if json.get("allowedIPs").is_some() {
-            json["allowedIPs"] = serde_json::to_value(&merged_ips).unwrap();
+            json["allowedIPs"] = merged_ips.to_json();
         }
-        json["ips"] = serde_json::to_value(&merged_ips).unwrap();
+        json["ips"] = merged_ips.to_json();
 
         // Update VPN
         if !self.vpn_interface.is_empty() {
-            let vpn_obj = serde_json::json!({
-                "interface": self.vpn_interface,
-                "allowedIps": self.vpn_allowed_ips
+            let vpn_obj = webergency_stack_core::json!({
+                "interface": self.vpn_interface.clone(),
+                "allowedIps": self.vpn_allowed_ips.clone()
             });
             json["vpn"] = vpn_obj;
         } else {
             // Remove VPN object if interface is cleared
-            if let Some(obj) = json.as_object_mut() {
+            if let ConfigValue::Object(ref mut obj) = json {
                 obj.remove("vpn");
             }
         }
 
         // Serialize and save
-        let updated_text = match serde_json::to_string_pretty(&json) {
-            Ok(t) => t,
-            Err(e) => {
-                self.set_status(&format!("Error serializing JSON: {}", e));
-                return;
-            }
-        };
+        let updated_text = json::to_string_pretty(&json);
 
         match client.save_instance_config_raw(&self.pod_id, &updated_text) {
             Ok(success) => {

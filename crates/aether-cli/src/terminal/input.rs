@@ -4,7 +4,7 @@ use crossterm::{
     execute,
     event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind, MouseButton, EnableMouseCapture, DisableMouseCapture}
 };
-use serde_json::json;
+use webergency_stack_core::json;
 use crate::types;
 use crate::terminal::{TerminalManager, ClickAction, ContextMenu, MenuColor, ContextMenuOption, InstanceAction, InstanceTab, ViewMode, SortBy, SettingsFocus, ServiceSort, ServiceFilter};
 use crate::terminal::forms::{
@@ -279,9 +279,9 @@ impl TerminalManager {
                     if yes {
                         let _ = self.update_data();
                         self.execute_start_instance( &instance_id );
-                        self.send_daemon_command("/api/instance/enable", serde_json::json!({ "id": instance_id }));
+                        self.send_daemon_command("/api/instance/enable", json!({ "id": instance_id }));
                     } else {
-                        self.send_daemon_command("/api/instance/disable", serde_json::json!({ "id": instance_id }));
+                        self.send_daemon_command("/api/instance/disable", json!({ "id": instance_id }));
                         self.show_status("INSTANCE CREATED BUT NOT STARTED.", 3000);
                     }
                 }
@@ -1256,11 +1256,11 @@ impl TerminalManager {
                     self.confirm_start_new_instance = None;
                     let _ = self.update_data();
                     self.execute_start_instance( &instance_id );
-                    self.send_daemon_command("/api/instance/enable", serde_json::json!({ "id": instance_id }));
+                    self.send_daemon_command("/api/instance/enable", json!({ "id": instance_id }));
                 }
                 ConfirmResult::Dismiss => {
                     self.confirm_start_new_instance = None;
-                    self.send_daemon_command("/api/instance/disable", serde_json::json!({ "id": instance_id }));
+                    self.send_daemon_command("/api/instance/disable", json!({ "id": instance_id }));
                     self.show_status("INSTANCE CREATED BUT NOT STARTED.", 3000);
                 }
                 ConfirmResult::None => {}

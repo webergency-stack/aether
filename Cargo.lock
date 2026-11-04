@@ -7,8 +7,6 @@ name = "aether-bundler"
 version = "0.2.0"
 dependencies = [
  "aether-common",
- "serde",
- "serde_json",
  "webergency-stack-core",
 ]
 
@@ -18,8 +16,6 @@ version = "0.2.0"
 dependencies = [
  "aether-common",
  "crossterm",
- "serde",
- "serde_json",
  "webergency-stack-core",
 ]
 
@@ -27,8 +23,6 @@ dependencies = [
 name = "aether-common"
 version = "0.2.0"
 dependencies = [
- "serde",
- "serde_json",
  "tokio",
  "webergency-stack-core",
 ]
@@ -50,8 +44,6 @@ name = "aether-sandbox"
 version = "0.2.0"
 dependencies = [
  "aether-common",
- "serde",
- "serde_json",
  "tokio",
  "webergency-stack-core",
 ]
