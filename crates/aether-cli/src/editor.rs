@@ -1,4 +1,4 @@
-use crossterm::event::{KeyEvent, KeyCode, KeyModifiers};
+use webergency_stack_core::tui::{KeyEvent, KeyCode, KeyModifiers};
 use crate::client::DaemonClient;
 
 pub struct TextEditor {

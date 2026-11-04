@@ -1,5 +1,5 @@
 use super::fields::{InputField, SelectField};
-use crossterm::event::{KeyEvent, KeyCode, KeyModifiers};
+use webergency_stack_core::tui::{KeyEvent, KeyCode, KeyModifiers};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SettingsFormField

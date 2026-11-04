@@ -1,8 +1,9 @@
 use std::io::{stdout, Write};
 use std::time::{Duration, Instant};
-use crossterm::{
+use webergency_stack_core::tui::{
     execute,
-    event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind, MouseButton, EnableMouseCapture, DisableMouseCapture}
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind, MouseButton,
+    EnableMouseCapture, DisableMouseCapture,
 };
 use webergency_stack_core::json;
 use crate::types;

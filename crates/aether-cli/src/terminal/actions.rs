@@ -1,8 +1,8 @@
 use std::io::{stdout, Write};
-use crossterm::{
+use webergency_stack_core::tui::{
     cursor, execute,
-    event::{EnableMouseCapture, DisableMouseCapture},
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen}
+    EnableMouseCapture, DisableMouseCapture,
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use webergency_stack_core::config::ConfigValue;
 use webergency_stack_core::config::json as json_engine;

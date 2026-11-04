@@ -1,5 +1,5 @@
 use crate::terminal::utils::StringExt;
-use crossterm::event::KeyCode;
+use webergency_stack_core::tui::KeyCode;
 
 #[derive(Debug, Clone)]
 pub struct InputField

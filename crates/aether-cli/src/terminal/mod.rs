@@ -1,9 +1,9 @@
 use std::io::{stdout, Write};
 use std::time::{Duration, Instant};
-use crossterm::{
+use webergency_stack_core::tui::{
     cursor, execute,
-    event::{EnableMouseCapture, DisableMouseCapture},
-    terminal::{self, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode}
+    EnableMouseCapture, DisableMouseCapture,
+    terminal, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use crate::types;
 use crate::client::DaemonClient;

@@ -3,7 +3,8 @@
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
-use crossterm::event::{self, Event};
+use webergency_stack_core::tui::events as event;
+use webergency_stack_core::tui::Event;
 
 mod types;
 mod client;
@@ -1511,12 +1512,12 @@ fn main()
     // Setup panic hook to restore terminal state
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = crossterm::terminal::disable_raw_mode();
-        let _ = crossterm::execute!(
+        let _ = webergency_stack_core::tui::disable_raw_mode();
+        let _ = webergency_stack_core::tui::execute!(
             std::io::stdout(),
-            crossterm::terminal::LeaveAlternateScreen,
-            crossterm::cursor::Show,
-            crossterm::event::DisableMouseCapture
+            webergency_stack_core::tui::LeaveAlternateScreen,
+            webergency_stack_core::tui::cursor::Show,
+            webergency_stack_core::tui::DisableMouseCapture
         );
         default_hook(info);
     }));
@@ -1524,12 +1525,12 @@ fn main()
     // Setup signal handlers to clean up terminal on exit signals (e.g. SIGHUP from SSH disconnect, SIGINT, SIGTERM)
     extern "C" fn cleanup_terminal_signal_handler( sig: std::ffi::c_int )
     {
-        let _ = crossterm::terminal::disable_raw_mode();
-        let _ = crossterm::execute!(
+        let _ = webergency_stack_core::tui::disable_raw_mode();
+        let _ = webergency_stack_core::tui::execute!(
             std::io::stdout(),
-            crossterm::terminal::LeaveAlternateScreen,
-            crossterm::cursor::Show,
-            crossterm::event::DisableMouseCapture
+            webergency_stack_core::tui::LeaveAlternateScreen,
+            webergency_stack_core::tui::cursor::Show,
+            webergency_stack_core::tui::DisableMouseCapture
         );
         std::process::exit( 128 + sig );
     }

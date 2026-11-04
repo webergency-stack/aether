@@ -1,4 +1,4 @@
-use crossterm::event::KeyCode;
+use webergency_stack_core::tui::KeyCode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmResult

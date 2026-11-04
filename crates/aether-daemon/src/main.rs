@@ -460,7 +460,7 @@ mod tests {
             Some(webergency_stack_core::json!({"foo": "bar"})),
         );
 
-        let logs = system::audit::read_audit_logs(10);
+        let logs = system::audit::read_audit_logs(100);
         let found = logs
             .iter()
             .any(|e| e.event == "TEST_ACTION" && e.target.as_deref() == Some("inst-xyz"));

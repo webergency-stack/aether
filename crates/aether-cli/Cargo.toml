@@ -10,4 +10,3 @@ path = "src/main.rs"
 [dependencies]
 webergency-stack-core = { workspace = true }
 aether-common = { workspace = true }
-crossterm = "0.27"

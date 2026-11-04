@@ -1,4 +1,4 @@
-use crossterm::event::{KeyEvent, KeyCode, KeyModifiers};
+use webergency_stack_core::tui::{KeyEvent, KeyCode, KeyModifiers};
 use webergency_stack_core::config::{json, ConfigValue, ToJson};
 use crate::client::DaemonClient;
 use crate::terminal::utils::strip_ansi;
