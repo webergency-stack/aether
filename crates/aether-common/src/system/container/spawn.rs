@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use sysinfo::System;
+use webergency_stack_core::service::System;
 use crate::system::config::{get_instances_path, load_daemon_config};
 use crate::system::registry::{load_instance_registry, save_instance_registry};
 use crate::system::metrics::{get_process_list, is_process_alive};

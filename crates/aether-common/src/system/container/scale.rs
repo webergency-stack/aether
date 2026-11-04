@@ -1,5 +1,5 @@
 use std::process::Command;
-use sysinfo::System;
+use webergency_stack_core::service::System;
 use crate::system::config::load_daemon_config;
 use crate::system::registry::{load_instance_registry, save_instance_registry};
 use crate::system::metrics::{get_process_list, is_process_alive};

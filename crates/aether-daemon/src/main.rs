@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use axum::routing::{get, post};
 use axum::{middleware, Router};
-use sysinfo::System;
+use aether_common::system::System;
 use tower_http::cors::{Any, CorsLayer};
 
 use aether_common::system;

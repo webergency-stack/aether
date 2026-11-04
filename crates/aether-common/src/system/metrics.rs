@@ -1,5 +1,5 @@
 use serde::{Serialize, Deserialize};
-use sysinfo::System;
+pub use webergency_stack_core::service::{System, Disks, Pid, Process, Cpu, LoadAverage, ProcessStatus};
 use std::process::Command;
 use std::collections::HashSet;
 
@@ -87,7 +87,6 @@ impl CpuTracker
 
 pub fn get_disk_list() -> Vec<DiskInfo>
 {
-    use sysinfo::Disks;
     let disks = Disks::new_with_refreshed_list();
     let mut list = Vec::new();
     for disk in &disks
@@ -169,9 +168,9 @@ pub fn get_process_list( sys: &mut System ) -> Vec<ProcessInfo>
         
         let state = match proc.status() 
         {
-            sysinfo::ProcessStatus::Run => "RUN",
-            sysinfo::ProcessStatus::Sleep => "SLEEP",
-            sysinfo::ProcessStatus::Idle => "IDLE",
+            ProcessStatus::Run => "RUN",
+            ProcessStatus::Sleep => "SLEEP",
+            ProcessStatus::Idle => "IDLE",
             _ => "OTHER"
         }.to_string();
 
@@ -638,7 +637,7 @@ pub fn get_systemctl_services( sys: &System ) -> Vec<ServiceInfo>
                     let service_pid = main_pids.get( &name ).copied();
                     let started_at = if let Some( spid ) = service_pid
                     {
-                        sys.process( sysinfo::Pid::from( spid as usize ))
+                        sys.process( Pid::from( spid as usize ))
                             .map( |p| webergency_stack_core::time::UtcDateTime::from_unix_secs( p.start_time() ).to_rfc3339() )
                     }
                     else

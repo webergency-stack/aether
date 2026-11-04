@@ -8,7 +8,7 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use axum::Json;
 use serde::{Deserialize, Serialize};
-use sysinfo::System;
+use aether_common::system::System;
 use tokio_stream::StreamExt;
 use aether_common::{npm, system};
 use crate::auth::Caller;

@@ -1,8 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use sysinfo::System;
-use aether_common::system;
+use aether_common::system::{self, System, Pid};
 use crate::state::{
     DaemonEvent, DaemonState, UsageSample, any_instance_updating, broadcast_event,
     compute_packages_from_instances, is_instance_updating, read_state, sync_instance_state,
@@ -378,7 +377,7 @@ pub fn start_background_monitor(
                 let total_mem = sys.total_memory();
                 let mut procs = Vec::with_capacity(fast_procs.len());
                 for mut p in fast_procs {
-                    let pid_val = sysinfo::Pid::from_u32(p.pid);
+                    let pid_val = Pid::from_u32(p.pid);
                     if sys.refresh_process(pid_val) {
                         if let Some(sp) = sys.process(pid_val) {
                             p.cpu = sp.cpu_usage() as f64 / cpu_divisor;
