@@ -206,7 +206,7 @@ pub fn unauthorized() -> Response
 {
     (
         StatusCode::UNAUTHORIZED,
-        Json( serde_json::json!( { "success": false, "error": "Unauthorized" } ) ),
+        Json( webergency_stack_core::json!( { "success": false, "error": "Unauthorized" } ) ),
     )
         .into_response()
 }
@@ -215,7 +215,7 @@ pub fn forbidden() -> Response
 {
     (
         StatusCode::FORBIDDEN,
-        Json( serde_json::json!( { "success": false, "error": "Forbidden" } ) ),
+        Json( webergency_stack_core::json!( { "success": false, "error": "Forbidden" } ) ),
     )
         .into_response()
 }

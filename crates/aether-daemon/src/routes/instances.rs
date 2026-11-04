@@ -2,7 +2,9 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use crate::web::{IntoResponse, Json, Path as AxumPath, Query, Response, State, StatusCode};
-use serde::{Deserialize, Serialize};
+use webergency_stack_core::config::{ConfigValue, FromJson, ToJson};
+use webergency_stack_core::config::json as json_engine;
+use webergency_stack_core::json;
 use aether_common::system;
 use crate::procfs::{collect_managed_pids, is_aether_managed_pid};
 use crate::routes::system::{
@@ -32,26 +34,38 @@ pub(crate) fn resolve_valid_instance_id(
         .map_err(|err| (StatusCode::NOT_FOUND, err))
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct StartPayload {
-    #[serde(default, alias = "name")]
     pub id: String,
-    #[serde(default)]
     pub image: Option<String>,
-    #[serde(default)]
     pub command: Option<Vec<String>>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+impl FromJson for StartPayload {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(StartPayload {
+            id: val.get_flexible("id").or_else(|| val.get_flexible("name")).and_then(|v| v.as_str().map(|s| s.to_string())).unwrap_or_default(),
+            image: val.get_as_opt("image")?,
+            command: val.get_as_opt("command")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct PidPayload {
-    #[serde(default)]
     pub pid: u32,
-    #[serde(default, alias = "instance_id")]
     pub instance_id: Option<String>,
-    #[serde(default)]
     pub id: Option<String>,
+}
+
+impl FromJson for PidPayload {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(PidPayload {
+            pid: val.get_or_default("pid"),
+            instance_id: val.get_flexible("instanceId").or_else(|| val.get_flexible("instance_id")).and_then(|v| v.as_str().map(|s| s.to_string())),
+            id: val.get_as_opt("id")?,
+        })
+    }
 }
 
 pub async fn handle_start(
@@ -174,7 +188,7 @@ pub async fn handle_start(
         Some(&id),
         if success { "SUCCESS" } else { "FAILURE" },
         None,
-        Some(serde_json::json!({ "image": image, "command": command })),
+        Some(json!({ "image": image, "command": command })),
     );
 
     if success {
@@ -289,7 +303,7 @@ pub async fn handle_stop(
                 },
                 "FAILURE",
                 Some(&err_msg),
-                Some(serde_json::json!({ "pid": payload.pid })),
+                Some(json!({ "pid": payload.pid })),
             );
             return (
                 StatusCode::FORBIDDEN,
@@ -407,7 +421,7 @@ pub async fn handle_stop(
         },
         if success { "SUCCESS" } else { "FAILURE" },
         None,
-        Some(serde_json::json!({ "pid": pid })),
+        Some(json!({ "pid": pid })),
     );
 
     if success && !instance_id.is_empty() {
@@ -478,7 +492,7 @@ pub async fn handle_kill(
                 instance_id_audit.as_deref(),
                 if success { "SUCCESS" } else { "FAILURE" },
                 None,
-                Some(serde_json::json!({ "pid": pid })),
+                Some(json!({ "pid": pid })),
             );
             Json(ActionResponse {
                 success,
@@ -493,7 +507,7 @@ pub async fn handle_kill(
                 instance_id_audit.as_deref(),
                 "FAILURE",
                 Some(&err_msg),
-                Some(serde_json::json!({ "pid": pid })),
+                Some(json!({ "pid": pid })),
             );
             (
                 StatusCode::FORBIDDEN,
@@ -590,7 +604,7 @@ pub async fn handle_post_instance_config_raw(
         }
     };
 
-    let mut parsed_val = match serde_json::from_str::<serde_json::Value>(&payload.content) {
+    let mut parsed_val = match json_engine::from_str::<ConfigValue>(&payload.content) {
         Ok(val) => val,
         Err(e) => {
             return (
@@ -605,12 +619,11 @@ pub async fn handle_post_instance_config_raw(
     };
 
     // R6: Never write plaintext variables into config.json
-    if let Some(obj) = parsed_val.as_object_mut() {
+    if let ConfigValue::Object(ref mut obj) = parsed_val {
         obj.remove("variables");
     }
 
-    let sanitized_content =
-        serde_json::to_string_pretty(&parsed_val).unwrap_or_else(|_| payload.content.clone());
+    let sanitized_content = json_engine::to_string_pretty(&parsed_val);
 
     let res = tokio::task::spawn_blocking(move || {
         let instances_path = system::get_instances_path();
@@ -823,8 +836,7 @@ pub async fn handle_get_instance_env_example_raw(
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct CreateInstancePayload {
     pub package: String,
     pub id: String,
@@ -832,13 +844,32 @@ pub struct CreateInstancePayload {
     pub start: Option<bool>,
 }
 
-#[derive(Serialize)]
+impl FromJson for CreateInstancePayload {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(CreateInstancePayload {
+            package: val.get_or_default("package"),
+            id: val.get_or_default("id"),
+            version: val.get_as_opt("version")?,
+            start: val.get_as_opt("start")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct CreateInstanceResponse {
     pub success: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl ToJson for CreateInstanceResponse {
+    fn to_json(&self) -> ConfigValue {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("success".to_string(), self.success.to_json());
+        if let Some(ref v) = self.id { map.insert("id".to_string(), v.to_json()); }
+        if let Some(ref v) = self.error { map.insert("error".to_string(), v.to_json()); }
+        ConfigValue::Object(map)
+    }
 }
 
 pub async fn handle_create_instance(
@@ -908,7 +939,7 @@ pub async fn handle_create_instance(
                 Some(&instance_id),
                 "SUCCESS",
                 None,
-                Some(serde_json::json!({ "package": package, "version": version, "start": start })),
+                Some(json!({ "package": package, "version": version, "start": start })),
             );
             sync_instance_state(&state).await;
             Json(CreateInstanceResponse {
@@ -925,7 +956,7 @@ pub async fn handle_create_instance(
                 Some(&instance_id),
                 "FAILURE",
                 Some(&e),
-                Some(serde_json::json!({ "package": package, "version": version, "start": start })),
+                Some(json!({ "package": package, "version": version, "start": start })),
             );
             Json(CreateInstanceResponse {
                 success: false,
@@ -946,20 +977,28 @@ pub async fn handle_create_instance(
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct UpdatePreviewPayload {
     pub id: String,
     pub version: String,
 }
 
+impl FromJson for UpdatePreviewPayload {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(UpdatePreviewPayload {
+            id: val.get_or_default("id"),
+            version: val.get_or_default("version"),
+        })
+    }
+}
+
 pub async fn handle_update_preview(
     Json(payload): Json<UpdatePreviewPayload>,
-) -> (StatusCode, Json<serde_json::Value>) {
+) -> (StatusCode, Json<ConfigValue>) {
     if payload.id.is_empty() || payload.version.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
+            Json(json!({
                 "success": false,
                 "error": "Instance ID and version cannot be empty"
             })),
@@ -971,7 +1010,7 @@ pub async fn handle_update_preview(
         Err((status, err)) => {
             return (
                 status,
-                Json(serde_json::json!({
+                Json(json!({
                     "success": false,
                     "error": err
                 })),
@@ -986,18 +1025,18 @@ pub async fn handle_update_preview(
     match res {
         Ok(Ok(preview)) => (
             StatusCode::OK,
-            Json(serde_json::to_value(preview).unwrap_or(serde_json::json!({}))),
+            Json(preview.to_json()),
         ),
         Ok(Err(e)) => (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
+            Json(json!({
                 "success": false,
                 "error": e
             })),
         ),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
+            Json(json!({
                 "success": false,
                 "error": format!("Join error: {}", e)
             })),
@@ -1005,27 +1044,40 @@ pub async fn handle_update_preview(
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct ResolveVersionPayload {
-    #[serde(default)]
     pub id: Option<String>,
-    #[serde(default)]
     pub package: Option<String>,
-    #[serde(default)]
     pub version: Option<String>,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+impl FromJson for ResolveVersionPayload {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(ResolveVersionPayload {
+            id: val.get_as_opt("id")?,
+            package: val.get_as_opt("package")?,
+            version: val.get_as_opt("version")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ResolveVersionResponse {
     pub success: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub package: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl ToJson for ResolveVersionResponse {
+    fn to_json(&self) -> ConfigValue {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("success".to_string(), self.success.to_json());
+        if let Some(ref v) = self.version { map.insert("version".to_string(), v.to_json()); }
+        if let Some(ref v) = self.package { map.insert("package".to_string(), v.to_json()); }
+        if let Some(ref v) = self.error { map.insert("error".to_string(), v.to_json()); }
+        ConfigValue::Object(map)
+    }
 }
 
 pub async fn handle_resolve_version(
@@ -1103,20 +1155,36 @@ pub async fn handle_resolve_version(
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct UpdateInstancePayload {
     pub id: String,
     pub version: String,
-    #[serde(default)]
     pub variables: Option<std::collections::HashMap<String, String>>,
-    #[serde(default)]
     pub ports: Option<std::collections::HashMap<String, String>>,
 }
 
-#[derive(Deserialize, Debug, Default)]
+impl FromJson for UpdateInstancePayload {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(UpdateInstancePayload {
+            id: val.get_or_default("id"),
+            version: val.get_or_default("version"),
+            variables: val.get_as_opt("variables")?,
+            ports: val.get_as_opt("ports")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct UpdateQuery {
     pub stream: Option<bool>,
+}
+
+impl FromJson for UpdateQuery {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(UpdateQuery {
+            stream: val.get_as_opt("stream")?,
+        })
+    }
 }
 
 pub async fn handle_update_instance(
@@ -1234,7 +1302,7 @@ pub async fn handle_update_instance(
         let ev_tx = event_tx.clone();
 
         let _ = tx.send(
-            serde_json::json!({
+            json!({
                 "stage": "Starting",
                 "message": format!("Rolling update to v{}...", version),
                 "percent": 10
@@ -1253,7 +1321,7 @@ pub async fn handle_update_instance(
                         message: msg.to_string(),
                         percent: pct,
                     });
-                    let line = serde_json::json!({
+                    let line = json!({
                         "stage": stage,
                         "message": msg,
                         "percent": pct,
@@ -1301,9 +1369,9 @@ pub async fn handle_update_instance(
                         Some(&id_task),
                         "SUCCESS",
                         None,
-                        Some(serde_json::json!({ "version": ver_task })),
+                        Some(json!({ "version": ver_task })),
                     );
-                    let _ = tx.send(serde_json::json!({ "success": true }).to_string());
+                    let _ = tx.send(json!({ "success": true }).to_string());
                 }
                 Ok(Err(e)) => {
                     broadcast_event(
@@ -1321,9 +1389,9 @@ pub async fn handle_update_instance(
                         Some(&id_task),
                         "FAILURE",
                         Some(&e),
-                        Some(serde_json::json!({ "version": ver_task })),
+                        Some(json!({ "version": ver_task })),
                     );
-                    let _ = tx.send(serde_json::json!({ "success": false, "error": e }).to_string());
+                    let _ = tx.send(json!({ "success": false, "error": e }).to_string());
                 }
                 Err(e) => {
                     let err_msg = format!("Task execution error: {}", e);
@@ -1337,7 +1405,7 @@ pub async fn handle_update_instance(
                         },
                     );
                     let _ = tx.send(
-                        serde_json::json!({ "success": false, "error": err_msg }).to_string(),
+                        json!({ "success": false, "error": err_msg }).to_string(),
                     );
                 }
             }
@@ -1418,7 +1486,7 @@ pub async fn handle_update_instance(
                     Some(&id),
                     "SUCCESS",
                     None,
-                    Some(serde_json::json!({ "version": version })),
+                    Some(json!({ "version": version })),
                 );
                 Json(ActionResponse {
                     success: true,
@@ -1442,7 +1510,7 @@ pub async fn handle_update_instance(
                     Some(&id),
                     "FAILURE",
                     Some(&e),
-                    Some(serde_json::json!({ "version": version })),
+                    Some(json!({ "version": version })),
                 );
                 Json(ActionResponse {
                     success: false,
@@ -1474,10 +1542,17 @@ pub async fn handle_update_instance(
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct RemoveInstancePayload {
     pub id: String,
+}
+
+impl FromJson for RemoveInstancePayload {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(RemoveInstancePayload {
+            id: val.get_as("id")?,
+        })
+    }
 }
 
 pub async fn handle_remove_instance(
@@ -1553,10 +1628,17 @@ pub async fn handle_remove_instance(
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct InstanceActionPayload {
     pub id: String,
+}
+
+impl FromJson for InstanceActionPayload {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(InstanceActionPayload {
+            id: val.get_as("id")?,
+        })
+    }
 }
 
 async fn set_instance_enabled(
@@ -1632,21 +1714,36 @@ pub async fn handle_disable_instance(
     set_instance_enabled(state, &payload.id, false).await
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct RestartInstancePayload {
     pub id: String,
-    #[serde(default)]
     pub mode: Option<String>,
-    #[serde(default)]
     pub blue_green: Option<bool>,
-    #[serde(default)]
     pub hard: Option<bool>,
 }
 
-#[derive(Deserialize, Debug, Default)]
+impl FromJson for RestartInstancePayload {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(RestartInstancePayload {
+            id: val.get_as("id")?,
+            mode: val.get_as_opt("mode")?,
+            blue_green: val.get_flexible("blueGreen").or_else(|| val.get_flexible("blue_green")).and_then(|v| v.as_bool()),
+            hard: val.get_as_opt("hard")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct RestartQuery {
     pub stream: Option<bool>,
+}
+
+impl FromJson for RestartQuery {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(RestartQuery {
+            stream: val.get_as_opt("stream")?,
+        })
+    }
 }
 
 pub async fn handle_restart_instance(
@@ -1779,7 +1876,7 @@ pub async fn handle_restart_instance(
             let ev_tx = event_tx.clone();
 
             let _ = tx.send(
-                serde_json::json!({
+                json!({
                     "stage": "Starting",
                     "message": format!("Restarting '{}' (Zero-Downtime Blue-Green)...", id),
                     "percent": 10
@@ -1796,7 +1893,7 @@ pub async fn handle_restart_instance(
                             message: msg.to_string(),
                             percent: pct,
                         });
-                        let line = serde_json::json!({
+                        let line = json!({
                             "stage": stage,
                             "message": msg,
                             "percent": pct,
@@ -1860,17 +1957,17 @@ pub async fn handle_restart_instance(
                             Some(&id),
                             "SUCCESS",
                             None,
-                            Some(serde_json::json!({ "mode": "blue-green" })),
+                            Some(json!({ "mode": "blue-green" })),
                         );
                         let _ = tx.send(
-                            serde_json::json!({
+                            json!({
                                 "stage": "Completed",
                                 "message": "Restart completed successfully (Zero Downtime)".to_string(),
                                 "percent": 100
                             })
                             .to_string(),
                         );
-                        let _ = tx.send(serde_json::json!({ "success": true }).to_string());
+                        let _ = tx.send(json!({ "success": true }).to_string());
                     }
                     Ok(Err(e)) => {
                         broadcast_event(
@@ -1889,32 +1986,32 @@ pub async fn handle_restart_instance(
                             Some(&id),
                             "FAILURE",
                             Some(&e),
-                            Some(serde_json::json!({ "mode": "blue-green" })),
+                            Some(json!({ "mode": "blue-green" })),
                         );
                         let _ = tx.send(
-                            serde_json::json!({
+                            json!({
                                 "stage": "Failed",
                                 "message": format!("Restart failed: {}", e),
-                                "percent": serde_json::Value::Null
+                                "percent": ConfigValue::Null
                             })
                             .to_string(),
                         );
                         let _ = tx.send(
-                            serde_json::json!({ "success": false, "error": e }).to_string(),
+                            json!({ "success": false, "error": e }).to_string(),
                         );
                     }
                     Err(e) => {
                         let err_msg = format!("Task join error: {}", e);
                         let _ = tx.send(
-                            serde_json::json!({
+                            json!({
                                 "stage": "Failed",
                                 "message": err_msg.clone(),
-                                "percent": serde_json::Value::Null
+                                "percent": ConfigValue::Null
                             })
                             .to_string(),
                         );
                         let _ = tx.send(
-                            serde_json::json!({ "success": false, "error": err_msg }).to_string(),
+                            json!({ "success": false, "error": err_msg }).to_string(),
                         );
                     }
                 }
@@ -1977,7 +2074,7 @@ pub async fn handle_restart_instance(
                     Some(&id),
                     "SUCCESS",
                     None,
-                    Some(serde_json::json!({ "mode": "blue-green" })),
+                    Some(json!({ "mode": "blue-green" })),
                 );
                 Json(ActionResponse {
                     success: true,
@@ -2002,7 +2099,7 @@ pub async fn handle_restart_instance(
                     Some(&id),
                     "FAILURE",
                     Some(&e),
-                    Some(serde_json::json!({ "mode": "blue-green" })),
+                    Some(json!({ "mode": "blue-green" })),
                 );
                 Json(ActionResponse {
                     success: false,
@@ -2098,7 +2195,7 @@ pub async fn handle_restart_instance(
                     Some(&id),
                     "SUCCESS",
                     None,
-                    Some(serde_json::json!({ "mode": "in-place" })),
+                    Some(json!({ "mode": "in-place" })),
                 );
                 Json(ActionResponse {
                     success: true,
@@ -2133,18 +2230,34 @@ pub async fn handle_restart_instance(
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct ScaleInstancePayload {
     pub id: String,
     pub count: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
 }
 
-#[derive(Deserialize, Debug, Default)]
+impl FromJson for ScaleInstancePayload {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(ScaleInstancePayload {
+            id: val.get_as("id")?,
+            count: val.get_or_default("count"),
+            mode: val.get_as_opt("mode")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct ScaleQuery {
     pub stream: Option<bool>,
+}
+
+impl FromJson for ScaleQuery {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(ScaleQuery {
+            stream: val.get_as_opt("stream")?,
+        })
+    }
 }
 
 pub async fn handle_scale_instance(
@@ -2257,12 +2370,12 @@ pub async fn handle_scale_instance(
         let config_path = instances_path.join(&id_for_cfg).join("config.json");
         if config_path.exists() {
             if let Ok(content) = std::fs::read_to_string(&config_path) {
-                if let Ok(mut config_val) = serde_json::from_str::<serde_json::Value>(&content) {
-                    if let Some(obj) = config_val.as_object_mut() {
+                if let Ok(mut config_val) = json_engine::from_str::<ConfigValue>(&content) {
+                    if let ConfigValue::Object(ref mut obj) = config_val {
                         obj.remove("variables");
                         obj.insert(
                             "replicas".to_string(),
-                            serde_json::json!({
+                            json!({
                                 "count": count_for_cfg,
                                 "mode": mode_for_cfg,
                                 "portStep": port_step,
@@ -2270,7 +2383,7 @@ pub async fn handle_scale_instance(
                         );
                         let _ = std::fs::write(
                             &config_path,
-                            serde_json::to_string_pretty(&config_val).unwrap_or_default(),
+                            json_engine::to_string_pretty(&config_val),
                         );
                     }
                 }
@@ -2292,17 +2405,17 @@ pub async fn handle_scale_instance(
             Some(&id),
             "SUCCESS",
             None,
-            Some(serde_json::json!({ "count": payload.count, "mode": mode, "state": "stopped" })),
+            Some(json!({ "count": payload.count, "mode": mode, "state": "stopped" })),
         );
         sync_instance_state(&state).await;
         if query.stream.unwrap_or(false) {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-            let line1 = serde_json::json!({
+            let line1 = json!({
                 "stage": "Completed",
                 "message": format!("Scaled stopped instance '{}' to {} replicas (mode: {})", id, payload.count, mode),
                 "percent": 100
             }).to_string();
-            let line2 = serde_json::json!({ "success": true }).to_string();
+            let line2 = json!({ "success": true }).to_string();
             let _ = tx.send(line1);
             let _ = tx.send(line2);
             return Response::ndjson_lines(rx);
@@ -2354,7 +2467,7 @@ pub async fn handle_scale_instance(
         let ev_tx = event_tx.clone();
 
         let _ = tx.send(
-            serde_json::json!({
+            json!({
                 "stage": "Starting",
                 "message": format!("Scaling '{}' to {} replicas (mode: {})...", id, target_count, mode_task),
                 "percent": 10
@@ -2371,7 +2484,7 @@ pub async fn handle_scale_instance(
                         message: msg.to_string(),
                         percent: pct,
                     });
-                    let line = serde_json::json!({
+                    let line = json!({
                         "stage": stage,
                         "message": msg,
                         "percent": pct,
@@ -2429,17 +2542,17 @@ pub async fn handle_scale_instance(
                         Some(&id),
                         "SUCCESS",
                         None,
-                        Some(serde_json::json!({ "count": target_count, "mode": mode_task, "state": "running" })),
+                        Some(json!({ "count": target_count, "mode": mode_task, "state": "running" })),
                     );
                     let _ = tx.send(
-                        serde_json::json!({
+                        json!({
                             "stage": "Completed",
                             "message": format!("Scaled to {} replicas successfully (Zero Downtime)", target_count),
                             "percent": 100
                         })
                         .to_string(),
                     );
-                    let _ = tx.send(serde_json::json!({ "success": true }).to_string());
+                    let _ = tx.send(json!({ "success": true }).to_string());
                 }
                 Ok(Err(e)) => {
                     broadcast_event(
@@ -2459,17 +2572,17 @@ pub async fn handle_scale_instance(
                         Some(&id),
                         "FAILED",
                         Some(&e),
-                        Some(serde_json::json!({ "count": target_count, "mode": mode_task })),
+                        Some(json!({ "count": target_count, "mode": mode_task })),
                     );
                     let _ = tx.send(
-                        serde_json::json!({
+                        json!({
                             "stage": "Failed",
                             "message": format!("Scale failed: {}", e),
-                            "percent": serde_json::Value::Null
+                            "percent": ConfigValue::Null
                         })
                         .to_string(),
                     );
-                    let _ = tx.send(serde_json::json!({ "success": false, "error": e }).to_string());
+                    let _ = tx.send(json!({ "success": false, "error": e }).to_string());
                 }
                 Err(e) => {
                     broadcast_event(
@@ -2485,15 +2598,15 @@ pub async fn handle_scale_instance(
                     sync_instance_state(&state_task).await;
                     let err_msg = format!("Scale task join error: {}", e);
                     let _ = tx.send(
-                        serde_json::json!({
+                        json!({
                             "stage": "Failed",
                             "message": err_msg.clone(),
-                            "percent": serde_json::Value::Null
+                            "percent": ConfigValue::Null
                         })
                         .to_string(),
                     );
                     let _ = tx.send(
-                        serde_json::json!({ "success": false, "error": err_msg }).to_string(),
+                        json!({ "success": false, "error": err_msg }).to_string(),
                     );
                 }
             }
@@ -2551,7 +2664,7 @@ pub async fn handle_scale_instance(
                     Some(&id),
                     "SUCCESS",
                     None,
-                    Some(serde_json::json!({ "count": payload.count, "mode": mode, "state": "running" })),
+                    Some(json!({ "count": payload.count, "mode": mode, "state": "running" })),
                 );
                 Json(ActionResponse {
                     success: true,
@@ -2577,7 +2690,7 @@ pub async fn handle_scale_instance(
                     Some(&id),
                     "FAILED",
                     Some(&e),
-                    Some(serde_json::json!({ "count": payload.count, "mode": mode })),
+                    Some(json!({ "count": payload.count, "mode": mode })),
                 );
                 Json(ActionResponse {
                     success: false,
@@ -2607,23 +2720,38 @@ pub async fn handle_scale_instance(
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct InstanceLogsPayload {
     pub id: String,
     pub limit: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub replica: Option<usize>,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+impl FromJson for InstanceLogsPayload {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(InstanceLogsPayload {
+            id: val.get_as("id")?,
+            limit: val.get_as_opt("limit")?,
+            replica: val.get_as_opt("replica")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ActionResponseWithLogs {
     pub success: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub logs: Option<Vec<String>>,
+}
+
+impl ToJson for ActionResponseWithLogs {
+    fn to_json(&self) -> ConfigValue {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("success".to_string(), self.success.to_json());
+        if let Some(ref v) = self.error { map.insert("error".to_string(), v.to_json()); }
+        if let Some(ref v) = self.logs { map.insert("logs".to_string(), v.to_json()); }
+        ConfigValue::Object(map)
+    }
 }
 
 pub async fn handle_instance_logs(
@@ -2686,9 +2814,19 @@ pub async fn handle_instance_logs(
     }
 }
 
-#[derive(Deserialize)]
-pub struct LogsStreamQuery {
+pub struct LogsStreamQuery
+{
     pub replica: Option<usize>,
+}
+
+impl FromJson for LogsStreamQuery
+{
+    fn from_json( value: &ConfigValue ) -> Result<Self, String>
+    {
+        Ok( Self {
+            replica: value.get_as_opt( "replica" )?,
+        } )
+    }
 }
 
 pub async fn handle_instance_logs_stream(
@@ -2700,7 +2838,7 @@ pub async fn handle_instance_logs_stream(
         Err((status, err)) => {
             return (
                 status,
-                Json(serde_json::json!({ "success": false, "error": err })),
+                Json(json!({ "success": false, "error": err })),
             )
                 .into_response();
         }
@@ -2714,25 +2852,40 @@ pub async fn handle_instance_logs_stream(
         .into_response()
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct BackupPayload {
     pub id: String,
-    #[serde(alias = "output_path")]
     pub output_path: Option<String>,
     pub passphrase: Option<String>,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+impl FromJson for BackupPayload {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(BackupPayload {
+            id: val.get_as("id")?,
+            output_path: val.get_flexible("outputPath").or_else(|| val.get_flexible("output_path")).and_then(|v| v.as_str().map(|s| s.to_string())),
+            passphrase: val.get_as_opt("passphrase")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct BackupResponse {
     pub success: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub secrets_omitted: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl ToJson for BackupResponse {
+    fn to_json(&self) -> ConfigValue {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("success".to_string(), self.success.to_json());
+        if let Some(ref v) = self.path { map.insert("path".to_string(), v.to_json()); }
+        if let Some(ref v) = self.secrets_omitted { map.insert("secretsOmitted".to_string(), v.to_json()); }
+        if let Some(ref v) = self.error { map.insert("error".to_string(), v.to_json()); }
+        ConfigValue::Object(map)
+    }
 }
 
 pub async fn handle_instance_backup(
@@ -2747,7 +2900,7 @@ pub async fn handle_instance_backup(
                     Some(payload.id.trim()),
                     "FAILURE",
                     Some(&err),
-                    Some(serde_json::json!({ "outputPath": out_p })),
+                    Some(json!({ "outputPath": out_p })),
                 );
                 return (
                     StatusCode::BAD_REQUEST,
@@ -2800,7 +2953,7 @@ pub async fn handle_instance_backup(
                 Some(&id),
                 "SUCCESS",
                 None,
-                Some(serde_json::json!({ "path": path_str, "secretsOmitted": created.secrets_omitted })),
+                Some(json!({ "path": path_str, "secretsOmitted": created.secrets_omitted })),
             );
             Json(BackupResponse {
                 success: true,
@@ -2843,22 +2996,36 @@ pub async fn handle_instance_backup(
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct RestorePayload {
-    #[serde(alias = "backup_path")]
     pub backup_path: String,
     pub passphrase: Option<String>,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+impl FromJson for RestorePayload {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(RestorePayload {
+            backup_path: val.get_flexible("backupPath").or_else(|| val.get_flexible("backup_path")).and_then(|v| v.as_str().map(|s| s.to_string())).unwrap_or_default(),
+            passphrase: val.get_as_opt("passphrase")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct RestoreResponse {
     pub success: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl ToJson for RestoreResponse {
+    fn to_json(&self) -> ConfigValue {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("success".to_string(), self.success.to_json());
+        if let Some(ref v) = self.instance_id { map.insert("instanceId".to_string(), v.to_json()); }
+        if let Some(ref v) = self.error { map.insert("error".to_string(), v.to_json()); }
+        ConfigValue::Object(map)
+    }
 }
 
 pub async fn handle_instance_restore(
@@ -2883,7 +3050,7 @@ pub async fn handle_instance_restore(
             None,
             "FAILURE",
             Some(&err),
-            Some(serde_json::json!({ "backupPath": payload.backup_path })),
+            Some(json!({ "backupPath": payload.backup_path })),
         );
         return (
             StatusCode::BAD_REQUEST,
@@ -2912,7 +3079,7 @@ pub async fn handle_instance_restore(
                 Some(&id),
                 "SUCCESS",
                 None,
-                Some(serde_json::json!({ "backupPath": b_path })),
+                Some(json!({ "backupPath": b_path })),
             );
             Json(RestoreResponse {
                 success: true,
@@ -2928,7 +3095,7 @@ pub async fn handle_instance_restore(
                 None,
                 "FAILURE",
                 Some(&e),
-                Some(serde_json::json!({ "backupPath": b_path })),
+                Some(json!({ "backupPath": b_path })),
             );
             (
                 StatusCode::BAD_REQUEST,
@@ -2952,14 +3119,24 @@ pub async fn handle_instance_restore(
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct ListBackupsResponse
 {
     pub success: bool,
     pub backups: Vec<system::BackupArchiveInfo>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl ToJson for ListBackupsResponse
+{
+    fn to_json(&self) -> ConfigValue
+    {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("success".to_string(), self.success.to_json());
+        map.insert("backups".to_string(), self.backups.to_json());
+        if let Some(ref v) = self.error { map.insert("error".to_string(), v.to_json()); }
+        ConfigValue::Object(map)
+    }
 }
 
 pub async fn handle_list_backups() -> Response

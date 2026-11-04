@@ -7,6 +7,4 @@ edition = "2024"
 webergency-stack-core = { workspace = true }
 aether-common = { workspace = true }
 tokio = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
 mimalloc = { version = "0.1", default-features = false }

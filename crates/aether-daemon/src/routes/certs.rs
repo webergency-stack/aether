@@ -1,22 +1,40 @@
 #![allow(unused_parens)]
 
-use serde::Deserialize;
+use webergency_stack_core::config::{ConfigValue, FromJson};
 use aether_common::system;
 use crate::state::ActionResponse;
 use crate::web::{IntoResponse, Json, Response, StatusCode};
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct CertInstancePayload
 {
     pub id: String,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+impl FromJson for CertInstancePayload
+{
+    fn from_json( val: &ConfigValue ) -> Result<Self, String>
+    {
+        Ok( CertInstancePayload {
+            id: val.get_as( "id" )?,
+        } )
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ClearCertPayload
 {
     pub name: String,
+}
+
+impl FromJson for ClearCertPayload
+{
+    fn from_json( val: &ConfigValue ) -> Result<Self, String>
+    {
+        Ok( ClearCertPayload {
+            name: val.get_as( "name" )?,
+        } )
+    }
 }
 
 pub async fn handle_generate_certs(

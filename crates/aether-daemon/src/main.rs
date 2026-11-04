@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+use webergency_stack_core::config::ToJson;
 use aether_common::system::System;
 use crate::web::routing::{get, post};
 use crate::web::{middleware, Any, CorsLayer, Router, ServeDir};
@@ -121,72 +122,72 @@ async fn async_main() {
         .map(|o| o.status.success())
         .unwrap_or(false);
 
-    let mut init_snapshot = serde_json::Map::new();
+    let mut init_snapshot = std::collections::BTreeMap::new();
     init_snapshot.insert(
         "hostname".into(),
-        serde_json::Value::String(hostname.clone()),
+        webergency_stack_core::config::ConfigValue::String(hostname.clone()),
     );
-    init_snapshot.insert("osName".into(), serde_json::Value::String(os_name.clone()));
+    init_snapshot.insert("osName".into(), webergency_stack_core::config::ConfigValue::String(os_name.clone()));
     init_snapshot.insert(
         "osVersion".into(),
-        serde_json::Value::String(os_version.clone()),
+        webergency_stack_core::config::ConfigValue::String(os_version.clone()),
     );
-    init_snapshot.insert("hasPodman".into(), serde_json::Value::Bool(has_podman));
-    init_snapshot.insert("hasDocker".into(), serde_json::Value::Bool(has_docker));
+    init_snapshot.insert("hasPodman".into(), webergency_stack_core::config::ConfigValue::Bool(has_podman));
+    init_snapshot.insert("hasDocker".into(), webergency_stack_core::config::ConfigValue::Bool(has_docker));
     init_snapshot.insert(
         "configuredRuntime".into(),
-        serde_json::to_value(&daemon_config.runtime).unwrap_or_default(),
+        daemon_config.runtime.to_json(),
     );
     init_snapshot.insert(
         "apiBind".into(),
-        serde_json::to_value(&daemon_config.api_bind).unwrap_or_default(),
+        daemon_config.api_bind.to_json(),
     );
     init_snapshot.insert(
         "instancesPath".into(),
-        serde_json::to_value(&daemon_config.instances_path).unwrap_or_default(),
+        daemon_config.instances_path.to_json(),
     );
     init_snapshot.insert(
         "cpuLimit".into(),
-        serde_json::to_value(&daemon_config.cpu_limit).unwrap_or_default(),
+        daemon_config.cpu_limit.to_json(),
     );
     init_snapshot.insert(
         "memoryLimit".into(),
-        serde_json::to_value(&daemon_config.memory_limit).unwrap_or_default(),
+        daemon_config.memory_limit.to_json(),
     );
     init_snapshot.insert(
         "npm".into(),
-        serde_json::to_value(&daemon_config.npm).unwrap_or_default(),
+        daemon_config.npm.to_json(),
     );
-    init_snapshot.insert("cpuPercentages".into(), serde_json::Value::Array(vec![]));
+    init_snapshot.insert("cpuPercentages".into(), webergency_stack_core::config::ConfigValue::Array(vec![]));
     init_snapshot.insert(
         "memoryStats".into(),
-        serde_json::to_value(&system::MemoryStats {
+        system::MemoryStats {
             total: 0,
             free: 0,
             used: 0,
             active: 0,
             reclaimable: 0,
             percentage: 0.0,
-        })
-        .unwrap_or_default(),
+        }
+        .to_json(),
     );
-    init_snapshot.insert("processes".into(), serde_json::Value::Array(vec![]));
-    init_snapshot.insert("instances".into(), serde_json::Value::Array(vec![]));
-    init_snapshot.insert("services".into(), serde_json::Value::Array(vec![]));
-    init_snapshot.insert("disks".into(), serde_json::Value::Array(vec![]));
-    init_snapshot.insert("loadAverage".into(), serde_json::Value::Array(vec![]));
-    init_snapshot.insert("startedAt".into(), serde_json::Value::Null);
-    init_snapshot.insert("packages".into(), serde_json::Value::Array(vec![]));
+    init_snapshot.insert("processes".into(), webergency_stack_core::config::ConfigValue::Array(vec![]));
+    init_snapshot.insert("instances".into(), webergency_stack_core::config::ConfigValue::Array(vec![]));
+    init_snapshot.insert("services".into(), webergency_stack_core::config::ConfigValue::Array(vec![]));
+    init_snapshot.insert("disks".into(), webergency_stack_core::config::ConfigValue::Array(vec![]));
+    init_snapshot.insert("loadAverage".into(), webergency_stack_core::config::ConfigValue::Array(vec![]));
+    init_snapshot.insert("startedAt".into(), webergency_stack_core::config::ConfigValue::Null);
+    init_snapshot.insert("packages".into(), webergency_stack_core::config::ConfigValue::Array(vec![]));
     init_snapshot.insert(
         "selectedConnections".into(),
-        serde_json::Value::Array(vec![]),
+        webergency_stack_core::config::ConfigValue::Array(vec![]),
     );
-    init_snapshot.insert("instanceLogLines".into(), serde_json::Value::Array(vec![]));
-    init_snapshot.insert("aetherLogLines".into(), serde_json::Value::Array(vec![]));
-    init_snapshot.insert("instanceHistory".into(), serde_json::Value::Array(vec![]));
+    init_snapshot.insert("instanceLogLines".into(), webergency_stack_core::config::ConfigValue::Array(vec![]));
+    init_snapshot.insert("aetherLogLines".into(), webergency_stack_core::config::ConfigValue::Array(vec![]));
+    init_snapshot.insert("instanceHistory".into(), webergency_stack_core::config::ConfigValue::Array(vec![]));
     init_snapshot.insert(
         "instanceNetworkHistory".into(),
-        serde_json::Value::Array(vec![]),
+        webergency_stack_core::config::ConfigValue::Array(vec![]),
     );
 
     let (event_tx, _) = tokio::sync::broadcast::channel(1024);
@@ -396,7 +397,7 @@ mod tests {
             uptime: None,
         };
 
-        let json = serde_json::to_string(&event).expect("serialize event");
+        let json = webergency_stack_core::config::json::to_string(&event);
         assert!(json.contains("\"type\":\"InstanceStatusChanged\""));
         assert!(json.contains("\"id\":\"app-test\""));
         assert!(json.contains("\"status\":\"RUNNING\""));
@@ -404,7 +405,7 @@ mod tests {
         assert!(json.contains("\"startedAt\":\"2026-09-04T11:25:11Z\""));
         assert!(!json.contains("\"uptime\""));
 
-        let deserialized: DaemonEvent = serde_json::from_str(&json).expect("deserialize event");
+        let deserialized: DaemonEvent = webergency_stack_core::config::json::from_str(&json).expect("deserialize event");
         match deserialized {
             DaemonEvent::InstanceStatusChanged {
                 id,
@@ -456,7 +457,7 @@ mod tests {
             Some("inst-xyz"),
             "SUCCESS",
             None,
-            Some(serde_json::json!({"foo": "bar"})),
+            Some(webergency_stack_core::json!({"foo": "bar"})),
         );
 
         let logs = system::audit::read_audit_logs(10);
@@ -479,15 +480,15 @@ mod tests {
                 .as_nanos(),
             seq
         ));
-        let mut snapshot = serde_json::Map::new();
-        snapshot.insert("instances".into(), serde_json::json!([]));
+        let mut snapshot = std::collections::BTreeMap::new();
+        snapshot.insert("instances".into(), webergency_stack_core::json!([]));
         snapshot.insert(
             "npm".into(),
-            serde_json::json!({"registries":[{"token":"secret-token"}]}),
+            webergency_stack_core::json!({"registries":[{"token":"secret-token"}]}),
         );
         snapshot.insert(
             "env".into(),
-            serde_json::json!({"DB_PASSWORD":"secret-env"}),
+            webergency_stack_core::json!({"DB_PASSWORD":"secret-env"}),
         );
         let (event_tx, _) = tokio::sync::broadcast::channel(8);
         Arc::new(RwLock::new(DaemonState {

@@ -3,8 +3,7 @@
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::future::Future;
-use serde::de::DeserializeOwned;
-use serde::Serialize;
+use webergency_stack_core::config::{json, FromJson, ToJson};
 use crate::web::request::Request;
 use crate::web::response::{Response, ResponseBody, IntoResponse};
 use crate::web::status::StatusCode;
@@ -40,54 +39,36 @@ impl<T> DerefMut for Json<T>
     }
 }
 
-impl<T: Serialize + Send> IntoResponse for Json<T>
+impl<T: ToJson + Send> IntoResponse for Json<T>
 {
     fn into_response( self ) -> Response
     {
-        match serde_json::to_vec( &self.0 )
-        {
-            Ok( bytes ) =>
-            {
-                let mut headers = HeaderMap::new();
-                headers.insert( header::CONTENT_TYPE, "application/json" );
+        let bytes = json::to_vec( &self.0 );
+        let mut headers = HeaderMap::new();
+        headers.insert( header::CONTENT_TYPE, "application/json" );
 
-                Response {
-                    status: StatusCode::OK,
-                    headers,
-                    body: ResponseBody::Bytes( bytes ),
-                }
-            }
-            Err( e ) =>
-            {
-                let mut headers = HeaderMap::new();
-                headers.insert( header::CONTENT_TYPE, "application/json" );
-
-                Response {
-                    status: StatusCode::INTERNAL_SERVER_ERROR,
-                    headers,
-                    body: ResponseBody::Bytes(
-                        format!( "{{\"error\":\"JSON serialization error: {}\"}}", e ).into_bytes(),
-                    ),
-                }
-            }
+        Response {
+            status: StatusCode::OK,
+            headers,
+            body: ResponseBody::Bytes( bytes ),
         }
     }
 }
 
-impl<S: Sync, T: DeserializeOwned> FromRequest<S> for Json<T>
+impl<S: Sync, T: FromJson> FromRequest<S> for Json<T>
 {
     async fn from_request( req: &mut Request, _state: &S ) -> Result<Self, Response>
     {
         if( req.body.is_empty() )
         {
             // Try parsing "{}" or fail
-            if let Ok( val ) = serde_json::from_str( "{}" )
+            if let Ok( val ) = json::from_str( "{}" )
             {
                 return Ok( Json( val ) );
             }
         }
 
-        match serde_json::from_slice( &req.body )
+        match json::from_slice( &req.body )
         {
             Ok( val ) => Ok( Json( val ) ),
             Err( e ) =>
@@ -172,7 +153,7 @@ impl<T> DerefMut for Query<T>
     }
 }
 
-impl<S: Sync, T: DeserializeOwned> FromRequest<S> for Query<T>
+impl<S: Sync, T: FromJson> FromRequest<S> for Query<T>
 {
     async fn from_request( req: &mut Request, _state: &S ) -> Result<Self, Response>
     {

@@ -1,7 +1,8 @@
 #![allow(unused_parens)]
 
 use std::sync::{Arc, RwLock};
-use serde::Deserialize;
+use webergency_stack_core::config::{ConfigValue, FromJson};
+use webergency_stack_core::json;
 use aether_common::system;
 use crate::auth::{
     extract_client_ip, is_tls_request, presented_token, session_cookie, session_cookie_header,
@@ -9,11 +10,22 @@ use crate::auth::{
 use crate::state::{DaemonState, read_state};
 use crate::web::{HeaderMap, IntoResponse, Json, Request, Response, State, StatusCode, header};
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone)]
 pub struct SignInBody
 {
     pub name: String,
     pub password: String,
+}
+
+impl FromJson for SignInBody
+{
+    fn from_json( val: &ConfigValue ) -> Result<Self, String>
+    {
+        Ok( SignInBody {
+            name: val.get_as( "name" )?,
+            password: val.get_as( "password" )?,
+        } )
+    }
 }
 
 pub async fn handle_sign_in(
@@ -38,7 +50,7 @@ pub async fn handle_sign_in(
     {
         return (
             StatusCode::TOO_MANY_REQUESTS,
-            Json( serde_json::json!( {
+            Json( json!( {
                 "success": false,
                 "error": "Too many failed sign-in attempts. Please try again later."
             } ) ),
@@ -53,7 +65,7 @@ pub async fn handle_sign_in(
         {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json( serde_json::json!( { "success": false, "error": "Service busy" } ) ),
+                Json( json!( { "success": false, "error": "Service busy" } ) ),
             )
                 .into_response();
         }
@@ -88,7 +100,7 @@ pub async fn handle_sign_in(
                     header::SET_COOKIE,
                     session_cookie_header( &id, false, secure ),
                 )],
-                Json( serde_json::json!( { "success": true, "role": role } ) ),
+                Json( json!( { "success": true, "role": role } ) ),
             )
                 .into_response()
         }
@@ -97,7 +109,7 @@ pub async fn handle_sign_in(
             limiter.record_failure( &client_ip, now_secs );
             (
                 StatusCode::UNAUTHORIZED,
-                Json( serde_json::json!( { "success": false, "error": "invalid credentials" } ) ),
+                Json( json!( { "success": false, "error": "invalid credentials" } ) ),
             )
                 .into_response()
         }
@@ -122,17 +134,29 @@ pub async fn handle_sign_out(
             header::SET_COOKIE,
             session_cookie_header( "", true, secure ),
         )],
-        Json( serde_json::json!( { "success": true } ) ),
+        Json( json!( { "success": true } ) ),
     )
         .into_response()
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone)]
 pub struct CreateUserBody
 {
     pub name: String,
     pub password: String,
     pub role: system::Role,
+}
+
+impl FromJson for CreateUserBody
+{
+    fn from_json( val: &ConfigValue ) -> Result<Self, String>
+    {
+        Ok( CreateUserBody {
+            name: val.get_as( "name" )?,
+            password: val.get_as( "password" )?,
+            role: val.get_as( "role" )?,
+        } )
+    }
 }
 
 pub async fn handle_create_user(
@@ -153,25 +177,36 @@ pub async fn handle_create_user(
 
     match res
     {
-        Ok( Ok( () ) ) => Json( serde_json::json!( { "success": true } ) ).into_response(),
+        Ok( Ok( () ) ) => Json( json!( { "success": true } ) ).into_response(),
         Ok( Err( err ) ) => (
             StatusCode::BAD_REQUEST,
-            Json( serde_json::json!( { "success": false, "error": err } ) ),
+            Json( json!( { "success": false, "error": err } ) ),
         )
             .into_response(),
         Err( err ) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json( serde_json::json!( { "success": false, "error": err.to_string() } ) ),
+            Json( json!( { "success": false, "error": err.to_string() } ) ),
         )
             .into_response(),
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone)]
 pub struct SetRoleBody
 {
     pub name: String,
     pub role: system::Role,
+}
+
+impl FromJson for SetRoleBody
+{
+    fn from_json( val: &ConfigValue ) -> Result<Self, String>
+    {
+        Ok( SetRoleBody {
+            name: val.get_as( "name" )?,
+            role: val.get_as( "role" )?,
+        } )
+    }
 }
 
 pub async fn handle_set_role(
@@ -184,24 +219,34 @@ pub async fn handle_set_role(
 
     match res
     {
-        Ok( Ok( () ) ) => Json( serde_json::json!( { "success": true } ) ).into_response(),
+        Ok( Ok( () ) ) => Json( json!( { "success": true } ) ).into_response(),
         Ok( Err( err ) ) => (
             StatusCode::BAD_REQUEST,
-            Json( serde_json::json!( { "success": false, "error": err } ) ),
+            Json( json!( { "success": false, "error": err } ) ),
         )
             .into_response(),
         Err( err ) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json( serde_json::json!( { "success": false, "error": err.to_string() } ) ),
+            Json( json!( { "success": false, "error": err.to_string() } ) ),
         )
             .into_response(),
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RemoveUserBody
 {
     pub name: String,
+}
+
+impl FromJson for RemoveUserBody
+{
+    fn from_json( val: &ConfigValue ) -> Result<Self, String>
+    {
+        Ok( RemoveUserBody {
+            name: val.get_as( "name" )?,
+        } )
+    }
 }
 
 pub async fn handle_remove_user(
@@ -214,15 +259,15 @@ pub async fn handle_remove_user(
 
     match res
     {
-        Ok( Ok( () ) ) => Json( serde_json::json!( { "success": true } ) ).into_response(),
+        Ok( Ok( () ) ) => Json( json!( { "success": true } ) ).into_response(),
         Ok( Err( err ) ) => (
             StatusCode::BAD_REQUEST,
-            Json( serde_json::json!( { "success": false, "error": err } ) ),
+            Json( json!( { "success": false, "error": err } ) ),
         )
             .into_response(),
         Err( err ) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json( serde_json::json!( { "success": false, "error": err.to_string() } ) ),
+            Json( json!( { "success": false, "error": err.to_string() } ) ),
         )
             .into_response(),
     }

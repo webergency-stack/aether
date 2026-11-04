@@ -5,7 +5,9 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use aether_common::system::System;
 use aether_common::{npm, system};
-use serde::{Deserialize, Serialize};
+use webergency_stack_core::config::{ConfigValue, FromJson, ToJson};
+use webergency_stack_core::config::json as json_engine;
+use webergency_stack_core::json;
 use crate::web::{
     header, IntoResponse, Json, Query, Request, Response, State, StatusCode,
 };
@@ -13,18 +15,25 @@ use crate::auth::Caller;
 use crate::procfs::validate_allowed_service;
 use crate::state::{ActionResponse, DaemonEvent, DaemonState, UsageSample, broadcast_event, read_state};
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Default)]
 pub struct StateQuery {
-    #[serde(rename = "viewMode")]
     pub view_mode: Option<String>,
-    #[serde(rename = "selectedInstance")]
     pub selected_instance: Option<String>,
-    #[serde(rename = "selectedPid")]
     pub selected_pid: Option<u32>,
-    #[serde(rename = "selectedService")]
     pub selected_service: Option<String>,
-    #[serde(rename = "logLinesCount")]
     pub log_lines_count: Option<usize>,
+}
+
+impl FromJson for StateQuery {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(StateQuery {
+            view_mode: val.get_flexible("viewMode").or_else(|| val.get_flexible("view_mode")).and_then(|v| v.as_str().map(|s| s.to_string())),
+            selected_instance: val.get_flexible("selectedInstance").or_else(|| val.get_flexible("selected_instance")).and_then(|v| v.as_str().map(|s| s.to_string())),
+            selected_pid: val.get_flexible("selectedPid").or_else(|| val.get_flexible("selected_pid")).and_then(|v| v.as_u64()).map(|n| n as u32),
+            selected_service: val.get_flexible("selectedService").or_else(|| val.get_flexible("selected_service")).and_then(|v| v.as_str().map(|s| s.to_string())),
+            log_lines_count: val.get_flexible("logLinesCount").or_else(|| val.get_flexible("log_lines_count")).and_then(|v| v.as_usize()),
+        })
+    }
 }
 
 pub(crate) fn matches_replica_filter(line: &str, replica_idx: usize) -> bool {
@@ -146,7 +155,7 @@ pub(crate) async fn create_log_stream_filtered(
                                 continue;
                             }
                         }
-                        let data = serde_json::json!({ "line": line }).to_string();
+                        let data = json!({ "line": line }).to_string();
                         if tx.send(format!("data: {}\n\n", data).into_bytes()).await.is_err() {
                             return;
                         }
@@ -195,7 +204,7 @@ pub(crate) async fn create_log_stream_filtered(
                                                         continue;
                                                     }
                                                 }
-                                                let data = serde_json::json!({ "line": line }).to_string();
+                                                let data = json!({ "line": line }).to_string();
                                                 if tx.send(format!("data: {}\n\n", data).into_bytes()).await.is_err() {
                                                     return;
                                                 }
@@ -266,7 +275,7 @@ pub async fn handle_events_sse(
     let (tx, rx_mpsc) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
 
     tokio::spawn(async move {
-        let init_json = serde_json::to_string(&init_event).unwrap_or_default();
+        let init_json = json_engine::to_string(&init_event);
         if tx.send(format!("data: {}\n\n", init_json).into_bytes()).await.is_err() {
             return;
         }
@@ -284,7 +293,7 @@ pub async fn handle_events_sse(
                 msg = rx.recv() => {
                     match msg {
                         Ok(event) => {
-                            let json = serde_json::to_string(&event).unwrap_or_default();
+                            let json = json_engine::to_string(&event);
                             if tx.send(format!("data: {}\n\n", json).into_bytes()).await.is_err() {
                                 break;
                             }
@@ -304,7 +313,7 @@ pub async fn handle_state(
     State(state): State<Arc<RwLock<DaemonState>>>,
     Query(params): Query<StateQuery>,
     req: Request,
-) -> Json<serde_json::Value> {
+) -> Json<ConfigValue> {
     let is_readonly = req
         .extensions()
         .get::<Caller>()
@@ -430,7 +439,7 @@ pub async fn handle_state(
     let mut response = (*snapshot).clone();
 
     if view_mode != "processes" {
-        response.insert("processes".into(), serde_json::Value::Array(vec![]));
+        response.insert("processes".into(), ConfigValue::Array(vec![]));
     } else {
         let is_empty = response
             .get("processes")
@@ -447,36 +456,36 @@ pub async fn handle_state(
             .unwrap_or_default();
             response.insert(
                 "processes".into(),
-                serde_json::to_value(&procs).unwrap_or_default(),
+                procs.to_json(),
             );
         }
     }
     if view_mode != "services" {
-        response.insert("services".into(), serde_json::Value::Array(vec![]));
+        response.insert("services".into(), ConfigValue::Array(vec![]));
     }
 
     response.insert(
         "selectedConnections".into(),
-        serde_json::to_value(&selected_connections).unwrap_or_default(),
+        selected_connections.to_json(),
     );
     response.insert(
         "instanceLogLines".into(),
-        serde_json::to_value(&instance_log_lines).unwrap_or_default(),
+        instance_log_lines.to_json(),
     );
     response.insert(
         "aetherLogLines".into(),
-        serde_json::to_value(&aether_log_lines).unwrap_or_default(),
+        aether_log_lines.to_json(),
     );
     response.insert(
         "instanceHistory".into(),
-        serde_json::to_value(&instance_history).unwrap_or_default(),
+        instance_history.to_json(),
     );
     response.insert(
         "instanceNetworkHistory".into(),
-        serde_json::to_value(&instance_network_history).unwrap_or_default(),
+        instance_network_history.to_json(),
     );
 
-    let mut value = serde_json::Value::Object(response);
+    let mut value = ConfigValue::Object(response);
     // Pre-serialization redaction for Readonly principals (R8)
     if is_readonly {
         system::redact_secrets(&mut value);
@@ -534,9 +543,16 @@ pub async fn handle_install_container_tool() -> Json<ActionResponse> {
     }
 }
 
-#[derive(Deserialize)]
 pub struct ConfigRuntimePayload {
     pub runtime: String,
+}
+
+impl FromJson for ConfigRuntimePayload {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(ConfigRuntimePayload {
+            runtime: val.get_as("runtime")?,
+        })
+    }
 }
 
 pub async fn handle_configure_runtime(
@@ -563,14 +579,25 @@ pub async fn handle_configure_runtime(
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct SaveConfigPayload {
     pub runtime: String,
     pub api_bind: String,
     pub instances_path: String,
     pub cpu_limit: Option<f64>,
     pub memory_limit: Option<String>,
+}
+
+impl FromJson for SaveConfigPayload {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(SaveConfigPayload {
+            runtime: val.get_or_default("runtime"),
+            api_bind: val.get_flexible("apiBind").or_else(|| val.get_flexible("api_bind")).and_then(|v| v.as_str().map(|s| s.to_string())).unwrap_or_default(),
+            instances_path: val.get_flexible("instancesPath").or_else(|| val.get_flexible("instances_path")).and_then(|v| v.as_str().map(|s| s.to_string())).unwrap_or_default(),
+            cpu_limit: val.get_as_opt("cpuLimit")?,
+            memory_limit: val.get_as_opt("memoryLimit")?,
+        })
+    }
 }
 
 pub async fn handle_save_config(
@@ -601,16 +628,37 @@ pub async fn handle_save_config(
     }
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone)]
 pub struct GetRawConfigResponse {
     pub success: bool,
     pub content: Option<String>,
     pub error: Option<String>,
 }
 
-#[derive(Deserialize)]
+impl ToJson for GetRawConfigResponse {
+    fn to_json(&self) -> ConfigValue {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("success".to_string(), self.success.to_json());
+        if let Some(c) = &self.content {
+            map.insert("content".to_string(), c.to_json());
+        }
+        if let Some(e) = &self.error {
+            map.insert("error".to_string(), e.to_json());
+        }
+        ConfigValue::Object(map)
+    }
+}
+
 pub struct SaveRawConfigPayload {
     pub content: String,
+}
+
+impl FromJson for SaveRawConfigPayload {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(SaveRawConfigPayload {
+            content: val.get_as("content")?,
+        })
+    }
 }
 
 pub async fn handle_get_daemon_config_raw() -> Json<GetRawConfigResponse> {
@@ -669,27 +717,58 @@ pub async fn handle_post_daemon_config_raw(
     }
 }
 
-#[derive(Deserialize)]
 pub struct SaveRegistryPayload {
     pub name: String,
     pub url: String,
     pub token: Option<String>,
 }
 
-#[derive(Deserialize)]
+impl FromJson for SaveRegistryPayload {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(SaveRegistryPayload {
+            name: val.get_as("name")?,
+            url: val.get_as("url")?,
+            token: val.get_as_opt("token")?,
+        })
+    }
+}
+
 pub struct DeleteRegistryPayload {
     pub name: String,
 }
 
-#[derive(Deserialize)]
+impl FromJson for DeleteRegistryPayload {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(DeleteRegistryPayload {
+            name: val.get_as("name")?,
+        })
+    }
+}
+
 pub struct SaveOrganizationPayload {
     pub scope: String,
     pub registry: String,
 }
 
-#[derive(Deserialize)]
+impl FromJson for SaveOrganizationPayload {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(SaveOrganizationPayload {
+            scope: val.get_as("scope")?,
+            registry: val.get_as("registry")?,
+        })
+    }
+}
+
 pub struct DeleteOrganizationPayload {
     pub scope: String,
+}
+
+impl FromJson for DeleteOrganizationPayload {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(DeleteOrganizationPayload {
+            scope: val.get_as("scope")?,
+        })
+    }
 }
 
 pub async fn handle_save_registry(
@@ -806,18 +885,34 @@ pub async fn handle_delete_organization(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone)]
 pub struct NpmViewPayload {
     pub package: String,
 }
 
-#[derive(Serialize)]
+impl FromJson for NpmViewPayload {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(NpmViewPayload {
+            package: val.get_as("package")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct NpmViewResponse {
     pub success: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<serde_json::Value>,
+    pub data: Option<ConfigValue>,
+}
+
+impl ToJson for NpmViewResponse {
+    fn to_json(&self) -> ConfigValue {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("success".to_string(), self.success.to_json());
+        if let Some(ref v) = self.error { map.insert("error".to_string(), v.to_json()); }
+        if let Some(ref v) = self.data { map.insert("data".to_string(), v.clone()); }
+        ConfigValue::Object(map)
+    }
 }
 
 pub async fn handle_npm_view(Json(payload): Json<NpmViewPayload>) -> Json<NpmViewResponse> {
@@ -856,9 +951,16 @@ pub async fn handle_npm_view(Json(payload): Json<NpmViewPayload>) -> Json<NpmVie
     }
 }
 
-#[derive(Deserialize)]
 pub struct ServiceActionPayload {
     pub name: String,
+}
+
+impl FromJson for ServiceActionPayload {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(ServiceActionPayload {
+            name: val.get_as("name")?,
+        })
+    }
 }
 
 async fn execute_allowed_service_action(
@@ -1004,9 +1106,16 @@ pub async fn handle_daemon_logs_stream() -> Response {
     create_log_stream(log_path).await
 }
 
-#[derive(Deserialize)]
 pub struct AuditQuery {
     pub limit: Option<usize>,
+}
+
+impl FromJson for AuditQuery {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(AuditQuery {
+            limit: val.get_as_opt("limit")?,
+        })
+    }
 }
 
 pub async fn handle_audit_logs(
@@ -1041,7 +1150,7 @@ pub async fn handle_system_prune(
             None,
             "SUCCESS",
             None,
-            Some(serde_json::json!({
+            Some(json!({
                 "removedInstances": res.removed_instances,
                 "removedNginxConfigs": res.removed_nginx_configs,
                 "removedCerts": res.removed_certs,

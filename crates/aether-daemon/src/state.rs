@@ -1,20 +1,17 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use serde::{Deserialize, Serialize};
+use webergency_stack_core::config::{ConfigValue, FromJson, ToJson};
 use aether_common::system;
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(tag = "type", content = "data")]
+#[derive(Debug, Clone)]
 pub enum DaemonEvent {
     Connected { version: String, timestamp: u64 },
     InstanceStatusChanged {
         id: String,
         status: String,
         pid: Option<u32>,
-        #[serde(rename = "startedAt", alias = "started_at", skip_serializing_if = "Option::is_none")]
         started_at: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         uptime: Option<u64>,
     },
     InstanceHealthChanged { id: String, health_status: String, message: Option<String> },
@@ -24,22 +21,168 @@ pub enum DaemonEvent {
     SystemMetricsTick { cpu_percentages: Vec<f64>, ram_used: u64, ram_total: u64 },
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+impl ToJson for DaemonEvent {
+    fn to_json(&self) -> ConfigValue {
+        let mut map = BTreeMap::new();
+        match self {
+            DaemonEvent::Connected { version, timestamp } => {
+                map.insert("type".to_string(), "Connected".to_json());
+                let mut data = BTreeMap::new();
+                data.insert("version".to_string(), version.to_json());
+                data.insert("timestamp".to_string(), timestamp.to_json());
+                map.insert("data".to_string(), ConfigValue::Object(data));
+            }
+            DaemonEvent::InstanceStatusChanged { id, status, pid, started_at, uptime } => {
+                map.insert("type".to_string(), "InstanceStatusChanged".to_json());
+                let mut data = BTreeMap::new();
+                data.insert("id".to_string(), id.to_json());
+                data.insert("status".to_string(), status.to_json());
+                if let Some(v) = pid { data.insert("pid".to_string(), v.to_json()); }
+                if let Some(v) = started_at { data.insert("startedAt".to_string(), v.to_json()); }
+                if let Some(v) = uptime { data.insert("uptime".to_string(), v.to_json()); }
+                map.insert("data".to_string(), ConfigValue::Object(data));
+            }
+            DaemonEvent::InstanceHealthChanged { id, health_status, message } => {
+                map.insert("type".to_string(), "InstanceHealthChanged".to_json());
+                let mut data = BTreeMap::new();
+                data.insert("id".to_string(), id.to_json());
+                data.insert("healthStatus".to_string(), health_status.to_json());
+                if let Some(v) = message { data.insert("message".to_string(), v.to_json()); }
+                map.insert("data".to_string(), ConfigValue::Object(data));
+            }
+            DaemonEvent::InstanceRegistryUpdated { count } => {
+                map.insert("type".to_string(), "InstanceRegistryUpdated".to_json());
+                let mut data = BTreeMap::new();
+                data.insert("count".to_string(), count.to_json());
+                map.insert("data".to_string(), ConfigValue::Object(data));
+            }
+            DaemonEvent::RollingUpdateProgress { id, stage, message, percent } => {
+                map.insert("type".to_string(), "RollingUpdateProgress".to_json());
+                let mut data = BTreeMap::new();
+                data.insert("id".to_string(), id.to_json());
+                data.insert("stage".to_string(), stage.to_json());
+                data.insert("message".to_string(), message.to_json());
+                if let Some(v) = percent { data.insert("percent".to_string(), v.to_json()); }
+                map.insert("data".to_string(), ConfigValue::Object(data));
+            }
+            DaemonEvent::ProcessExited { pid, instance_id, exit_code } => {
+                map.insert("type".to_string(), "ProcessExited".to_json());
+                let mut data = BTreeMap::new();
+                data.insert("pid".to_string(), pid.to_json());
+                if let Some(v) = instance_id { data.insert("instanceId".to_string(), v.to_json()); }
+                if let Some(v) = exit_code { data.insert("exitCode".to_string(), v.to_json()); }
+                map.insert("data".to_string(), ConfigValue::Object(data));
+            }
+            DaemonEvent::SystemMetricsTick { cpu_percentages, ram_used, ram_total } => {
+                map.insert("type".to_string(), "SystemMetricsTick".to_json());
+                let mut data = BTreeMap::new();
+                data.insert("cpuPercentages".to_string(), cpu_percentages.to_json());
+                data.insert("ramUsed".to_string(), ram_used.to_json());
+                data.insert("ramTotal".to_string(), ram_total.to_json());
+                map.insert("data".to_string(), ConfigValue::Object(data));
+            }
+        }
+        ConfigValue::Object(map)
+    }
+}
+
+impl FromJson for DaemonEvent {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        let event_type: String = val.get_as("type")?;
+        let data = val.get_flexible("data").cloned().unwrap_or(ConfigValue::Null);
+        match event_type.as_str() {
+            "Connected" => Ok(DaemonEvent::Connected {
+                version: data.get_as("version")?,
+                timestamp: data.get_or_default("timestamp"),
+            }),
+            "InstanceStatusChanged" => Ok(DaemonEvent::InstanceStatusChanged {
+                id: data.get_as("id")?,
+                status: data.get_as("status")?,
+                pid: data.get_as_opt("pid")?,
+                started_at: data.get_as_opt("startedAt")?,
+                uptime: data.get_as_opt("uptime")?,
+            }),
+            "InstanceHealthChanged" => Ok(DaemonEvent::InstanceHealthChanged {
+                id: data.get_as("id")?,
+                health_status: data.get_flexible("healthStatus").or_else(|| data.get_flexible("health_status")).and_then(|v| v.as_str().map(|s| s.to_string())).ok_or_else(|| "missing healthStatus".to_string())?,
+                message: data.get_as_opt("message")?,
+            }),
+            "InstanceRegistryUpdated" => Ok(DaemonEvent::InstanceRegistryUpdated {
+                count: data.get_or_default("count"),
+            }),
+            "RollingUpdateProgress" => Ok(DaemonEvent::RollingUpdateProgress {
+                id: data.get_as("id")?,
+                stage: data.get_as("stage")?,
+                message: data.get_as("message")?,
+                percent: data.get_as_opt("percent")?,
+            }),
+            "ProcessExited" => Ok(DaemonEvent::ProcessExited {
+                pid: data.get_as("pid")?,
+                instance_id: data.get_as_opt("instanceId")?,
+                exit_code: data.get_as_opt("exitCode")?,
+            }),
+            "SystemMetricsTick" => Ok(DaemonEvent::SystemMetricsTick {
+                cpu_percentages: data.get_or_default("cpuPercentages"),
+                ram_used: data.get_or_default("ramUsed"),
+                ram_total: data.get_or_default("ramTotal"),
+            }),
+            other => Err(format!("unknown daemon event type: {}", other)),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct UsageSample {
     pub timestamp: u64,
     pub cpu: f64,
     pub rss: u64,
 }
 
-#[derive(Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
+impl ToJson for UsageSample {
+    fn to_json(&self) -> ConfigValue {
+        let mut map = BTreeMap::new();
+        map.insert("timestamp".to_string(), self.timestamp.to_json());
+        map.insert("cpu".to_string(), self.cpu.to_json());
+        map.insert("rss".to_string(), self.rss.to_json());
+        ConfigValue::Object(map)
+    }
+}
+
+impl FromJson for UsageSample {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(UsageSample {
+            timestamp: val.get_or_default("timestamp"),
+            cpu: val.get_or_default("cpu"),
+            rss: val.get_or_default("rss"),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct PackageInstanceInfo {
     pub name: String,
     pub version: String,
 }
 
-#[derive(Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
+impl ToJson for PackageInstanceInfo {
+    fn to_json(&self) -> ConfigValue {
+        let mut map = BTreeMap::new();
+        map.insert("name".to_string(), self.name.to_json());
+        map.insert("version".to_string(), self.version.to_json());
+        ConfigValue::Object(map)
+    }
+}
+
+impl FromJson for PackageInstanceInfo {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(PackageInstanceInfo {
+            name: val.get_or_default("name"),
+            version: val.get_or_default("version"),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct PackageInfo {
     pub name: String,
     pub source: String,
@@ -47,24 +190,80 @@ pub struct PackageInfo {
     pub instances: Vec<PackageInstanceInfo>,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+impl ToJson for PackageInfo {
+    fn to_json(&self) -> ConfigValue {
+        let mut map = BTreeMap::new();
+        map.insert("name".to_string(), self.name.to_json());
+        map.insert("source".to_string(), self.source.to_json());
+        map.insert("instanceCount".to_string(), self.instance_count.to_json());
+        map.insert("instances".to_string(), self.instances.to_json());
+        ConfigValue::Object(map)
+    }
+}
+
+impl FromJson for PackageInfo {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(PackageInfo {
+            name: val.get_or_default("name"),
+            source: val.get_or_default("source"),
+            instance_count: val.get_flexible("instanceCount").or_else(|| val.get_flexible("instance_count")).and_then(|v| v.as_usize()).unwrap_or(0),
+            instances: val.get_or_default("instances"),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ActionResponse {
     pub success: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+impl ToJson for ActionResponse {
+    fn to_json(&self) -> ConfigValue {
+        let mut map = BTreeMap::new();
+        map.insert("success".to_string(), self.success.to_json());
+        if let Some(v) = &self.error { map.insert("error".to_string(), v.to_json()); }
+        ConfigValue::Object(map)
+    }
+}
+
+impl FromJson for ActionResponse {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(ActionResponse {
+            success: val.get_or_default("success"),
+            error: val.get_as_opt("error")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct StartInstanceResponse {
     pub success: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub cert_check_failed: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub missing_domains: Option<Vec<String>>,
+}
+
+impl ToJson for StartInstanceResponse {
+    fn to_json(&self) -> ConfigValue {
+        let mut map = BTreeMap::new();
+        map.insert("success".to_string(), self.success.to_json());
+        if let Some(v) = &self.error { map.insert("error".to_string(), v.to_json()); }
+        if let Some(v) = &self.cert_check_failed { map.insert("certCheckFailed".to_string(), v.to_json()); }
+        if let Some(v) = &self.missing_domains { map.insert("missingDomains".to_string(), v.to_json()); }
+        ConfigValue::Object(map)
+    }
+}
+
+impl FromJson for StartInstanceResponse {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(StartInstanceResponse {
+            success: val.get_or_default("success"),
+            error: val.get_as_opt("error")?,
+            cert_check_failed: val.get_flexible("certCheckFailed").or_else(|| val.get_flexible("cert_check_failed")).and_then(|v| v.as_bool()),
+            missing_domains: val.get_flexible("missingDomains").or_else(|| val.get_flexible("missing_domains")).and_then(|v| Vec::<String>::from_json(v).ok()),
+        })
+    }
 }
 
 pub const SIGN_IN_WINDOW_SECS: u64 = 60;
@@ -128,7 +327,7 @@ pub struct DaemonState {
     pub instance_network_history: HashMap<String, Vec<String>>,
     pub previous_connections: HashMap<String, Vec<system::ConnectionInfo>>,
     pub instances: Arc<Vec<system::InstanceInfo>>,
-    pub cached_snapshot: Arc<serde_json::Map<String, serde_json::Value>>,
+    pub cached_snapshot: Arc<BTreeMap<String, ConfigValue>>,
     pub last_client_active: std::sync::atomic::AtomicU64,
     pub updating_instances: Arc<Mutex<HashSet<String>>>,
     pub client_wants_services: std::sync::atomic::AtomicBool,
@@ -225,11 +424,11 @@ pub async fn sync_instance_state(state: &Arc<RwLock<DaemonState>>) {
     let mut new_snapshot = (*state_write.cached_snapshot).clone();
     new_snapshot.insert(
         "instances".into(),
-        serde_json::to_value(&instances).unwrap_or_default(),
+        instances.to_json(),
     );
     new_snapshot.insert(
         "packages".into(),
-        serde_json::to_value(&packages).unwrap_or_default(),
+        packages.to_json(),
     );
     state_write.cached_snapshot = Arc::new(new_snapshot);
 }

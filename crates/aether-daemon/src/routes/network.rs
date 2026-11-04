@@ -3,27 +3,45 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::Duration;
 use aether_common::system;
-use serde::{Deserialize, Serialize};
+use webergency_stack_core::config::{ConfigValue, FromJson, ToJson};
+use webergency_stack_core::config::json as json_engine;
+use webergency_stack_core::json;
 use crate::web::{IntoResponse, Json, Path as AxumPath, Query, Response, StatusCode};
 
-#[derive(Deserialize, Serialize, Debug)]
+#[derive(Debug, Clone)]
 pub struct UpdateAllowlistPayload {
     pub id: String,
-    #[serde(default)]
     pub allow: Option<Vec<String>>,
-    #[serde(default)]
     pub disallow: Option<Vec<String>>,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+impl FromJson for UpdateAllowlistPayload {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(UpdateAllowlistPayload {
+            id: val.get_as("id")?,
+            allow: val.get_as_opt("allow")?,
+            disallow: val.get_as_opt("disallow")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct AllowlistResponse {
     pub success: bool,
-    #[serde(rename = "allowedDomains")]
     pub allowed_domains: Vec<String>,
-    #[serde(rename = "allowedIPs")]
     pub allowed_ips: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl ToJson for AllowlistResponse {
+    fn to_json(&self) -> ConfigValue {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("success".to_string(), self.success.to_json());
+        map.insert("allowedDomains".to_string(), self.allowed_domains.to_json());
+        map.insert("allowedIPs".to_string(), self.allowed_ips.to_json());
+        if let Some(ref v) = self.error { map.insert("error".to_string(), v.to_json()); }
+        ConfigValue::Object(map)
+    }
 }
 
 pub async fn handle_get_allowlist(
@@ -54,7 +72,7 @@ pub async fn handle_get_allowlist(
 
         if config_path.exists() {
             if let Ok(content) = std::fs::read_to_string(&config_path) {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
+                if let Ok(val) = json_engine::from_str::<ConfigValue>(&content) {
                     if let Some(doms) = val
                         .get("allowedDomains")
                         .or_else(|| val.get("domains"))
@@ -148,11 +166,11 @@ pub async fn handle_update_allowlist(
         }
 
         let config_path = inst_dir.join("config.json");
-        let mut config_json: serde_json::Value = if config_path.exists() {
+        let mut config_json: ConfigValue = if config_path.exists() {
             let content = std::fs::read_to_string(&config_path).unwrap_or_else(|_| "{}".to_string());
-            serde_json::from_str(&content).unwrap_or_else(|_| serde_json::json!({}))
+            json_engine::from_str(&content).unwrap_or_else(|_| json!({}))
         } else {
-            serde_json::json!({})
+            json!({})
         };
 
         let mut current_domains: Vec<String> = config_json
@@ -241,13 +259,13 @@ pub async fn handle_update_allowlist(
             }
         }
 
-        config_json["allowedDomains"] = serde_json::to_value(&current_domains).unwrap();
-        config_json["allowedIPs"] = serde_json::to_value(&current_ips).unwrap();
-        if let Some(obj) = config_json.as_object_mut() {
+        config_json["allowedDomains"] = current_domains.to_json();
+        config_json["allowedIPs"] = current_ips.to_json();
+        if let ConfigValue::Object(ref mut obj) = config_json {
             obj.remove("variables");
         }
 
-        let pretty = serde_json::to_string_pretty(&config_json).unwrap();
+        let pretty = json_engine::to_string_pretty(&config_json);
         if let Err(e) = std::fs::write(&config_path, &pretty) {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -297,7 +315,7 @@ pub async fn handle_update_allowlist(
             Some(&id),
             "SUCCESS",
             None,
-            Some(serde_json::json!({
+            Some(json!({
                 "allowedDomains": current_domains,
                 "allowedIPs": current_ips,
                 "addedIPs": added_ips,
@@ -332,27 +350,53 @@ pub async fn handle_update_allowlist(
     }
 }
 
-#[derive(Deserialize)]
-pub struct EgressQuery {
+pub struct EgressQuery
+{
     pub limit: Option<usize>,
     pub filter: Option<String>,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+impl FromJson for EgressQuery
+{
+    fn from_json( value: &ConfigValue ) -> Result<Self, String>
+    {
+        Ok( Self {
+            limit: value.get_as_opt( "limit" )?,
+            filter: value.get_as_opt( "filter" )?,
+        } )
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct EgressResponse {
     pub success: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub lines: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub events: Option<Vec<system::EgressEntry>>,
 }
 
-#[derive(Deserialize)]
+impl ToJson for EgressResponse {
+    fn to_json(&self) -> ConfigValue {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("success".to_string(), self.success.to_json());
+        if let Some(ref v) = self.error { map.insert("error".to_string(), v.to_json()); }
+        if let Some(ref v) = self.lines { map.insert("lines".to_string(), v.to_json()); }
+        if let Some(ref v) = self.events { map.insert("events".to_string(), v.to_json()); }
+        ConfigValue::Object(map)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct EgressStreamQuery {
     pub filter: Option<String>,
+}
+
+impl FromJson for EgressStreamQuery {
+    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+        Ok(EgressStreamQuery {
+            filter: val.get_as_opt("filter")?,
+        })
+    }
 }
 
 fn matches_egress_filter(line: &str, filter: Option<&str>) -> bool {
@@ -525,7 +569,7 @@ pub async fn handle_instance_egress_stream(
         Err((status, err)) => {
             return (
                 status,
-                Json(serde_json::json!({ "success": false, "error": err })),
+                Json(json!({ "success": false, "error": err })),
             )
                 .into_response();
         }
@@ -572,7 +616,7 @@ async fn create_egress_stream_filtered(
                             continue;
                         }
 
-                        let data = serde_json::json!( { "line": line } ).to_string();
+                        let data = json!( { "line": line } ).to_string();
 
                         if( tx.send( format!( "data: {}\n\n", data ).into_bytes() ).await.is_err() )
                         {
@@ -639,7 +683,7 @@ async fn create_egress_stream_filtered(
                                                     continue;
                                                 }
 
-                                                let data = serde_json::json!( { "line": line } ).to_string();
+                                                let data = json!( { "line": line } ).to_string();
 
                                                 if( tx.send( format!( "data: {}\n\n", data ).into_bytes() ).await.is_err() )
                                                 {
