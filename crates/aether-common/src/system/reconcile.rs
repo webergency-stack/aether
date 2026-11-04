@@ -123,7 +123,7 @@ pub fn extract_manifest_template_vars(dir: &Path) -> (HashSet<String>, HashMap<S
 
     if let Some(ypath) = yaml_file {
         if let Ok(content) = fs::read_to_string(ypath) {
-            if let Ok(yaml_val) = serde_yaml::from_str::<serde_json::Value>(&content) {
+            if let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<serde_json::Value>(&content) {
                 let container = crate::system::manifest::container_section(&yaml_val);
                 raw_ports = crate::system::manifest::extract_ports_map(&container);
                 let domains = crate::system::manifest::extract_domains_list(&container);

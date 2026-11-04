@@ -41,3 +41,6 @@ pub use netlink::*;
 
 pub mod identity;
 pub use identity::*;
+
+pub mod yaml;
+pub use yaml::*;

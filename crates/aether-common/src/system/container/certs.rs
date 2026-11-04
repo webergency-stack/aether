@@ -69,7 +69,7 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
 
     if let Some(ref ypath) = yaml_file {
         if let Ok(content) = fs::read_to_string(ypath) {
-            if let Ok(yaml_val) = serde_yaml::from_str::<serde_json::Value>(&content) {
+            if let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<serde_json::Value>(&content) {
                 let container = crate::system::manifest::container_section(&yaml_val);
                 raw_ports = crate::system::manifest::extract_ports_map(&container);
                 raw_domains = crate::system::manifest::extract_domains_list(&container);
@@ -157,7 +157,7 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
     if let Some(ref ypath) = yaml_file {
         if resolved_limits.is_none() {
             if let Ok(content) = fs::read_to_string(ypath) {
-                if let Ok(yaml_val) = serde_yaml::from_str::<serde_json::Value>(&content) {
+                if let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<serde_json::Value>(&content) {
                     let container = yaml_val.get("container").cloned().unwrap_or(yaml_val);
                     if let Some(limits_obj) = container.get("limits").or_else(|| container.get("resources")) {
                         let cpu = limits_obj.get("cpu").and_then(|v| v.as_f64());
@@ -206,7 +206,7 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
 
     if let Some(ref ypath) = yaml_file {
         if let Ok(content) = fs::read_to_string(ypath) {
-            if let Ok(yaml_val) = serde_yaml::from_str::<serde_json::Value>(&content) {
+            if let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<serde_json::Value>(&content) {
                 let container = yaml_val.get("container").cloned().unwrap_or(yaml_val);
                 if resolved_health_check.is_none() {
                     resolved_health_check = crate::system::manifest::extract_health_check(&container);
@@ -246,7 +246,7 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
     }
     if let Some(ref ypath) = yaml_file {
         if let Ok(content) = fs::read_to_string(ypath) {
-            if let Ok(yaml_val) = serde_yaml::from_str::<serde_json::Value>(&content) {
+            if let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<serde_json::Value>(&content) {
                 let container = yaml_val.get("container").cloned().unwrap_or(yaml_val);
                 if resolved_ingress.is_none() {
                     resolved_ingress = crate::system::manifest::extract_ingress_config(&container);
@@ -277,7 +277,7 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
     }
     if let Some(ref ypath) = yaml_file {
         if let Ok(content) = fs::read_to_string(ypath) {
-            if let Ok(yaml_val) = serde_yaml::from_str::<serde_json::Value>(&content) {
+            if let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<serde_json::Value>(&content) {
                 let container = yaml_val.get("container").cloned().unwrap_or(yaml_val);
                 if resolved_replicas.is_none() {
                     resolved_replicas = crate::system::manifest::extract_replicas_config(&container);

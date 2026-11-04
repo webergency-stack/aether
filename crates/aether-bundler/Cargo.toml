@@ -11,6 +11,5 @@ path = "src/main.rs"
 webergency-stack-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-serde_yaml = { workspace = true }
 aether-common = { workspace = true }
 

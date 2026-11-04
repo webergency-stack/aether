@@ -78,18 +78,14 @@ impl TextEditor {
             }
         } else {
             // yaml
-            match serde_yaml::from_str::<serde_json::Value>(&full_text) {
+            match webergency_stack_core::config::yaml::parse_yaml(&full_text) {
                 Ok(_) => {
                     self.error_message = None;
                     self.error_line = None;
                 }
                 Err(e) => {
-                    self.error_message = Some(e.to_string());
-                    if let Some(location) = e.location() {
-                        self.error_line = Some(location.line());
-                    } else {
-                        self.error_line = None;
-                    }
+                    self.error_message = Some(e);
+                    self.error_line = None;
                 }
             }
         }

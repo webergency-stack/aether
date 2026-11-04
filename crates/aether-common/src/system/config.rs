@@ -128,7 +128,7 @@ pub fn load_daemon_config() -> AetherConfig
         let path = get_config_path();
         let config = if let Ok( content ) = std::fs::read_to_string( path )
         {
-            serde_yaml::from_str::<AetherConfig>( &content ).unwrap_or_default()
+            crate::system::yaml::from_yaml_str::<AetherConfig>( &content ).unwrap_or_default()
         }
         else
         {
@@ -150,7 +150,7 @@ pub fn load_daemon_config() -> AetherConfig
         let path = get_config_path();
         let config = if let Ok( content ) = std::fs::read_to_string( path )
         {
-            serde_yaml::from_str::<AetherConfig>( &content ).unwrap_or_default()
+            crate::system::yaml::from_yaml_str::<AetherConfig>( &content ).unwrap_or_default()
         }
         else
         {
@@ -170,7 +170,7 @@ pub fn save_daemon_config( config: &AetherConfig ) -> bool
     {
         let _ = std::fs::create_dir_all( parent );
     }
-    let result = if let Ok( serialized ) = serde_yaml::to_string( config )
+    let result = if let Ok( serialized ) = crate::system::yaml::to_yaml_string( config )
     {
         std::fs::write( path, serialized ).is_ok()
     }
@@ -194,7 +194,7 @@ pub fn save_daemon_config( config: &AetherConfig ) -> bool
 
 pub fn save_daemon_config_raw_to_path( content: &str, path: &std::path::Path ) -> Result<(), String>
 {
-    let parsed = serde_yaml::from_str::<AetherConfig>( content )
+    let parsed = crate::system::yaml::from_yaml_str::<AetherConfig>( content )
         .map_err( |e| format!( "Invalid daemon YAML configuration: {}", e ) )?;
 
     if let Some( parent ) = path.parent()
@@ -295,7 +295,7 @@ mod tests {
 
     #[test]
     fn omitted_limit_keys_use_safe_defaults() {
-        let config: AetherConfig = serde_yaml::from_str("runtime: podman\n").unwrap();
+        let config: AetherConfig = crate::system::yaml::from_yaml_str("runtime: podman\n").unwrap();
         assert_eq!(config.cpu_limit, Some(1.0));
         assert_eq!(config.memory_limit.as_deref(), Some("512m"));
     }
@@ -303,7 +303,7 @@ mod tests {
     #[test]
     fn explicit_null_limits_stay_unlimited() {
         let yaml = "cpu_limit: null\nmemory_limit: null\n";
-        let config: AetherConfig = serde_yaml::from_str(yaml).unwrap();
+        let config: AetherConfig = crate::system::yaml::from_yaml_str(yaml).unwrap();
         assert_eq!(config.cpu_limit, None);
         assert_eq!(config.memory_limit, None);
         assert!(runtime_limit_args(config.cpu_limit, config.memory_limit.as_deref()).is_empty());

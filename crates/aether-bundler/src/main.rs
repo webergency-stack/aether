@@ -266,7 +266,7 @@ fn load_aether_config() -> Option<AetherConfig>
     {
         if let Ok( content ) = fs::read_to_string( &system_path )
         {
-            if let Ok( config ) = serde_yaml::from_str( &content )
+            if let Ok( config ) = aether_common::system::yaml::from_yaml_str( &content )
             {
                 return Some( config );
             }
@@ -285,7 +285,7 @@ fn load_aether_config() -> Option<AetherConfig>
             {
                 if let Ok( content ) = fs::read_to_string( &config_path )
                 {
-                    if let Ok( config ) = serde_yaml::from_str( &content )
+                    if let Ok( config ) = aether_common::system::yaml::from_yaml_str( &content )
                     {
                         return Some( config );
                     }
@@ -307,7 +307,7 @@ fn load_aether_config() -> Option<AetherConfig>
         {
             if let Ok( content ) = fs::read_to_string( &path )
             {
-                if let Ok( config ) = serde_yaml::from_str( &content )
+                if let Ok( config ) = aether_common::system::yaml::from_yaml_str( &content )
                 {
                     return Some( config );
                 }
@@ -674,7 +674,7 @@ fn run_bundler( args: &[String], temp_dir_to_clean: &mut Option<PathBuf> ) -> Re
         let ypath = if yaml_yaml.exists() { yaml_yaml.clone() } else { yaml_yml.clone() };
         println!( "\x1b[34mReading configuration from: {}...\x1b[0m", ypath.display() );
         let content = fs::read_to_string( &ypath ).map_err( |e| format!( "Error reading {}: {}", ypath.display(), e ) )?;
-        let parsed: serde_json::Value = serde_yaml::from_str( &content ).map_err( |e| format!( "Error parsing {}: {}", ypath.display(), e ) )?;
+        let parsed: serde_json::Value = aether_common::system::yaml::from_yaml_str( &content ).map_err( |e| format!( "Error parsing {}: {}", ypath.display(), e ) )?;
 
         let dir_name = target_dir.file_name().map( |n| n.to_string_lossy().to_string() ).unwrap_or_else( || "unknown".to_string() );
         let name = parsed.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()).or_else(|| parsed.get("id").and_then(|v| v.as_str()).map(|s| s.to_string())).unwrap_or(dir_name);
@@ -1507,7 +1507,7 @@ ports:
   "8080": api.example.com
   "443": 8443
 "#;
-        let parsed: serde_json::Value = serde_yaml::from_str(yaml).unwrap();
+        let parsed: serde_json::Value = aether_common::system::yaml::from_yaml_str(yaml).unwrap();
         let cfg = parse_container_config_from_manifest(&parsed, "test.yaml").unwrap();
         assert_eq!(cfg.runtime.as_deref(), Some("node"));
         assert_eq!(cfg.image.as_deref(), Some("aether-api-service-node:latest"));
@@ -1529,7 +1529,7 @@ container:
   allowedDomains:
     - example.com
 "#;
-        let parsed: serde_json::Value = serde_yaml::from_str(yaml).unwrap();
+        let parsed: serde_json::Value = aether_common::system::yaml::from_yaml_str(yaml).unwrap();
         let cfg = parse_container_config_from_manifest(&parsed, "test.yaml").unwrap();
         assert_eq!(cfg.runtime.as_deref(), Some("bun"));
     }

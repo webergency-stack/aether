@@ -395,7 +395,7 @@ pub fn load_pod_manifest(dir: &Path) -> Result<Option<PodManifestFields>, String
         let ypath = if yaml_yaml.exists() { yaml_yaml } else { yaml_yml };
         let content = fs::read_to_string(&ypath)
             .map_err(|e| format!("Error reading {}: {}", ypath.display(), e))?;
-        let yaml_val: serde_json::Value = serde_yaml::from_str(&content)
+        let yaml_val: serde_json::Value = crate::system::yaml::from_yaml_str(&content)
             .map_err(|e| format!("Error parsing {}: {}", ypath.display(), e))?;
         let container = container_section(&yaml_val);
         return Ok(Some(fields_from_container(&container)));
