@@ -1522,23 +1522,26 @@ fn main()
     }));
 
     // Setup signal handlers to clean up terminal on exit signals (e.g. SIGHUP from SSH disconnect, SIGINT, SIGTERM)
-    if let Ok(mut signals) = signal_hook::iterator::Signals::new(&[
-        signal_hook::consts::SIGHUP,
-        signal_hook::consts::SIGINT,
-        signal_hook::consts::SIGTERM,
-    ]) {
-        thread::spawn(move || {
-            if let Some(sig) = signals.forever().next() {
-                let _ = crossterm::terminal::disable_raw_mode();
-                let _ = crossterm::execute!(
-                    std::io::stdout(),
-                    crossterm::terminal::LeaveAlternateScreen,
-                    crossterm::cursor::Show,
-                    crossterm::event::DisableMouseCapture
-                );
-                std::process::exit(128 + sig);
-            }
-        });
+    extern "C" fn cleanup_terminal_signal_handler( sig: std::ffi::c_int )
+    {
+        let _ = crossterm::terminal::disable_raw_mode();
+        let _ = crossterm::execute!(
+            std::io::stdout(),
+            crossterm::terminal::LeaveAlternateScreen,
+            crossterm::cursor::Show,
+            crossterm::event::DisableMouseCapture
+        );
+        std::process::exit( 128 + sig );
+    }
+
+    unsafe
+    {
+        unsafe extern "C" {
+            fn signal( sig: std::ffi::c_int, handler: extern "C" fn( std::ffi::c_int ) ) -> usize;
+        }
+        signal( 1, cleanup_terminal_signal_handler );  // SIGHUP
+        signal( 2, cleanup_terminal_signal_handler );  // SIGINT
+        signal( 15, cleanup_terminal_signal_handler ); // SIGTERM
     }
 
     let mut manager = TerminalManager::new();
