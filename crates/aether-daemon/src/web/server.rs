@@ -25,7 +25,8 @@ pub async fn serve( listener: TcpListener, router: Router ) -> Result<(), std::i
 
 async fn handle_connection( mut stream: TcpStream, router: Arc<Router> ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
 {
-    let mut buf = vec![0u8; 8192];
+    let mut pooled = webergency_stack_core::net::BufferPool::acquire_http();
+    let buf = pooled.as_vec_mut();
     let mut read_pos = 0;
 
     loop

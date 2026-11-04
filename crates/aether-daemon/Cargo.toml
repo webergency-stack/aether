@@ -6,4 +6,3 @@ edition = "2024"
 [dependencies]
 webergency-stack-core = { workspace = true }
 aether-common = { workspace = true }
-mimalloc = { version = "0.1", default-features = false }

@@ -9,7 +9,6 @@ use crate::web::routing::{get, post};
 use crate::web::{middleware, Any, CorsLayer, Router, ServeDir};
 
 use aether_common::system;
-use mimalloc::MiMalloc;
 
 pub mod auth;
 pub mod monitor;
@@ -48,9 +47,6 @@ use crate::routes::users::{
     handle_create_user, handle_remove_user, handle_set_role, handle_sign_in, handle_sign_out,
 };
 use crate::state::{DaemonState, SignInRateLimiter};
-
-#[global_allocator]
-static GLOBAL: MiMalloc = MiMalloc;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|a| a == "-v" || a == "--version" || a == "version") {
