@@ -1,50 +1,56 @@
 use std::io::{stdout, Write};
-use webergency_stack_core::tui::{
+use webergency_stack_core::cli::tui::{
     cursor, execute,
     EnableMouseCapture, DisableMouseCapture,
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use webergency_stack_core::config::ConfigValue;
-use webergency_stack_core::config::json as json_engine;
+use webergency_stack_core::codec::ConfigValue;
+use webergency_stack_core::codec::json as json_engine;
 use webergency_stack_core::json;
 use crate::terminal::forms::{RegistryForm, CreateInstanceForm, OrganizationForm, SettingsForm, PortVariablesForm, PortVariableField, ActiveForm};
-use crate::terminal::fields::{SelectField, InputField};
-use crate::terminal::{TerminalManager, Activity, ActivityStep};
+use webergency_stack_core::cli::tui::InputField;
+use crate::terminal::{TaskResult, TerminalManager, Activity, ActivityStep};
+
 impl TerminalManager {
     pub(crate) fn install_container_tool( &mut self )
     {
         self.show_status( "INSTALLING CONTAINER DEPENDENCIES ON HOST...", 15000 );
-        
-        let success = self.send_daemon_command( "/api/install-container-tool", json!({}) );
-        
-        if( success )
-        {
-            self.show_status( "CONTAINER DEPENDENCIES INSTALLED SUCCESSFULLY!", 3000 );
-        }
-        else
-        {
-            self.show_status( "FAILED TO INSTALL CONTAINER DEPENDENCIES ON HOST.", 4000 );
-        }
-        
-        let _ = self.update_data();
+        let client = self.client.clone();
+        let tx = self.task_tx.clone();
+        std::thread::spawn(move || {
+            let success = client.send_command( "/api/install-container-tool", json!({}) );
+            let status_msg = if success {
+                "CONTAINER DEPENDENCIES INSTALLED SUCCESSFULLY!".to_string()
+            } else {
+                "FAILED TO INSTALL CONTAINER DEPENDENCIES ON HOST.".to_string()
+            };
+            let _ = tx.send(TaskResult::QuickActionComplete {
+                status_msg,
+                duration_ms: 4000,
+                refresh: true,
+            });
+        });
     }
 
     pub(crate) fn select_use_docker( &mut self )
     {
         self.show_status( "CONFIGURING HOST DAEMON TO USE DOCKER...", 10000 );
-        
-        let success = self.send_daemon_command( "/api/configure-runtime", json!({ "runtime": "docker" }) );
-        
-        if( success )
-        {
-            self.show_status( "DAEMON CONFIGURED TO USE DOCKER SUCCESSFULLY!", 3000 );
-        }
-        else
-        {
-            self.show_status( "FAILED TO CONFIGURE DAEMON TO USE DOCKER.", 4000 );
-        }
-        
-        let _ = self.update_data();
+        let client = self.client.clone();
+        let tx = self.task_tx.clone();
+        std::thread::spawn(move || {
+            let success = client.send_command( "/api/configure-runtime", json!({ "runtime": "docker" }) );
+            if success {
+                let _ = tx.send(TaskResult::RuntimeSwitched {
+                    runtime: "docker".to_string(),
+                });
+            } else {
+                let _ = tx.send(TaskResult::QuickActionComplete {
+                    status_msg: "FAILED TO CONFIGURE DAEMON TO USE DOCKER.".to_string(),
+                    duration_ms: 4000,
+                    refresh: false,
+                });
+            }
+        });
     }
 
     pub(crate) fn execute_save_registry( &mut self, form: &RegistryForm )
@@ -55,43 +61,56 @@ impl TerminalManager {
             return;
         }
         self.show_status( "SAVING NPM REGISTRY TO DAEMON...", 5000 );
-        
-        let token_opt = if form.token.value.trim().is_empty() { None } else { Some( form.token.value.trim() ) };
-        let success = self.send_daemon_command(
-            "/api/npm/registry",
-            json!({ "name": form.name.value.trim(), "url": form.url.value.trim(), "token": token_opt })
-        );
-        
-        if( success )
-        {
-            self.show_status( "NPM REGISTRY SAVED SUCCESSFULLY!", 3000 );
-        }
-        else
-        {
-            self.show_status( "FAILED TO SAVE NPM REGISTRY TO DAEMON.", 4000 );
-        }
-        
-        let _ = self.update_data();
+
+        let name = form.name.value.trim().to_string();
+        let url = form.url.value.trim().to_string();
+        let token_opt = if form.token.value.trim().is_empty() {
+            None
+        } else {
+            Some( form.token.value.trim().to_string() )
+        };
+        let client = self.client.clone();
+        let tx = self.task_tx.clone();
+        std::thread::spawn(move || {
+            let success = client.send_command(
+                "/api/npm/registry",
+                json!({ "name": name, "url": url, "token": token_opt }),
+            );
+            let status_msg = if success {
+                "NPM REGISTRY SAVED SUCCESSFULLY!".to_string()
+            } else {
+                "FAILED TO SAVE NPM REGISTRY TO DAEMON.".to_string()
+            };
+            let _ = tx.send(TaskResult::QuickActionComplete {
+                status_msg,
+                duration_ms: 3500,
+                refresh: true,
+            });
+        });
     }
 
     pub(crate) fn execute_delete_registry( &mut self, name: &str )
     {
         self.show_status( "DELETING NPM REGISTRY FROM DAEMON...", 5000 );
-        
-        let success = self.send_daemon_command( "/api/npm/registry/delete", json!({ "name": name }) );
-        
-        if( success )
-        {
-            self.show_status( "NPM REGISTRY DELETED SUCCESSFULLY!", 3000 );
-            self.selected_registry_index = 0;
-            self.scroll_registry_offset = 0;
-        }
-        else
-        {
-            self.show_status( "FAILED TO DELETE NPM REGISTRY FROM DAEMON.", 4000 );
-        }
-        
-        let _ = self.update_data();
+        self.selected_registry_index = 0;
+        self.scroll_registry_offset = 0;
+
+        let name_str = name.to_string();
+        let client = self.client.clone();
+        let tx = self.task_tx.clone();
+        std::thread::spawn(move || {
+            let success = client.send_command( "/api/npm/registry/delete", json!({ "name": name_str }) );
+            let status_msg = if success {
+                "NPM REGISTRY DELETED SUCCESSFULLY!".to_string()
+            } else {
+                "FAILED TO DELETE NPM REGISTRY FROM DAEMON.".to_string()
+            };
+            let _ = tx.send(TaskResult::QuickActionComplete {
+                status_msg,
+                duration_ms: 3500,
+                refresh: true,
+            });
+        });
     }
 
     pub(crate) fn execute_create_instance( &mut self, form: &CreateInstanceForm )
@@ -134,7 +153,7 @@ impl TerminalManager {
                 Ok(instance_id) => {
                     let _ = tx.send(crate::terminal::TaskResult::ActivitySuccess {
                         id: act_id_clone,
-                        message: format!("Created successfully"),
+                        message: "Created successfully".to_string(),
                         result_id: Some(instance_id),
                     });
                 }
@@ -218,7 +237,7 @@ impl TerminalManager {
                 Ok(_) => {
                     let _ = tx.send(crate::terminal::TaskResult::ActivitySuccess {
                         id: act_id_clone,
-                        message: format!("Removed successfully"),
+                        message: "Removed successfully".to_string(),
                         result_id: None,
                     });
                 }
@@ -257,7 +276,7 @@ impl TerminalManager {
                 Ok(_) => {
                     let _ = tx.send(crate::terminal::TaskResult::ActivitySuccess {
                         id: act_id_clone,
-                        message: format!("Certificate cleared successfully"),
+                        message: "Certificate cleared successfully".to_string(),
                         result_id: None,
                     });
                 }
@@ -285,67 +304,15 @@ impl TerminalManager {
         }
 
         self.show_status( "FETCHING PACKAGE VERSIONS FROM REGISTRY...", 10000 );
-        self.render();
-
-        match self.client.npm_view( &package )
-        {
-            Ok( data ) => {
-                let mut versions: Vec<String> = Vec::new();
-                if let Some( versions_obj ) = data.get( "versions" ).and_then( |v| v.as_object() )
-                {
-                    for ver in versions_obj.keys()
-                    {
-                        versions.push( ver.clone() );
-                    }
-                }
-
-                // Sort versions descending (newest semver version first)
-                versions.sort_by( |a, b| {
-                    let a_parts: Vec<&str> = a.split('-').next().unwrap_or(a).split('.').collect();
-                    let b_parts: Vec<&str> = b.split('-').next().unwrap_or(b).split('.').collect();
-                    for (p_a, p_b) in a_parts.iter().zip(b_parts.iter()) {
-                        let n_a = p_a.parse::<u32>();
-                        let n_b = p_b.parse::<u32>();
-                        match (n_a, n_b) {
-                            (Ok(num_a), Ok(num_b)) if num_a != num_b => return num_b.cmp(&num_a),
-                            _ => {
-                                if p_a != p_b {
-                                    return p_b.cmp(p_a);
-                                }
-                            }
-                        }
-                    }
-                    b.cmp(a)
-                });
-
-                let latest_version = data.get( "dist-tags" )
-                    .and_then( |d| d.get( "latest" ) )
-                    .and_then( |l| l.as_str() )
-                    .map( |s| s.to_string() );
-
-                if versions.is_empty()
-                {
-                    versions.push( "latest".to_string() );
-                }
-
-                if let Some( ActiveForm::CreateInstance(ref mut form) ) = self.active_form
-                {
-                    let initial = latest_version.clone().unwrap_or_else( || versions.first().cloned().unwrap_or_default() );
-                    form.version = SelectField::new( versions, initial );
-                    form.last_fetched_package = Some( package );
-                    form.version.active_idx = form.version.selected_idx;
-                }
-                self.show_status( "PACKAGE VERSIONS RETRIEVED SUCCESSFULLY!", 2000 );
-            }
-            Err( e ) => {
-                self.show_status( &format!( "FAILED TO FETCH VERSIONS: {}", e ).to_uppercase(), 5000 );
-                if let Some( ActiveForm::CreateInstance(ref mut form) ) = self.active_form
-                {
-                    form.version = SelectField::new( vec![ "latest".to_string(), "(failed to fetch)".to_string() ], "latest".to_string() );
-                    form.last_fetched_package = Some( package );
-                }
-            }
-        }
+        let client = self.client.clone();
+        let tx = self.task_tx.clone();
+        std::thread::spawn(move || {
+            let versions = match client.npm_view( &package ) {
+                Ok( data ) => extract_sorted_versions_from_npm_view( &data ),
+                Err(_) => vec!["latest".to_string(), "(failed to fetch)".to_string()],
+            };
+            let _ = tx.send(TaskResult::PackageVersionsForCreate { package, versions });
+        });
     }
 
     pub(crate) fn fetch_package_versions_for_update( &mut self, package: &str )
@@ -355,119 +322,80 @@ impl TerminalManager {
         }
 
         self.show_status( "FETCHING PACKAGE VERSIONS FOR UPDATE...", 10000 );
-        self.render();
-
-        match self.client.npm_view( package )
-        {
-            Ok( data ) => {
-                let mut versions: Vec<String> = Vec::new();
-                if let Some( versions_obj ) = data.get( "versions" ).and_then( |v| v.as_object() )
-                {
-                    for ver in versions_obj.keys()
-                    {
-                        versions.push( ver.clone() );
-                    }
-                }
-
-                // Sort versions descending (newest semver version first)
-                versions.sort_by( |a, b| {
-                    let a_parts: Vec<&str> = a.split('-').next().unwrap_or(a).split('.').collect();
-                    let b_parts: Vec<&str> = b.split('-').next().unwrap_or(b).split('.').collect();
-                    for (p_a, p_b) in a_parts.iter().zip(b_parts.iter()) {
-                        let n_a = p_a.parse::<u32>();
-                        let n_b = p_b.parse::<u32>();
-                        match (n_a, n_b) {
-                            (Ok(num_a), Ok(num_b)) if num_a != num_b => return num_b.cmp(&num_a),
-                            _ => {
-                                if p_a != p_b {
-                                    return p_b.cmp(p_a);
-                                }
-                            }
-                        }
-                    }
-                    b.cmp(a)
-                });
-
-                let latest_version = data.get( "dist-tags" )
-                    .and_then( |d| d.get( "latest" ) )
-                    .and_then( |l| l.as_str() )
-                    .map( |s| s.to_string() );
-
-                if versions.is_empty()
-                {
-                    versions.push( "latest".to_string() );
-                }
-
-                if let Some( ActiveForm::UpdateInstance(ref mut form) ) = self.active_form
-                {
-                    let initial = latest_version.clone().unwrap_or_else( || versions.first().cloned().unwrap_or_default() );
-                    form.version = SelectField::new( versions, initial );
-                    form.version.active_idx = form.version.selected_idx;
-                }
-                self.show_status( "PACKAGE VERSIONS RETRIEVED SUCCESSFULLY!", 2000 );
-            }
-            Err( e ) => {
-                self.show_status( &format!( "FAILED TO FETCH VERSIONS: {}", e ).to_uppercase(), 5000 );
-                if let Some( ActiveForm::UpdateInstance(ref mut form) ) = self.active_form
-                {
-                    form.version = SelectField::new( vec![ "latest".to_string(), "(failed to fetch)".to_string() ], "latest".to_string() );
-                }
-            }
-        }
+        let pkg = package.to_string();
+        let client = self.client.clone();
+        let tx = self.task_tx.clone();
+        std::thread::spawn(move || {
+            let versions = match client.npm_view( &pkg ) {
+                Ok( data ) => extract_sorted_versions_from_npm_view( &data ),
+                Err(_) => vec!["latest".to_string(), "(failed to fetch)".to_string()],
+            };
+            let _ = tx.send(TaskResult::PackageVersionsForUpdate {
+                instance_id: pkg,
+                versions,
+            });
+        });
     }
 
 
     pub(crate) fn execute_save_organization( &mut self, form: &OrganizationForm )
     {
-        let registry_val = form.registry_name.value();
-        let scope_clean = form.scope.value.trim().strip_prefix('@').unwrap_or( form.scope.value.trim() ).trim();
+        let registry_val = form.registry_name.value().trim().to_string();
+        let scope_clean = form.scope.value.trim().strip_prefix('@').unwrap_or( form.scope.value.trim() ).trim().to_string();
         if( scope_clean.is_empty() || registry_val.is_empty() )
         {
             self.show_status( "FAILED: SCOPE NAME AND TARGET REGISTRY ARE REQUIRED.", 3000 );
             return;
         }
         self.show_status( "SAVING ORGANIZATION SCOPE TO DAEMON...", 5000 );
-        
-        let success = self.send_daemon_command(
-            "/api/npm/organization",
-            json!({ "scope": scope_clean.to_string(), "registry": registry_val.trim() })
-        );
-        
-        if( success )
-        {
-            self.show_status( "ORGANIZATION SCOPE SAVED SUCCESSFULLY!", 3000 );
-        }
-        else
-        {
-            self.show_status( "FAILED TO SAVE ORGANIZATION SCOPE TO DAEMON.", 4000 );
-        }
-        
-        let _ = self.update_data();
+
+        let client = self.client.clone();
+        let tx = self.task_tx.clone();
+        std::thread::spawn(move || {
+            let success = client.send_command(
+                "/api/npm/organization",
+                json!({ "scope": scope_clean, "registry": registry_val }),
+            );
+            let status_msg = if success {
+                "ORGANIZATION SCOPE SAVED SUCCESSFULLY!".to_string()
+            } else {
+                "FAILED TO SAVE ORGANIZATION SCOPE TO DAEMON.".to_string()
+            };
+            let _ = tx.send(TaskResult::QuickActionComplete {
+                status_msg,
+                duration_ms: 3500,
+                refresh: true,
+            });
+        });
     }
 
     pub(crate) fn execute_delete_organization( &mut self, scope: &str )
     {
         self.show_status( "DELETING ORGANIZATION SCOPE FROM DAEMON...", 5000 );
-        
-        let success = self.send_daemon_command( "/api/npm/organization/delete", json!({ "scope": scope }) );
-        
-        if( success )
-        {
-            self.show_status( "ORGANIZATION SCOPE DELETED SUCCESSFULLY!", 3000 );
-            self.selected_org_index = 0;
-            self.scroll_org_offset = 0;
-        }
-        else
-        {
-            self.show_status( "FAILED TO DELETE ORGANIZATION SCOPE FROM DAEMON.", 4000 );
-        }
-        
-        let _ = self.update_data();
+        self.selected_org_index = 0;
+        self.scroll_org_offset = 0;
+
+        let scope_str = scope.to_string();
+        let client = self.client.clone();
+        let tx = self.task_tx.clone();
+        std::thread::spawn(move || {
+            let success = client.send_command( "/api/npm/organization/delete", json!({ "scope": scope_str }) );
+            let status_msg = if success {
+                "ORGANIZATION SCOPE DELETED SUCCESSFULLY!".to_string()
+            } else {
+                "FAILED TO DELETE ORGANIZATION SCOPE FROM DAEMON.".to_string()
+            };
+            let _ = tx.send(TaskResult::QuickActionComplete {
+                status_msg,
+                duration_ms: 3500,
+                refresh: true,
+            });
+        });
     }
 
     pub(crate) fn execute_save_config( &mut self, form: &SettingsForm )
     {
-        let runtime_val = form.runtime.value();
+        let runtime_val = form.runtime.value().trim().to_string();
         if( runtime_val.is_empty() || form.api_bind.value.is_empty() || form.instances_path.value.is_empty() )
         {
             self.show_status( "FAILED: RUNTIME, API BIND, AND INSTANCES PATH ARE REQUIRED.", 3000 );
@@ -493,28 +421,33 @@ impl TerminalManager {
         };
 
         self.show_status( "SAVING DAEMON CONFIGURATION...", 5000 );
-        
-        let success = self.send_daemon_command(
-            "/api/config",
-            json!({
-                "runtime": runtime_val.trim(),
-                "api_bind": form.api_bind.value.trim(),
-                "instances_path": form.instances_path.value.trim(),
-                "cpu_limit": cpu_limit,
-                "memory_limit": memory_limit
-            })
-        );
-        
-        if( success )
-        {
-            self.show_status( "DAEMON CONFIGURATION SAVED SUCCESSFULLY!", 3000 );
-        }
-        else
-        {
-            self.show_status( "FAILED TO SAVE CONFIGURATION TO DAEMON.", 4000 );
-        }
-        
-        let _ = self.update_data();
+
+        let api_bind = form.api_bind.value.trim().to_string();
+        let instances_path = form.instances_path.value.trim().to_string();
+        let client = self.client.clone();
+        let tx = self.task_tx.clone();
+        std::thread::spawn(move || {
+            let success = client.send_command(
+                "/api/config",
+                json!({
+                    "runtime": runtime_val,
+                    "api_bind": api_bind,
+                    "instances_path": instances_path,
+                    "cpu_limit": cpu_limit,
+                    "memory_limit": memory_limit
+                }),
+            );
+            let status_msg = if success {
+                "DAEMON CONFIGURATION SAVED SUCCESSFULLY!".to_string()
+            } else {
+                "FAILED TO SAVE CONFIGURATION TO DAEMON.".to_string()
+            };
+            let _ = tx.send(TaskResult::QuickActionComplete {
+                status_msg,
+                duration_ms: 3500,
+                refresh: true,
+            });
+        });
     }
 
     pub(crate) fn execute_system_command( &mut self, cmd: String )
@@ -550,7 +483,7 @@ impl TerminalManager {
 
         let _ = enable_raw_mode();
         let _ = execute!( stdout(), EnterAlternateScreen, cursor::Hide, EnableMouseCapture );
-        self.force_full_redraw = true;
+        self.diff_engine.invalidate();
     }
 
     pub(crate) fn execute_start_instance(&mut self, name: &str) {
@@ -599,7 +532,7 @@ impl TerminalManager {
                     if success {
                         let _ = tx.send(crate::terminal::TaskResult::ActivitySuccess {
                             id: act_id_clone,
-                            message: format!("Started successfully"),
+                            message: "Started successfully".to_string(),
                             result_id: None,
                         });
                     } else if response
@@ -676,13 +609,13 @@ impl TerminalManager {
             if success {
                 let _ = tx.send(crate::terminal::TaskResult::ActivitySuccess {
                     id: act_id_clone,
-                    message: format!("Stopped successfully"),
+                    message: "Stopped successfully".to_string(),
                     result_id: None,
                 });
             } else {
                 let _ = tx.send(crate::terminal::TaskResult::ActivityFailed {
                     id: act_id_clone,
-                    message: format!("Failed to stop"),
+                    message: "Failed to stop".to_string(),
                 });
             }
         });
@@ -713,7 +646,7 @@ impl TerminalManager {
                 Ok(()) => {
                     let _ = tx.send(crate::terminal::TaskResult::ActivitySuccess {
                         id: act_id_clone,
-                        message: format!("Restarted successfully"),
+                        message: "Restarted successfully".to_string(),
                         result_id: None,
                     });
                 }
@@ -739,50 +672,62 @@ impl TerminalManager {
     }
 
     pub(crate) fn check_port_variables_and_continue(&mut self, instance_id: &str) {
-        if let Ok(raw_json) = self.client.fetch_instance_config_raw(instance_id) {
-            if let Ok(json) = json_engine::from_str::<ConfigValue>(&raw_json) {
+        let client = self.client.clone();
+        let tx = self.task_tx.clone();
+        let inst_id = instance_id.to_string();
+
+        std::thread::spawn(move || {
+            if let Ok(raw_json) = client.fetch_instance_config_raw(&inst_id)
+                && let Ok(json) = json_engine::from_str::<ConfigValue>(&raw_json)
+            {
                 let mut variables = Vec::new();
                 if let Some(vars) = json.get("variables").and_then(|v| v.as_object()) {
                     for (k, v) in vars {
-                        if let Some(val) = v.as_str() {
-                            if val.is_empty() {
-                                variables.push(PortVariableField {
-                                    label: k.clone(),
-                                    original_key: k.clone(),
-                                    original_val: "".to_string(),
-                                    field: InputField::new("".to_string()),
-                                });
-                            }
+                        if let Some(val) = v.as_str()
+                            && val.is_empty()
+                        {
+                            variables.push(PortVariableField {
+                                label: k.clone(),
+                                original_key: k.clone(),
+                                original_val: String::new(),
+                                field: InputField::new(String::new()),
+                                error: None,
+                            });
                         }
                     }
                 }
 
                 if !variables.is_empty() {
-                    self.active_form = Some(ActiveForm::PortVariables(PortVariablesForm {
-                        instance_id: instance_id.to_string(),
-                        variables,
-                        active_index: 0,
-                        raw_config_json: raw_json,
-                    }));
-                    self.show_status("CONFIGURE INSTANCE VARIABLES", 5000);
-                    return;
+                    let _ = tx.send(crate::terminal::TaskResult::OpenPortVariablesForm(
+                        PortVariablesForm {
+                            instance_id: inst_id,
+                            variables,
+                            active_index: 0,
+                            raw_config_json: raw_json,
+                        },
+                    ));
                 }
             }
-        }
-        // If no empty variables or if fetch fails, we just do nothing (the flow ends).
+        });
     }
 
     pub(crate) fn continue_to_env_editor(&mut self, instance_id: &str) {
-        if let Ok(example_content) = self.client.fetch_instance_env_example_raw(instance_id) {
-            let editor = crate::editor::TextEditor::new(
-                ".env".to_string(),
-                example_content,
-                "env".to_string(),
-                true,
-                Some(instance_id.to_string()),
-            );
-            self.editor_state = Some(editor);
-        }
+        let client = self.client.clone();
+        let tx = self.task_tx.clone();
+        let inst_id = instance_id.to_string();
+
+        std::thread::spawn(move || {
+            if let Ok(example_content) = client.fetch_instance_env_example_raw(&inst_id) {
+                let editor = crate::editor::TextEditor::new(
+                    ".env".to_string(),
+                    example_content,
+                    "env".to_string(),
+                    true,
+                    Some(inst_id),
+                );
+                let _ = tx.send(crate::terminal::TaskResult::OpenTextEditor(editor));
+            }
+        });
     }
 
     pub(crate) fn submit_port_variables(&mut self, form: PortVariablesForm) {
@@ -794,51 +739,56 @@ impl TerminalManager {
                 }
             }
             let updated_text = json_engine::to_string_pretty(&json);
-            match self.client.save_instance_config_raw(&form.instance_id, &updated_text) {
-                Ok(success) => {
-                    if success {
-                        self.show_status("VARIABLES SAVED. GENERATING CERTIFICATES...", 5000);
-                        
-                        let act_id = format!("generate-certs-{}", instance_id);
-                        self.activities.retain(|act| act.id != act_id);
+            self.show_status("SAVING VARIABLES & GENERATING CERTIFICATES...", 5000);
 
-                        let mut activity = Activity::new(act_id.clone(), "Generating SSL certs", self.format_instance_display_name(&instance_id));
-                        activity.push_step(ActivityStep::Spinner { status: "Generating certificates...".to_string() });
-                        self.activities.push(activity);
+            let act_id = format!("generate-certs-{}", instance_id);
+            self.activities.retain(|act| act.id != act_id);
 
-                        let client = self.client.clone();
-                        let tx = self.task_tx.clone();
-                        let instance_id_clone = instance_id.clone();
-                        let act_id_clone = act_id.clone();
+            let mut activity = Activity::new(act_id.clone(), "Generating SSL certs", self.format_instance_display_name(&instance_id));
+            activity.push_step(ActivityStep::Spinner { status: "Saving variables & generating certificates...".to_string() });
+            self.activities.push(activity);
 
-                        std::thread::spawn(move || {
-                            let cert_ok = client.send_command(
-                                "/api/instance/generate-certs",
-                                webergency_stack_core::json!({ "id": instance_id_clone }),
-                            );
-                                if cert_ok {
-                                    let _ = tx.send(crate::terminal::TaskResult::ActivitySuccess {
-                                        id: act_id_clone,
-                                        message: "Certificates generated successfully".to_string(),
-                                        result_id: Some(instance_id_clone),
-                                    });
-                                } else {
-                                    let _ = tx.send(crate::terminal::TaskResult::ActivityFailed {
-                                        id: act_id_clone,
-                                        message: "Certificate generation failed".to_string(),
-                                    });
-                                }
+            let client = self.client.clone();
+            let tx = self.task_tx.clone();
+            let instance_id_clone = instance_id.clone();
+            let act_id_clone = act_id.clone();
+
+            std::thread::spawn(move || {
+                match client.save_instance_config_raw(&instance_id_clone, &updated_text) {
+                    Ok(true) => {
+                        let cert_ok = client.send_command(
+                            "/api/instance/generate-certs",
+                            webergency_stack_core::json!({ "id": instance_id_clone }),
+                        );
+                        if cert_ok {
+                            let _ = tx.send(crate::terminal::TaskResult::ActivitySuccess {
+                                id: act_id_clone,
+                                message: "Certificates generated successfully".to_string(),
+                                result_id: Some(instance_id_clone),
                             });
                         } else {
-                            self.show_status("ERROR: DAEMON REJECTED CONFIG UPDATE.", 3000);
+                            let _ = tx.send(crate::terminal::TaskResult::ActivityFailed {
+                                id: act_id_clone,
+                                message: "Certificate generation failed".to_string(),
+                            });
                         }
                     }
+                    Ok(false) => {
+                        let _ = tx.send(crate::terminal::TaskResult::ActivityFailed {
+                            id: act_id_clone,
+                            message: "Daemon rejected config update".to_string(),
+                        });
+                    }
                     Err(e) => {
-                        self.show_status(&format!("ERROR SAVING CONFIG: {}", e), 3000);
+                        let _ = tx.send(crate::terminal::TaskResult::ActivityFailed {
+                            id: act_id_clone,
+                            message: format!("Error saving config: {}", e),
+                        });
                     }
                 }
-            }
+            });
         }
+    }
 
     pub(crate) fn execute_backup_instance( &mut self, instance_id: &str )
     {
@@ -878,5 +828,50 @@ impl TerminalManager {
             }
         });
     }
+}
 
+fn extract_sorted_versions_from_npm_view( data: &ConfigValue ) -> Vec<String>
+{
+    let mut versions = Vec::new();
+    let time_map = data.get( "time" ).and_then( |t| t.as_object() );
+
+    if let Some( arr ) = data.get( "versions" ).and_then( |v| v.as_array() )
+    {
+        for v in arr.iter().rev()
+        {
+            if let Some( s ) = v.as_str()
+            {
+                if let Some( tm ) = time_map
+                    && let Some( ts ) = tm.get( s ).and_then( |t| t.as_str() )
+                {
+                    let date_part = ts.split( 'T' ).next().unwrap_or( ts );
+                    versions.push( format!( "{} ({})", s, date_part ) );
+                }
+                else
+                {
+                    versions.push( s.to_string() );
+                }
+            }
+        }
+    }
+    else if let Some( s ) = data.get( "versions" ).and_then( |v| v.as_str() )
+    {
+        if let Some( tm ) = time_map
+            && let Some( ts ) = tm.get( s ).and_then( |t| t.as_str() )
+        {
+            let date_part = ts.split( 'T' ).next().unwrap_or( ts );
+            versions.push( format!( "{} ({})", s, date_part ) );
+        }
+        else
+        {
+            versions.push( s.to_string() );
+        }
+    }
+
+    if versions.is_empty()
+    {
+        versions.push( "(no versions found)".to_string() );
+    }
+
+    versions
 }

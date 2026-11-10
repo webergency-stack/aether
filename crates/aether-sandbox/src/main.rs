@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use aether_common::system;
-use webergency_stack_core::config::ConfigValue;
+use webergency_stack_core::codec::ConfigValue;
 
 mod dns;
 mod env;
@@ -186,7 +186,7 @@ async fn async_main()
         }
         else
         {
-            webergency_stack_core::config::json::from_str( &content ).unwrap_or( ConfigValue::Null )
+            webergency_stack_core::codec::json::from_str( &content ).unwrap_or( ConfigValue::Null )
         };
 
         if !instance_id_arg.is_empty() {
@@ -213,7 +213,7 @@ async fn async_main()
 
                 if let Some( limits_val ) = sb.get( "limits" )
                 {
-                    config_limits = webergency_stack_core::config::json::from_value( limits_val ).ok();
+                    config_limits = webergency_stack_core::codec::json::from_value( limits_val ).ok();
                 }
 
                 if let Some( cmd_arr ) = sb.get( "command" ).and_then( |v| v.as_array() )
@@ -242,17 +242,17 @@ async fn async_main()
 
                 if let Some( vpn ) = sb.get( "vpn" )
                 {
-                    config_vpn = webergency_stack_core::config::json::from_value( vpn ).ok();
+                    config_vpn = webergency_stack_core::codec::json::from_value( vpn ).ok();
                 }
 
                 if let Some( ing ) = sb.get( "ingress" )
                 {
-                    config_ingress = webergency_stack_core::config::json::from_value( ing ).ok();
+                    config_ingress = webergency_stack_core::codec::json::from_value( ing ).ok();
                 }
 
                 if let Some( rep_val ) = sb.get( "replicas" )
                 {
-                    config_replicas = webergency_stack_core::config::json::from_value( rep_val ).ok();
+                    config_replicas = webergency_stack_core::codec::json::from_value( rep_val ).ok();
                 }
 
                 if let Some( sids_val ) = sb.get( "replicaSandboxes" ).or_else( || sb.get( "replica_sandboxes" ) ).and_then( |v| v.as_array() )
@@ -306,12 +306,12 @@ async fn async_main()
 
                 if let Some( vpn ) = c.get( "vpn" )
                 {
-                    config_vpn = webergency_stack_core::config::json::from_value( vpn ).ok();
+                    config_vpn = webergency_stack_core::codec::json::from_value( vpn ).ok();
                 }
 
                 if let Some( ing ) = c.get( "ingress" )
                 {
-                    config_ingress = webergency_stack_core::config::json::from_value( ing ).ok();
+                    config_ingress = webergency_stack_core::codec::json::from_value( ing ).ok();
                 }
             }
             else
@@ -342,7 +342,7 @@ async fn async_main()
 
                 if let Some( vpn ) = config.get( "vpn" )
                 {
-                    config_vpn = webergency_stack_core::config::json::from_value( vpn ).ok();
+                    config_vpn = webergency_stack_core::codec::json::from_value( vpn ).ok();
                 }
             }
 
@@ -519,8 +519,8 @@ async fn async_main()
     let listen_addr_str = format!( "{}:{}", listen_host, dns_port );
     let std_udp_socket = UdpSocket::bind( &listen_addr_str ).expect( "Failed to bind UDP DNS socket" );
     std_udp_socket.set_nonblocking( true ).expect( "Failed to set UDP DNS socket non-blocking" );
-    let udp_socket = Arc::new( webergency_stack_core::rt::net::UdpSocket::from_std( std_udp_socket ).expect( "Failed to wrap UDP socket" ) );
-    let tcp_listener = webergency_stack_core::rt::net::TcpListener::bind( &listen_addr_str ).expect( "Failed to bind TCP DNS listener" );
+    let udp_socket = Arc::new( webergency_stack_core::net::UdpSocket::from_std( std_udp_socket ).expect( "Failed to wrap UDP socket" ) );
+    let tcp_listener = webergency_stack_core::net::TcpListener::bind( &listen_addr_str ).expect( "Failed to bind TCP DNS listener" );
     println!( "DNS UDP+TCP Proxy listening on {}", listen_addr_str );
 
     let system_dns = get_system_dns();
@@ -542,11 +542,10 @@ async fn async_main()
     };
     let initial_mtime = {
         let mut highest = fs::metadata(&p1).and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        if let Ok(m) = fs::metadata(&p2).and_then(|m| m.modified()) {
-            if m > highest {
+        if let Ok(m) = fs::metadata(&p2).and_then(|m| m.modified())
+            && m > highest {
                 highest = m;
             }
-        }
         highest
     };
 
@@ -592,31 +591,40 @@ async fn async_main()
         });
     }
 
-    // Spawn concurrent TCP DNS listener (RFC 1035 2-byte length prefix)
+    // Spawn concurrent TCP DNS listener (RFC 1035 / RFC 7766 2-byte length prefix with connection reuse)
     {
         let ctx = dns_ctx.clone();
         webergency_stack_core::rt::spawn( async move {
             loop {
                 if let Ok(( mut stream, src )) = tcp_listener.accept().await {
+                    let _ = stream.set_nodelay( true );
                     let ctx_clone = ctx.clone();
                     webergency_stack_core::rt::spawn( async move {
                         let _permit = ctx_clone.semaphore.acquire().await;
-                        let mut len_buf = [0u8; 2];
-                        if !matches!( webergency_stack_core::rt::time::timeout( Duration::from_secs( 3 ), stream.read_exact( &mut len_buf ) ).await, Ok( Ok( _ ) ) ) {
-                            return;
-                        }
-                        let msg_len = u16::from_be_bytes( len_buf ) as usize;
-                        if msg_len < 12 || msg_len > 65535 {
-                            return;
-                        }
-                        let mut msg_buf = vec![0u8; msg_len];
-                        if !matches!( webergency_stack_core::rt::time::timeout( Duration::from_secs( 3 ), stream.read_exact( &mut msg_buf ) ).await, Ok( Ok( _ ) ) ) {
-                            return;
-                        }
-                        if let Some( resp ) = process_dns_query( ctx_clone.clone(), msg_buf, src, true ).await {
-                            let resp_len = ( resp.len() as u16 ).to_be_bytes();
-                            let _ = stream.write_all( &resp_len ).await;
-                            let _ = stream.write_all( &resp ).await;
+                        loop {
+                            let mut len_buf = [0u8; 2];
+                            if !matches!( webergency_stack_core::rt::time::timeout( Duration::from_secs( 3 ), stream.read_exact( &mut len_buf ) ).await, Ok( Ok( _ ) ) ) {
+                                break;
+                            }
+                            let msg_len = u16::from_be_bytes( len_buf ) as usize;
+                            if !(12..=65535).contains(&msg_len) {
+                                break;
+                            }
+                            let mut msg_buf = vec![0u8; msg_len];
+                            if !matches!( webergency_stack_core::rt::time::timeout( Duration::from_secs( 3 ), stream.read_exact( &mut msg_buf ) ).await, Ok( Ok( _ ) ) ) {
+                                break;
+                            }
+                            if let Some( resp ) = process_dns_query( ctx_clone.clone(), msg_buf, src, true ).await {
+                                let mut frame = Vec::with_capacity( 2 + resp.len() );
+                                frame.extend_from_slice( &( resp.len() as u16 ).to_be_bytes() );
+                                frame.extend_from_slice( &resp );
+                                if stream.write_all( &frame ).await.is_err() {
+                                    break;
+                                }
+                                let _ = stream.flush().await;
+                            } else {
+                                break;
+                            }
                         }
                     });
                 }
@@ -637,8 +645,7 @@ async fn async_main()
 
     // --- Nginx reverse proxy setup ---
     if !no_nginx_flag && !config_ports.is_empty()
-    {
-        if let Some( nginx_config ) = system::generate_nginx_config(
+        && let Some( nginx_config ) = system::generate_nginx_config(
             &instance_id,
             sandbox_id,
             &config_ports,
@@ -649,7 +656,6 @@ async fn async_main()
         {
             let _ = system::setup_nginx_proxy( &instance_id, &nginx_config );
         }
-    }
 
     let replica_count = config_replicas.as_ref().map( |r| std::cmp::max( r.count, 1 ) ).unwrap_or( 1 );
     let replica_mode = config_replicas.as_ref().map( |r| r.mode.as_str() ).unwrap_or( "pod" );
@@ -679,8 +685,7 @@ async fn async_main()
             {
                 let mut sim_dir = pod_dir.clone();
                 if let Some( path_str ) = pod_dir.to_str()
-                {
-                    if path_str.contains( "sandbox/instances" )
+                    && path_str.contains( "sandbox/instances" )
                     {
                         let pkg_dir_str = path_str.replace( "sandbox/instances", "sandbox/packages" );
                         let pkg_dir = Path::new( &pkg_dir_str );
@@ -689,7 +694,6 @@ async fn async_main()
                             sim_dir = pkg_dir.to_path_buf();
                         }
                     }
-                }
 
                 println!( "Launching dry-run worker [{}] simulation: port {} in {}", w, worker_port, sim_dir.to_string_lossy() );
 
@@ -789,8 +793,7 @@ async fn async_main()
         {
             let mut sim_dir = pod_dir.clone();
             if let Some( path_str ) = pod_dir.to_str()
-            {
-                if path_str.contains( "sandbox/instances" )
+                && path_str.contains( "sandbox/instances" )
                 {
                     let pkg_dir_str = path_str.replace( "sandbox/instances", "sandbox/packages" );
                     let pkg_dir = Path::new( &pkg_dir_str );
@@ -799,7 +802,6 @@ async fn async_main()
                         sim_dir = pkg_dir.to_path_buf();
                     }
                 }
-            }
 
             println!( "========================================" );
             println!( "             DRY RUN MODE               " );
@@ -892,11 +894,11 @@ async fn async_main()
         for _ in 0..15
         {
             let status = Command::new( container_tool )
-                .args( &[ "inspect", "--format", "{{.State.Running}}", &check_container ] )
+                .args( [ "inspect", "--format", "{{.State.Running}}", &check_container ] )
                 .stdout( Stdio::null() )
                 .stderr( Stdio::null() )
                 .status();
-            if status.map_or( false, |s| s.success() )
+            if status.is_ok_and( |s| s.success() )
             {
                 break;
             }
@@ -980,11 +982,10 @@ async fn async_main()
         static SIG_SENDER: std::sync::Mutex<Option<webergency_stack_core::rt::sync::mpsc::Sender<bool>>> = std::sync::Mutex::new( None );
         *SIG_SENDER.lock().unwrap() = Some( sig_tx );
         extern "C" fn handle_signal( _: std::ffi::c_int ) {
-            if let Ok( guard ) = SIG_SENDER.lock() {
-                if let Some( ref tx ) = *guard {
+            if let Ok( guard ) = SIG_SENDER.lock()
+                && let Some( ref tx ) = *guard {
                     let _ = tx.try_send( true );
                 }
-            }
         }
         #[cfg(unix)]
         unsafe {
@@ -1166,6 +1167,9 @@ mod tests {
         assert!(conf.contains("client_max_body_size 50m;"));
         assert!(conf.contains("proxy_read_timeout 120s;"));
         assert!(conf.contains("proxy_send_timeout 120s;"));
+        assert!(conf.contains("proxy_next_upstream error timeout invalid_header http_502 http_503 http_504;"));
+        assert!(conf.contains("proxy_next_upstream_tries 2;"));
+        assert!(conf.contains("proxy_next_upstream_timeout 500ms;"));
     }
 
     #[test]

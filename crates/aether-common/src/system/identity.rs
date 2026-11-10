@@ -5,8 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use webergency_stack_core::config::{ConfigValue, ToJson, FromJson};
-use webergency_stack_core::crypto::{
+use webergency_stack_core::codec::{ConfigValue, ToJson, FromJson};
+pub use webergency_stack_core::security::auth::{
+    ALL_TENANTS_ID, ApiKeyRecord, Capability, DEFAULT_TENANT_ID, ScopedPrincipal,
+};
+use webergency_stack_core::security::crypto::{
     constant_time_eq as core_constant_time_eq,
     random_bytes, Sha256, to_hex,
     argon2::{hash_password_with_params, verify_password as core_verify_password},
@@ -27,23 +30,69 @@ pub const SESSION_PERSIST_DEBOUNCE_SECS: u64 = 60;
 pub enum Role {
     Readonly,
     Edit,
+    MetricsViewer,
+    PodOperator,
+    PodDeployer,
+    PodDeleter,
+    UserManager,
+    TenantAdmin,
+    SuperReader,
+    SuperAdmin,
+}
+
+impl Role {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Role::Readonly => "readonly",
+            Role::Edit => "edit",
+            Role::MetricsViewer => "metrics_viewer",
+            Role::PodOperator => "pod_operator",
+            Role::PodDeployer => "pod_deployer",
+            Role::PodDeleter => "pod_deleter",
+            Role::UserManager => "user_manager",
+            Role::TenantAdmin => "tenant_admin",
+            Role::SuperReader => "super_reader",
+            Role::SuperAdmin => "super_admin",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "readonly" | "viewer" | "reader" => Some(Role::Readonly),
+            "edit" => Some(Role::Edit),
+            "metrics_viewer" | "metrics" | "metrics_only" | "metrics_reader" => {
+                Some(Role::MetricsViewer)
+            }
+            "pod_operator" | "pod_updater" | "operator" => Some(Role::PodOperator),
+            "pod_deployer" | "deployer" => Some(Role::PodDeployer),
+            "pod_deleter" | "deleter" => Some(Role::PodDeleter),
+            "user_manager" | "user_admin" => Some(Role::UserManager),
+            "tenant_admin" | "tenantadmin" => Some(Role::TenantAdmin),
+            "super_reader" | "super_read" | "global_viewer" | "global_readonly" => {
+                Some(Role::SuperReader)
+            }
+            "super_admin" | "superadmin" | "admin" | "root" => Some(Role::SuperAdmin),
+            _ => None,
+        }
+    }
+
+    pub fn default_capabilities(&self) -> Vec<Capability> {
+        ScopedPrincipal::new("_", self.as_str(), DEFAULT_TENANT_ID, Vec::new(), false)
+            .capabilities
+    }
 }
 
 impl ToJson for Role {
     fn to_json(&self) -> ConfigValue {
-        ConfigValue::String(match self {
-            Role::Readonly => "readonly".to_string(),
-            Role::Edit => "edit".to_string(),
-        })
+        ConfigValue::String(self.as_str().to_string())
     }
 }
 
 impl FromJson for Role {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
-        match val.as_str() {
-            Some("readonly") => Ok(Role::Readonly),
-            Some("edit") => Ok(Role::Edit),
-            other => Err(format!("Unknown role: {:?}", other)),
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
+        match val.as_str().and_then(Role::parse) {
+            Some(r) => Ok(r),
+            None => Err(format!("Unknown role: {:?}", val.as_str()).into()),
         }
     }
 }
@@ -52,19 +101,104 @@ impl FromJson for Role {
 pub struct UserPrincipal {
     pub name: String,
     pub role: Role,
+    pub tenant_id: String,
+    pub permissions: Vec<Capability>,
+    pub is_api_key: bool,
 }
 
 impl UserPrincipal {
+    pub fn new_simple(name: impl Into<String>, role: Role) -> Self {
+        let tenant_id = match role {
+            Role::SuperReader | Role::SuperAdmin => ALL_TENANTS_ID.to_string(),
+            _ => DEFAULT_TENANT_ID.to_string(),
+        };
+        Self {
+            name: name.into(),
+            role,
+            tenant_id,
+            permissions: Vec::new(),
+            is_api_key: false,
+        }
+    }
+
+    pub fn to_scoped(&self) -> ScopedPrincipal {
+        ScopedPrincipal::new(
+            &self.name,
+            self.role.as_str(),
+            &self.tenant_id,
+            self.permissions.clone(),
+            self.is_api_key,
+        )
+    }
+
+    pub fn is_global_scope(&self) -> bool {
+        self.to_scoped().is_global_scope()
+    }
+
+    pub fn can_access_tenant(&self, target_tenant: &str) -> bool {
+        self.to_scoped().can_access_tenant(target_tenant)
+    }
+
+    pub fn has_capability(&self, cap: Capability) -> bool {
+        self.to_scoped().has_capability(cap)
+    }
+
+    pub fn has_capability_for_tenant(&self, cap: Capability, target_tenant: &str) -> bool {
+        self.to_scoped().has_capability_for_tenant(cap, target_tenant)
+    }
+
+    pub fn may_read_metrics(&self) -> bool {
+        self.has_capability(Capability::MetricsRead)
+    }
+
+    pub fn may_read_state(&self) -> bool {
+        self.has_capability(Capability::StateRead)
+    }
+
     pub fn may_see_secrets(&self) -> bool {
-        matches!(self.role, Role::Edit)
+        self.has_capability(Capability::SecretsRead)
+    }
+
+    pub fn may_see_logs(&self) -> bool {
+        self.has_capability(Capability::LogsRead)
+    }
+
+    pub fn may_create_pod(&self) -> bool {
+        self.has_capability(Capability::PodCreate)
+    }
+
+    pub fn may_update_pod(&self) -> bool {
+        self.has_capability(Capability::PodUpdate)
+    }
+
+    pub fn may_delete_pod(&self) -> bool {
+        self.has_capability(Capability::PodDelete)
+    }
+
+    pub fn may_manage_backups(&self) -> bool {
+        self.has_capability(Capability::BackupManage)
     }
 
     pub fn may_change_state(&self) -> bool {
-        matches!(self.role, Role::Edit)
+        self.may_create_pod()
+            || self.may_update_pod()
+            || self.may_delete_pod()
+            || self.may_manage_backups()
+            || self.may_manage_users()
     }
 
     pub fn may_manage_users(&self) -> bool {
-        matches!(self.role, Role::Edit)
+        self.has_capability(Capability::UserManage)
+    }
+
+    pub fn can_manage_identity(
+        &self,
+        target_tenant: &str,
+        target_role: &str,
+        target_caps: &[Capability],
+    ) -> bool {
+        self.to_scoped()
+            .can_manage_identity(target_tenant, target_role, target_caps)
     }
 }
 
@@ -72,6 +206,8 @@ impl UserPrincipal {
 struct UserRecord {
     name: String,
     role: Role,
+    tenant_id: String,
+    permissions: Vec<Capability>,
     password_hash: String,
 }
 
@@ -80,16 +216,25 @@ impl ToJson for UserRecord {
         webergency_stack_core::json!({
             "name": self.name,
             "role": self.role,
+            "tenant_id": self.tenant_id,
+            "permissions": self.permissions,
             "password_hash": self.password_hash
         })
     }
 }
 
 impl FromJson for UserRecord {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
+        let role: Role = val.get_as("role")?;
+        let default_tenant = match role {
+            Role::SuperReader | Role::SuperAdmin => ALL_TENANTS_ID.to_string(),
+            _ => DEFAULT_TENANT_ID.to_string(),
+        };
         Ok(Self {
             name: val.get_as("name")?,
-            role: val.get_as("role")?,
+            role,
+            tenant_id: val.get_as_or("tenant_id", default_tenant),
+            permissions: val.get_as_or("permissions", Vec::new()),
             password_hash: val.get_as("password_hash")?,
         })
     }
@@ -115,7 +260,7 @@ impl ToJson for SessionRecord {
 }
 
 impl FromJson for SessionRecord {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             id: val.get_as("id")?,
             user: val.get_as("user")?,
@@ -139,7 +284,7 @@ impl ToJson for UserFile {
 }
 
 impl FromJson for UserFile {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             users: val.get_as_or("users", Vec::new()),
         })
@@ -160,9 +305,30 @@ impl ToJson for SessionFile {
 }
 
 impl FromJson for SessionFile {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             sessions: val.get_as_or("sessions", Vec::new()),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ApiKeyFile {
+    api_keys: Vec<ApiKeyRecord>,
+}
+
+impl ToJson for ApiKeyFile {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "api_keys": self.api_keys
+        })
+    }
+}
+
+impl FromJson for ApiKeyFile {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
+        Ok(Self {
+            api_keys: val.get_as_or("api_keys", Vec::new()),
         })
     }
 }
@@ -171,6 +337,7 @@ impl FromJson for SessionFile {
 struct IdentityInner {
     users_cache: Option<UserFile>,
     sessions_cache: Option<SessionFile>,
+    api_keys_cache: Option<ApiKeyFile>,
     last_persisted_unix: HashMap<String, u64>,
 }
 
@@ -226,9 +393,43 @@ impl IdentityStore {
         Ok(inner.sessions_cache.as_mut().unwrap())
     }
 
+    fn ensure_api_keys_loaded<'a>(
+        &self,
+        inner: &'a mut IdentityInner,
+    ) -> Result<&'a mut ApiKeyFile, String> {
+        if inner.api_keys_cache.is_none() {
+            let loaded = self.load_api_keys()?;
+            inner.api_keys_cache = Some(loaded);
+        }
+        Ok(inner.api_keys_cache.as_mut().unwrap())
+    }
+
     pub fn create_user(&self, name: &str, password: &str, role: Role) -> Result<(), String> {
+        let default_tenant = match role {
+            Role::SuperReader | Role::SuperAdmin => ALL_TENANTS_ID,
+            _ => DEFAULT_TENANT_ID,
+        };
+        self.create_user_scoped(name, password, role, default_tenant, Vec::new())
+    }
+
+    pub fn create_user_scoped(
+        &self,
+        name: &str,
+        password: &str,
+        role: Role,
+        tenant_id: &str,
+        permissions: Vec<Capability>,
+    ) -> Result<(), String> {
         validate_name(name)?;
         validate_password_length(password)?;
+        let clean_tenant = if tenant_id.trim().is_empty() {
+            match role {
+                Role::SuperReader | Role::SuperAdmin => ALL_TENANTS_ID.to_string(),
+                _ => DEFAULT_TENANT_ID.to_string(),
+            }
+        } else {
+            tenant_id.trim().to_string()
+        };
         let hash = hash_password(password)?;
         let mut inner = self.lock.lock().map_err(|_| "identity lock poisoned".to_string())?;
         let file = self.ensure_users_loaded(&mut inner)?;
@@ -238,13 +439,59 @@ impl IdentityStore {
         file.users.push(UserRecord {
             name: name.to_string(),
             role,
+            tenant_id: clean_tenant,
+            permissions,
             password_hash: hash,
         });
         let snapshot = file.clone();
         self.save_users(&snapshot)
     }
 
+    pub fn list_users(&self, tenant_filter: Option<&str>) -> Result<Vec<UserPrincipal>, String> {
+        let mut inner = self.lock.lock().map_err(|_| "identity lock poisoned".to_string())?;
+        let file = self.ensure_users_loaded(&mut inner)?;
+        let mut out = Vec::new();
+        for u in &file.users {
+            if let Some(tf) = tenant_filter
+                && tf != ALL_TENANTS_ID
+                && u.tenant_id != tf
+            {
+                continue;
+            }
+            out.push(UserPrincipal {
+                name: u.name.clone(),
+                role: u.role,
+                tenant_id: u.tenant_id.clone(),
+                permissions: u.permissions.clone(),
+                is_api_key: false,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn get_user(&self, name: &str) -> Result<Option<UserPrincipal>, String> {
+        let mut inner = self.lock.lock().map_err(|_| "identity lock poisoned".to_string())?;
+        let file = self.ensure_users_loaded(&mut inner)?;
+        Ok(file.users.iter().find(|u| u.name == name).map(|u| UserPrincipal {
+            name: u.name.clone(),
+            role: u.role,
+            tenant_id: u.tenant_id.clone(),
+            permissions: u.permissions.clone(),
+            is_api_key: false,
+        }))
+    }
+
     pub fn set_role(&self, name: &str, role: Role) -> Result<(), String> {
+        self.set_user_access(name, role, None, None)
+    }
+
+    pub fn set_user_access(
+        &self,
+        name: &str,
+        role: Role,
+        tenant_id: Option<String>,
+        permissions: Option<Vec<Capability>>,
+    ) -> Result<(), String> {
         let mut inner = self.lock.lock().map_err(|_| "identity lock poisoned".to_string())?;
         let file = self.ensure_users_loaded(&mut inner)?;
         let user = file
@@ -253,6 +500,12 @@ impl IdentityStore {
             .find(|u| u.name == name)
             .ok_or_else(|| "user not found".to_string())?;
         user.role = role;
+        if let Some(t) = tenant_id {
+            user.tenant_id = t;
+        }
+        if let Some(p) = permissions {
+            user.permissions = p;
+        }
         let snapshot = file.clone();
         self.save_users(&snapshot)
     }
@@ -265,6 +518,7 @@ impl IdentityStore {
             ref mut users_cache,
             ref mut sessions_cache,
             ref mut last_persisted_unix,
+            ..
         } = *inner;
         let file = users_cache.as_mut().unwrap();
         let before = file.users.len();
@@ -284,6 +538,106 @@ impl IdentityStore {
             self.save_sessions(sessions)?;
         }
         self.save_users(file)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_api_key(
+        &self,
+        name: &str,
+        tenant_id: &str,
+        role: Role,
+        permissions: Vec<Capability>,
+        created_by: &str,
+        now_unix: u64,
+        expires_at_unix: Option<u64>,
+    ) -> Result<(String, ApiKeyRecord), String> {
+        validate_name(name)?;
+        let (raw_key, record) = ApiKeyRecord::generate(
+            name,
+            tenant_id,
+            role.as_str(),
+            permissions,
+            created_by,
+            now_unix,
+            expires_at_unix,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let mut inner = self.lock.lock().map_err(|_| "identity lock poisoned".to_string())?;
+        let file = self.ensure_api_keys_loaded(&mut inner)?;
+        file.api_keys.push(record.clone());
+        let snapshot = file.clone();
+        self.save_api_keys(&snapshot)?;
+        Ok((raw_key, record))
+    }
+
+    pub fn list_api_keys(&self, tenant_filter: Option<&str>) -> Result<Vec<ApiKeyRecord>, String> {
+        let mut inner = self.lock.lock().map_err(|_| "identity lock poisoned".to_string())?;
+        let file = self.ensure_api_keys_loaded(&mut inner)?;
+        let mut out = Vec::new();
+        for k in &file.api_keys {
+            if let Some(tf) = tenant_filter
+                && tf != ALL_TENANTS_ID
+                && k.tenant_id != tf
+            {
+                continue;
+            }
+            out.push(k.clone());
+        }
+        Ok(out)
+    }
+
+    pub fn revoke_api_key(
+        &self,
+        id_or_name: &str,
+        allowed_tenant: Option<&str>,
+    ) -> Result<(), String> {
+        let mut inner = self.lock.lock().map_err(|_| "identity lock poisoned".to_string())?;
+        let file = self.ensure_api_keys_loaded(&mut inner)?;
+        let before = file.api_keys.len();
+        file.api_keys.retain(|k| {
+            let matches_id_or_name = k.id == id_or_name || k.name == id_or_name;
+            if !matches_id_or_name {
+                return true;
+            }
+            if let Some(tenant) = allowed_tenant
+                && tenant != ALL_TENANTS_ID
+                && k.tenant_id != tenant
+            {
+                return true;
+            }
+            false
+        });
+        if file.api_keys.len() == before {
+            return Err("api key not found".to_string());
+        }
+        let snapshot = file.clone();
+        self.save_api_keys(&snapshot)
+    }
+
+    pub fn validate_api_key(
+        &self,
+        raw_key: &str,
+        now_unix: u64,
+    ) -> Result<Option<UserPrincipal>, String> {
+        if raw_key.is_empty() {
+            return Ok(None);
+        }
+        let mut inner = self.lock.lock().map_err(|_| "identity lock poisoned".to_string())?;
+        let file = self.ensure_api_keys_loaded(&mut inner)?;
+        for rec in &file.api_keys {
+            if rec.matches_raw_key(raw_key, now_unix) {
+                let role = Role::parse(&rec.role).unwrap_or(Role::Readonly);
+                return Ok(Some(UserPrincipal {
+                    name: rec.name.clone(),
+                    role,
+                    tenant_id: rec.tenant_id.clone(),
+                    permissions: rec.capabilities.clone(),
+                    is_api_key: true,
+                }));
+            }
+        }
+        Ok(None)
     }
 
     pub fn sign_in(&self, name: &str, password: &str, now_unix: u64) -> Result<String, String> {
@@ -326,6 +680,9 @@ impl IdentityStore {
         if raw_id.is_empty() {
             return Ok(None);
         }
+        if raw_id.starts_with("wbg_ak_") {
+            return self.validate_api_key(raw_id, now_unix);
+        }
         let id_hash = hash_session_token(raw_id);
         let mut inner = self.lock.lock().map_err(|_| "identity lock poisoned".to_string())?;
         self.ensure_users_loaded(&mut inner)?;
@@ -334,7 +691,8 @@ impl IdentityStore {
         let last_persisted = inner.last_persisted_unix.get(&id_hash).copied().unwrap_or(0);
         let sessions = inner.sessions_cache.as_mut().unwrap();
         let Some(idx) = sessions.sessions.iter().position(|s| constant_time_eq(&s.id, &id_hash)) else {
-            return Ok(None);
+            drop(inner);
+            return self.validate_api_key(raw_id, now_unix);
         };
         let session = &sessions.sessions[idx];
         let idle = now_unix.saturating_sub(session.last_seen_unix);
@@ -365,6 +723,9 @@ impl IdentityStore {
         Ok(Some(UserPrincipal {
             name: user.name.clone(),
             role: user.role,
+            tenant_id: user.tenant_id.clone(),
+            permissions: user.permissions.clone(),
+            is_api_key: false,
         }))
     }
 
@@ -407,6 +768,14 @@ impl IdentityStore {
     fn save_sessions(&self, file: &SessionFile) -> Result<(), String> {
         save_json(&self.dir.join("sessions.json"), file)
     }
+
+    fn load_api_keys(&self) -> Result<ApiKeyFile, String> {
+        load_json(&self.dir.join("apikeys.json"))
+    }
+
+    fn save_api_keys(&self, file: &ApiKeyFile) -> Result<(), String> {
+        save_json(&self.dir.join("apikeys.json"), file)
+    }
 }
 
 fn validate_name(name: &str) -> Result<(), String> {
@@ -425,7 +794,7 @@ fn validate_password_length(password: &str) -> Result<(), String> {
 
 fn hash_password(password: &str) -> Result<String, String> {
     let salt = random_bytes(16).map_err(|e| e.to_string())?;
-    hash_password_with_params(password, &salt, ARGON2_M_KIB, ARGON2_T, ARGON2_P, 32)
+    hash_password_with_params(password, &salt, ARGON2_M_KIB, ARGON2_T, ARGON2_P, 32).map_err(|e| e.to_string())
 }
 
 fn verify_password(password: &str, encoded: &str) -> bool {
@@ -442,14 +811,14 @@ fn load_json<T: FromJson + Default>(path: &Path) -> Result<T, String> {
         return Ok(T::default());
     }
     let raw = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    webergency_stack_core::config::json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))
+    webergency_stack_core::codec::json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))
 }
 
 fn save_json<T: ToJson>(path: &Path, value: &T) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
-    let raw = webergency_stack_core::config::json::to_vec(value);
+    let raw = webergency_stack_core::codec::json::to_vec(value);
     let tmp = path.with_extension("json.tmp");
     {
         let mut options = OpenOptions::new();
@@ -468,6 +837,11 @@ fn save_json<T: ToJson>(path: &Path, value: &T) -> Result<(), String> {
 pub fn default_identity_dir() -> PathBuf {
     if let Ok(path) = std::env::var("AETHER_IDENTITY_DIR") {
         return PathBuf::from(path);
+    }
+    if let Ok(cfg) = std::env::var("AETHER_CONFIG")
+        && let Some(parent) = Path::new(&cfg).parent()
+    {
+        return parent.to_path_buf();
     }
     PathBuf::from("/etc/aether")
 }
@@ -575,20 +949,68 @@ mod tests {
 
     #[test]
     fn readonly_cannot_see_secrets_or_change_users_edit_can() {
-        let readonly = UserPrincipal {
-            name: "look".into(),
-            role: Role::Readonly,
-        };
-        let edit = UserPrincipal {
-            name: "change".into(),
-            role: Role::Edit,
-        };
+        let readonly = UserPrincipal::new_simple("look", Role::Readonly);
+        let edit = UserPrincipal::new_simple("change", Role::Edit);
         assert!(!readonly.may_see_secrets());
         assert!(!readonly.may_change_state());
         assert!(!readonly.may_manage_users());
         assert!(edit.may_see_secrets());
         assert!(edit.may_change_state());
         assert!(edit.may_manage_users());
+    }
+
+    #[test]
+    fn scoped_api_keys_and_super_user_roles_work() {
+        let store = store();
+        let now = 1_700_000_000;
+        let (raw_metrics_key, _) = store
+            .create_api_key(
+                "prom-key",
+                "tenant-a",
+                Role::MetricsViewer,
+                vec![],
+                "admin",
+                now,
+                None,
+            )
+            .unwrap();
+        let p = store
+            .validate_session(&raw_metrics_key, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.tenant_id, "tenant-a");
+        assert!(p.may_read_metrics());
+        assert!(!p.may_read_state());
+        assert!(!p.may_update_pod());
+        assert!(!p.can_access_tenant("tenant-b"));
+
+        let (raw_pod_key, _) = store
+            .create_api_key(
+                "pod-updater",
+                "tenant-a",
+                Role::PodOperator,
+                vec![],
+                "admin",
+                now,
+                None,
+            )
+            .unwrap();
+        let p_pod = store.validate_session(&raw_pod_key, now).unwrap().unwrap();
+        assert!(p_pod.may_update_pod());
+        assert!(!p_pod.may_delete_pod());
+        assert!(p_pod.has_capability_for_tenant(Capability::PodUpdate, "tenant-a"));
+        assert!(!p_pod.has_capability_for_tenant(Capability::PodUpdate, "tenant-b"));
+
+        store
+            .create_user_scoped("auditor", "correct-horse", Role::SuperReader, "*", vec![])
+            .unwrap();
+        let sess = store.sign_in("auditor", "correct-horse", now).unwrap();
+        let p_super_read = store.validate_session(&sess, now).unwrap().unwrap();
+        assert!(p_super_read.is_global_scope());
+        assert!(p_super_read.can_access_tenant("tenant-a"));
+        assert!(p_super_read.can_access_tenant("tenant-b"));
+        assert!(p_super_read.may_read_state());
+        assert!(!p_super_read.may_update_pod());
     }
 
     #[test]

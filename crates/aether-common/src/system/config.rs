@@ -1,4 +1,4 @@
-use webergency_stack_core::config::{ConfigValue, ToJson, FromJson};
+use webergency_stack_core::codec::{ConfigValue, ToJson, FromJson};
 use std::path::PathBuf;
 #[cfg(not(test))]
 use std::sync::Mutex;
@@ -19,7 +19,7 @@ impl ToJson for VpnSandboxConfig {
 }
 
 impl FromJson for VpnSandboxConfig {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             interface: val.get_as("interface")?,
             allowed_ips: val.get_as_or("allowedIPs", val.get_as_or("allowed_ips", Vec::new())),
@@ -44,7 +44,7 @@ impl ToJson for NpmRegistryConfig {
 }
 
 impl FromJson for NpmRegistryConfig {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             url: val.get_as("url")?,
             token: val.get_as_opt("token")?,
@@ -69,7 +69,7 @@ impl ToJson for NpmConfig {
 }
 
 impl FromJson for NpmConfig {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             registries: val.get_as_or("registries", std::collections::HashMap::new()),
             organizations: val.get_as_or("organizations", std::collections::HashMap::new()),
@@ -108,7 +108,7 @@ impl ToJson for AetherConfig {
 }
 
 impl FromJson for AetherConfig {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         let def = Self::default();
         Ok(Self {
             runtime: val.get_as_or("runtime", def.runtime),
@@ -145,12 +145,11 @@ pub fn runtime_limit_args(cpu: Option<f64>, memory: Option<&str>) -> Vec<String>
     if let Some(cpu) = cpu {
         args.push(format!("--cpus={}", cpu));
     }
-    if let Some(mem) = memory {
-        if !mem.is_empty() {
+    if let Some(mem) = memory
+        && !mem.is_empty() {
             args.push("-m".to_string());
             args.push(mem.to_string());
         }
-    }
     args
 }
 fn default_vpn_interface() -> String { "wg0".to_string() }
@@ -175,6 +174,11 @@ impl Default for AetherConfig
 
 pub fn get_config_path() -> std::path::PathBuf
 {
+    if let Ok( custom ) = std::env::var( "AETHER_CONFIG" )
+        && !custom.trim().is_empty()
+    {
+        return std::path::PathBuf::from( custom );
+    }
     std::path::Path::new( "/etc/aether/aether.yml" ).to_path_buf()
 }
 

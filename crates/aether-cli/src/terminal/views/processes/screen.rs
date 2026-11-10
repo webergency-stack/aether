@@ -1,92 +1,124 @@
-use crate::terminal::{TerminalManager, TouchRegion, ClickAction, SortBy};
-use crate::terminal::utils::{format_uptime, format_duration_from_timestamp, StringExt};
+use aether_common::system::utils::format_duration_from_timestamp;
+use crate::terminal::table::{self, SortDirection};
+use crate::terminal::{ClickAction, SortBy, TerminalManager};
+use webergency_stack_core::cli::tui::{
+    AnsiStringExt as StringExt, DataTableRow, DataTableSpec, InteractiveHeader, PaginatorStyle,
+    UiNode, format_uptime, update_scroll_offset,
+};
 
-pub fn draw_left_pane(
+pub fn build_left_header(mgr: &TerminalManager, left_width: usize) -> InteractiveHeader<ClickAction> {
+    let cols = table::processes_columns();
+    let layout = table::compute_layout(&cols, left_width);
+
+    let sort_col = if mgr.process_tree_mode {
+        None
+    } else {
+        Some(match mgr.sort_by {
+            SortBy::Pid => 0,
+            SortBy::Cpu => 2,
+            SortBy::Mem => 3,
+            SortBy::Rss => 4,
+            SortBy::Command => 7,
+        })
+    };
+    let sort_dir = if mgr.sort_desc {
+        SortDirection::Desc
+    } else {
+        SortDirection::Asc
+    };
+
+    layout.build_interactive_header(&cols, 0, sort_col, sort_dir, |idx| match idx {
+        0 | 1 => Some(ClickAction::SortProcesses(SortBy::Pid)),
+        2 => Some(ClickAction::SortProcesses(SortBy::Cpu)),
+        3 => Some(ClickAction::SortProcesses(SortBy::Mem)),
+        4 => Some(ClickAction::SortProcesses(SortBy::Rss)),
+        7 => Some(ClickAction::SortProcesses(SortBy::Command)),
+        _ => None,
+    })
+}
+
+pub fn build_left_pane(
     mgr: &mut TerminalManager,
     left_width: usize,
     view_height: usize,
-    regions: &mut Vec<TouchRegion>,
-    header_y: usize,
-) -> Vec<String> {
-    crate::terminal::utils::calculate_scroll_offset(
+) -> UiNode<ClickAction> {
+    update_scroll_offset(
         mgr.selected_index,
         &mut mgr.scroll_offset,
         view_height,
         mgr.filtered_processes.len(),
     );
 
-    // Register column headers sorting click regions once
-    register_sort_headers(regions, left_width, header_y);
+    let cols = table::processes_columns();
+    let layout = table::compute_layout(&cols, left_width);
 
-    let mut lines = Vec::new();
+    let scroll_offset = mgr.scroll_offset;
+    let total_items = mgr.filtered_processes.len();
+    let mut rows = Vec::with_capacity(view_height);
 
     for i in 0..view_height {
-        let proc_index = mgr.scroll_offset + i;
-        let line = if mgr.scroll_offset > 0 && i == 0 {
-            mgr.format_more_indicator(mgr.scroll_offset + 1, true, left_width)
-        } else if mgr.filtered_processes.len() > mgr.scroll_offset + view_height && i == view_height - 1 {
-            let remaining = mgr.filtered_processes.len() - (mgr.scroll_offset + view_height - 1);
-            mgr.format_more_indicator(remaining, false, left_width)
-        } else if proc_index < mgr.filtered_processes.len() {
-            regions.push(TouchRegion {
-                bounds_x: 0..left_width,
-                bounds_y: (header_y + 1 + i)..(header_y + 2 + i),
-                z_index: 0,
-                action: ClickAction::SelectProcessRow(proc_index),
-            });
+        let proc_index = scroll_offset + i;
+        if proc_index < total_items {
             let proc = &mgr.filtered_processes[proc_index];
             let is_selected = proc_index == mgr.selected_index;
 
             let prefix = if is_selected { "·" } else { " " };
             let col_pid = format!("{}{}", prefix, proc.pid.to_string().pad_start(5));
-            let col_ppid = if left_width >= 55 { proc.ppid.to_string().pad_start(6) } else { "".to_string() };
-            let col_cpu = format!("{:.1}%", proc.cpu).pad_start(6);
-            let col_mem = if left_width >= 48 { format!("{:.1}%", proc.mem).pad_start(6) } else { "".to_string() };
-            let col_rss = if left_width >= 60 { mgr.format_rss(proc.rss).pad_start(8) } else { "".to_string() };
-            let col_state = if left_width >= 52 { proc.state.chars().take(5).collect::<String>().pad_start(5) } else { "".to_string() };
-            let uptime_str = proc.started_at.as_deref()
+            let col_ppid = proc.ppid.to_string();
+            let col_cpu = format!("{:.1}%", proc.cpu);
+            let col_mem = format!("{:.1}%", proc.mem);
+            let col_rss = mgr.format_rss(proc.rss);
+            let col_state = proc.state.chars().take(5).collect::<String>();
+            let col_uptime = proc
+                .started_at
+                .as_deref()
                 .map(|s| format_duration_from_timestamp(Some(s)))
                 .or_else(|| proc.uptime.map(format_uptime))
                 .unwrap_or_else(|| "-".to_string());
-            let col_uptime = if left_width >= 68 { uptime_str.pad_start(8) } else { "".to_string() };
 
-            let mut parts = vec![col_pid];
+            let cmd_w = layout.width(7).max(1);
+            let raw_cmd = if mgr.process_tree_mode {
+                format!("{}{}", mgr.process_tree_prefix_for_pid(proc.pid), proc.command)
+            } else {
+                proc.command.clone()
+            };
+            let col_cmd = raw_cmd.chars().take(cmd_w).collect::<String>();
 
-            if !col_ppid.is_empty() { parts.push(col_ppid); }
-            parts.push(col_cpu);
-            if !col_mem.is_empty() { parts.push(col_mem); }
-            if !col_rss.is_empty() { parts.push(col_rss); }
-            if !col_state.is_empty() { parts.push(col_state); }
-            if !col_uptime.is_empty() { parts.push(col_uptime); }
-
-            let parts_len = parts.iter().map(|s| s.len()).sum::<usize>() + parts.len() - 1;
-            let cmd_width = left_width.saturating_sub(parts_len).saturating_sub(1);
-            
-            let col_cmd = proc.command.chars().take(cmd_width).collect::<String>().pad_end(cmd_width);
-            parts.push(col_cmd);
-
-            let row_str = parts.join(" ");
-            mgr.finalize_row_line(is_selected, &row_str, left_width)
-        } else {
-            " ".repeat(left_width)
-        };
-        lines.push(line);
+            let values = vec![
+                col_pid, col_ppid, col_cpu, col_mem, col_rss, col_state, col_uptime, col_cmd,
+            ];
+            let row_str = layout.build_row(&cols, &values);
+            let line = mgr.finalize_row_line(is_selected, &row_str, left_width);
+            rows.push(DataTableRow::new(
+                line,
+                Some(ClickAction::SelectProcessRow(proc_index)),
+            ));
+        }
     }
 
-    lines
+    UiNode::DataTable(DataTableSpec {
+        rows,
+        scroll_offset,
+        total_items,
+        paginator_style: PaginatorStyle::MoreAboveBelow,
+        empty_lines: Vec::new(),
+        z_index: 0,
+    })
 }
 
-pub fn draw_right_pane(
+pub fn build_right_pane(
     mgr: &mut TerminalManager,
     right_width: usize,
     view_height: usize,
-    _regions: &mut Vec<TouchRegion>,
-    _header_y: usize,
-) -> Vec<String> {
-    let mut lines = Vec::new();
+) -> UiNode<ClickAction> {
+    let max_scroll = mgr.selected_connections.len().saturating_sub(view_height);
+    let scroll = mgr.right_pane_scroll.min(max_scroll);
+
+    let mut lines = Vec::with_capacity(view_height);
     for i in 0..view_height {
-        let line = if i < mgr.selected_connections.len() {
-            let conn = &mgr.selected_connections[i];
+        let conn_idx = scroll + i;
+        let line = if conn_idx < mgr.selected_connections.len() {
+            let conn = &mgr.selected_connections[conn_idx];
             let conn_line = mgr.format_connection_line_colored(conn, right_width);
             let conn_line_padded = format!(" {}", conn_line);
             mgr.finalize_row_line(false, &conn_line_padded, right_width)
@@ -94,72 +126,10 @@ pub fn draw_right_pane(
             let no_conn_msg = " \x1b[90m(no active internet connections)\x1b[0m";
             mgr.finalize_row_line(false, no_conn_msg, right_width)
         } else {
-            " ".repeat(right_width)
+            String::new()
         };
         lines.push(line);
     }
-    lines
-}
 
-fn register_sort_headers(regions: &mut Vec<TouchRegion>, left_width: usize, header_y: usize) {
-    let mut current_offset = 1;
-    regions.push(TouchRegion {
-        bounds_x: current_offset..current_offset + 5,
-        bounds_y: header_y..header_y + 1,
-        z_index: 0,
-        action: ClickAction::SortProcesses(SortBy::Pid),
-    });
-    current_offset += 6;
-
-    if left_width >= 55 {
-        regions.push(TouchRegion {
-            bounds_x: current_offset..current_offset + 6,
-            bounds_y: header_y..header_y + 1,
-            z_index: 0,
-            action: ClickAction::SortProcesses(SortBy::Pid), // Legacy mapped sorting key
-        });
-        current_offset += 7;
-    }
-
-    regions.push(TouchRegion {
-        bounds_x: current_offset..current_offset + 6,
-        bounds_y: header_y..header_y + 1,
-        z_index: 0,
-        action: ClickAction::SortProcesses(SortBy::Cpu),
-    });
-    current_offset += 7;
-
-    if left_width >= 48 {
-        regions.push(TouchRegion {
-            bounds_x: current_offset..current_offset + 6,
-            bounds_y: header_y..header_y + 1,
-            z_index: 0,
-            action: ClickAction::SortProcesses(SortBy::Mem),
-        });
-        current_offset += 7;
-    }
-
-    if left_width >= 60 {
-        regions.push(TouchRegion {
-            bounds_x: current_offset..current_offset + 8,
-            bounds_y: header_y..header_y + 1,
-            z_index: 0,
-            action: ClickAction::SortProcesses(SortBy::Rss),
-        });
-        current_offset += 9;
-    }
-
-    if left_width >= 52 {
-        current_offset += 6;
-    }
-    if left_width >= 68 {
-        current_offset += 9;
-    }
-
-    regions.push(TouchRegion {
-        bounds_x: current_offset..left_width,
-        bounds_y: header_y..header_y + 1,
-        z_index: 0,
-        action: ClickAction::SortProcesses(SortBy::Command),
-    });
+    UiNode::Lines(lines)
 }

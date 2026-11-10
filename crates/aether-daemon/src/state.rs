@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use webergency_stack_core::config::{ConfigValue, FromJson, ToJson};
+use webergency_stack_core::codec::{ConfigValue, FromJson, ToJson};
 use aether_common::system;
 
 #[derive(Debug, Clone)]
@@ -87,7 +87,7 @@ impl ToJson for DaemonEvent {
 }
 
 impl FromJson for DaemonEvent {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         let event_type: String = val.get_as("type")?;
         let data = val.get_flexible("data").cloned().unwrap_or(ConfigValue::Null);
         match event_type.as_str() {
@@ -126,7 +126,7 @@ impl FromJson for DaemonEvent {
                 ram_used: data.get_or_default("ramUsed"),
                 ram_total: data.get_or_default("ramTotal"),
             }),
-            other => Err(format!("unknown daemon event type: {}", other)),
+            other => Err(format!("unknown daemon event type: {}", other).into()),
         }
     }
 }
@@ -149,7 +149,7 @@ impl ToJson for UsageSample {
 }
 
 impl FromJson for UsageSample {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(UsageSample {
             timestamp: val.get_or_default("timestamp"),
             cpu: val.get_or_default("cpu"),
@@ -174,7 +174,7 @@ impl ToJson for PackageInstanceInfo {
 }
 
 impl FromJson for PackageInstanceInfo {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(PackageInstanceInfo {
             name: val.get_or_default("name"),
             version: val.get_or_default("version"),
@@ -202,7 +202,7 @@ impl ToJson for PackageInfo {
 }
 
 impl FromJson for PackageInfo {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(PackageInfo {
             name: val.get_or_default("name"),
             source: val.get_or_default("source"),
@@ -228,7 +228,7 @@ impl ToJson for ActionResponse {
 }
 
 impl FromJson for ActionResponse {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(ActionResponse {
             success: val.get_or_default("success"),
             error: val.get_as_opt("error")?,
@@ -256,7 +256,7 @@ impl ToJson for StartInstanceResponse {
 }
 
 impl FromJson for StartInstanceResponse {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(StartInstanceResponse {
             success: val.get_or_default("success"),
             error: val.get_as_opt("error")?,
@@ -272,6 +272,12 @@ const SIGN_IN_MAX_TRACKED_KEYS: usize = 1024;
 
 pub struct SignInRateLimiter {
     failures: Mutex<HashMap<String, Vec<u64>>>,
+}
+
+impl Default for SignInRateLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SignInRateLimiter {
@@ -304,11 +310,10 @@ impl SignInRateLimiter {
                 v.retain(|&ts| ts > cutoff);
                 !v.is_empty()
             });
-            if guard.len() >= SIGN_IN_MAX_TRACKED_KEYS {
-                if let Some(victim) = guard.keys().next().cloned() {
+            if guard.len() >= SIGN_IN_MAX_TRACKED_KEYS
+                && let Some(victim) = guard.keys().next().cloned() {
                     guard.remove(&victim);
                 }
-            }
         }
         let entries = guard.entry(key.to_string()).or_default();
         entries.retain(|&ts| ts > cutoff);

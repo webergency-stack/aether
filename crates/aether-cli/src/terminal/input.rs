@@ -1,22 +1,142 @@
 use std::io::{stdout, Write};
-use std::time::{Duration, Instant};
-use webergency_stack_core::tui::{
-    execute,
-    Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind, MouseButton,
-    EnableMouseCapture, DisableMouseCapture,
+use std::time::Duration;
+use webergency_stack_core::cli::tui::{
+    EnableMouseCapture, Event, InputField, KeyCode, KeyEvent, KeyModifiers, MouseButton,
+    MouseEvent, MouseEventKind, PaletteAction, SelectField, execute, hit_test_regions,
+    is_double_click_at, is_inside_context_menu,
 };
 use webergency_stack_core::json;
 use crate::types;
-use crate::terminal::{TerminalManager, ClickAction, ContextMenu, MenuColor, ContextMenuOption, InstanceAction, InstanceTab, ViewMode, SortBy, SettingsFocus, ServiceSort, ServiceFilter};
+use crate::terminal::{TerminalManager, ClickAction, ContextMenu, MenuColor, ContextMenuOption, InstanceAction, InstanceTab, ViewMode, SortBy, SettingsFocus, ServiceSort, ServiceFilter, TaskResult};
 use crate::terminal::forms::{
     RegistryForm, OrganizationForm, CreateInstanceForm, UpdateInstanceForm, SettingsForm, FormKeyResult,
-    RegistryFormField, OrganizationFormField, CreateInstanceFormField, UpdateInstanceFormField, SettingsFormField,
-    ActiveForm, FormField, handle_click_field_generic, Form
+    CreateInstanceFormField, ActiveForm, FormField, handle_click_field_generic, FormModel
 };
-use crate::terminal::fields::{InputField, SelectField};
-use crate::terminal::confirm::{self, ConfirmResult};
+use crate::terminal::confirm::{self, ConfirmKind, ConfirmResult};
 
 impl TerminalManager {
+    pub(crate) fn resolve_confirm( &mut self, yes: bool )
+    {
+        let Some( dialog ) = self.active_confirm.take() else {
+            return;
+        };
+
+        match dialog.kind
+        {
+            ConfirmKind::InstanceAction( action ) => {
+                if yes {
+                    self.execute_confirm_instance_action( action );
+                }
+            }
+            ConfirmKind::CertbotPrompt( mut prompt ) => {
+                let domain = prompt.domains[prompt.current_domain_idx].clone();
+                prompt.approvals.insert( domain, yes );
+                prompt.current_domain_idx += 1;
+                if prompt.current_domain_idx < prompt.domains.len() {
+                    self.open_confirm( ConfirmKind::CertbotPrompt( prompt ), true );
+                } else {
+                    self.execute_start_instance_with_approvals(
+                        &prompt.instance_id,
+                        &prompt.image,
+                        &prompt.command,
+                        Some( prompt.approvals ),
+                    );
+                }
+            }
+            ConfirmKind::KillProcess => {
+                if yes {
+                    self.execute_kill_process();
+                }
+            }
+            ConfirmKind::SystemAction { is_upgrade: _, cmd } => {
+                if yes {
+                    self.execute_system_command( cmd );
+                }
+            }
+            ConfirmKind::InstallTool => {
+                if yes {
+                    self.install_container_tool();
+                }
+            }
+            ConfirmKind::UseDocker => {
+                if yes {
+                    self.select_use_docker();
+                }
+            }
+            ConfirmKind::DeleteRegistry( name ) => {
+                if yes {
+                    self.execute_delete_registry( &name );
+                }
+            }
+            ConfirmKind::DeleteOrg( scope ) => {
+                if yes {
+                    self.execute_delete_organization( &scope );
+                }
+            }
+            ConfirmKind::StopService( name ) => {
+                if yes {
+                    self.execute_service_command( "stop", &name );
+                }
+            }
+            ConfirmKind::RestartService( name ) => {
+                if yes {
+                    self.execute_service_command( "restart", &name );
+                }
+            }
+            ConfirmKind::RemoveInstance( name ) => {
+                if yes {
+                    self.execute_remove_instance( &name );
+                }
+            }
+            ConfirmKind::ClearCertificate( name ) => {
+                if yes {
+                    self.execute_clear_certificate( &name );
+                }
+            }
+            ConfirmKind::StartNewInstance( instance_id ) => {
+                let client = self.client.clone();
+                let id_clone = instance_id.clone();
+                if yes {
+                    self.execute_start_instance( &instance_id );
+                    std::thread::spawn(move || {
+                        let _ = client.send_command( "/api/instance/enable", json!({ "id": id_clone }) );
+                    });
+                } else {
+                    std::thread::spawn(move || {
+                        let _ = client.send_command( "/api/instance/disable", json!({ "id": id_clone }) );
+                    });
+                    self.show_status( "INSTANCE CREATED BUT NOT STARTED.", 3000 );
+                }
+            }
+        }
+    }
+
+    pub(crate) fn cancel_confirm( &mut self )
+    {
+        let Some( dialog ) = self.active_confirm.take() else {
+            return;
+        };
+
+        match dialog.kind
+        {
+            ConfirmKind::CertbotPrompt( prompt ) => {
+                if let Some( inst ) = self.instances.iter_mut().find( |p| p.id == prompt.instance_id )
+                    && inst.status == "STARTING"
+                {
+                    inst.status = "STOPPED".to_string();
+                }
+            }
+            ConfirmKind::StartNewInstance( instance_id ) => {
+                let client = self.client.clone();
+                std::thread::spawn(move || {
+                    let _ = client.send_command( "/api/instance/disable", json!({ "id": instance_id }) );
+                });
+                self.show_status( "INSTANCE CREATED BUT NOT STARTED.", 3000 );
+            }
+            _ => {}
+        }
+    }
+
     pub fn execute_click_action( &mut self, action: ClickAction, click_x: usize )
     {
         match action
@@ -24,30 +144,48 @@ impl TerminalManager {
             ClickAction::SelectView( mode ) => {
                 self.view_mode = mode;
                 self.scroll_offset = 0;
+                self.right_pane_scroll = 0;
                 self.selected_index = 0;
-                let _ = self.fetch_state_snapshot();
+                self.request_state_snapshot_async();
             }
             ClickAction::SelectInstanceTab( tab ) => {
                 self.selected_instance_tab = tab;
-                let _ = self.fetch_state_snapshot();
+                self.right_pane_scroll = 0;
+                self.request_state_snapshot_async();
             }
             ClickAction::SortProcesses( col ) => {
                 self.set_sort_column( col );
             }
+            ClickAction::SortServices( col ) => {
+                if self.service_sort == col {
+                    self.service_sort_desc = !self.service_sort_desc;
+                } else {
+                    self.service_sort = col;
+                    self.service_sort_desc = false;
+                }
+                self.update_filtered_services();
+            }
+            ClickAction::CloseHelp => {
+                self.show_help = false;
+            }
             ClickAction::SelectProcessRow( idx ) => {
                 self.selected_index = idx;
-                let _ = self.fetch_state_snapshot();
+                self.right_pane_scroll = 0;
+                self.request_state_snapshot_async();
             }
             ClickAction::SelectInstanceRow( idx ) => {
                 self.selected_instance_index = idx;
-                let _ = self.fetch_state_snapshot();
+                self.right_pane_scroll = 0;
+                self.request_state_snapshot_async();
             }
             ClickAction::SelectServiceRow( idx ) => {
                 self.selected_service_index = idx;
-                let _ = self.fetch_state_snapshot();
+                self.right_pane_scroll = 0;
+                self.request_state_snapshot_async();
             }
             ClickAction::SelectCertificateRow( idx ) => {
                 self.selected_certificate_index = idx;
+                self.right_pane_scroll = 0;
             }
             ClickAction::ClickFormField( idx, start_x ) => {
                 let mut should_fetch_versions = false;
@@ -55,14 +193,13 @@ impl TerminalManager {
                 {
                     let already_focused = active_form.active_index() == idx;
 
-                    if let ActiveForm::CreateInstance(f) = active_form {
-                        if !already_focused && idx == 1 {
+                    if let ActiveForm::CreateInstance(f) = active_form
+                        && !already_focused && idx == 1 {
                             let pkg = f.package.value.trim().to_string();
                             if !pkg.is_empty() && Some(&pkg) != f.last_fetched_package.as_ref() {
                                 should_fetch_versions = true;
                             }
                         }
-                    }
 
                     match active_form {
                         ActiveForm::Settings(f) => handle_click_field_generic(f, idx, click_x, start_x),
@@ -93,12 +230,11 @@ impl TerminalManager {
                 if idx < list.len()
                 {
                     let (name, cfg) = list[idx];
-                    self.active_form = Some( ActiveForm::Registry( RegistryForm {
-                        name: InputField::new( name.to_string() ),
-                        url: InputField::new( cfg.url.to_string() ),
-                        token: InputField::new( cfg.token.clone().unwrap_or_default() ),
-                        active_field: RegistryFormField::Name,
-                    }));
+                    self.active_form = Some( ActiveForm::Registry( RegistryForm::new(
+                        name.to_string(),
+                        cfg.url.to_string(),
+                        cfg.token.clone().unwrap_or_default(),
+                    )));
                 }
             }
             ClickAction::EditOrgRow( idx ) => {
@@ -111,127 +247,41 @@ impl TerminalManager {
                     let (scope, reg_name) = list[idx];
                     let mut registries_list: Vec<String> = self.npm_registries.keys().cloned().collect();
                     registries_list.sort();
-                    self.active_form = Some( ActiveForm::Org( OrganizationForm {
-                        scope: InputField::new( scope.to_string() ),
-                        registry_name: SelectField::new( registries_list, reg_name.to_string() ),
-                        active_field: OrganizationFormField::Scope,
-                    }));
+                    self.active_form = Some( ActiveForm::Org( OrganizationForm::new(
+                        scope.to_string(),
+                        SelectField::new( registries_list, reg_name ),
+                    )));
                 }
             }
             ClickAction::ClickAddRegistry => {
                 self.settings_focus = SettingsFocus::RegistriesAdd;
-                self.active_form = Some( ActiveForm::Registry( RegistryForm {
-                    name: InputField::new( String::new() ),
-                    url: InputField::new( "https://".to_string() ),
-                    token: InputField::new( String::new() ),
-                    active_field: RegistryFormField::Name,
-                }));
+                self.active_form = Some( ActiveForm::Registry( RegistryForm::new(
+                    String::new(),
+                    "https://".to_string(),
+                    String::new(),
+                )));
             }
             ClickAction::ClickAddOrg => {
                 self.settings_focus = SettingsFocus::OrganizationsAdd;
                 let mut registries_list: Vec<String> = self.npm_registries.keys().cloned().collect();
                 registries_list.sort();
-                self.active_form = Some( ActiveForm::Org( OrganizationForm {
-                    scope: InputField::new( String::new() ),
-                    registry_name: SelectField::new( registries_list, String::new() ),
-                    active_field: OrganizationFormField::Scope,
-                }));
+                self.active_form = Some( ActiveForm::Org( OrganizationForm::new(
+                    String::new(),
+                    SelectField::new( registries_list, String::new() ),
+                )));
             }
-            ClickAction::ConfirmInstance( yes ) => {
-                if let Some( action ) = self.confirm_instance_action
-                {
-                    if yes
-                    {
-                        self.execute_confirm_instance_action( action );
-                    }
-                    self.confirm_instance_action = None;
-                }
+            ClickAction::ConfirmChoice( yes ) => {
+                self.resolve_confirm( yes );
             }
-            ClickAction::ConfirmCertbotPrompt( yes ) => {
-                if let Some(mut prompt) = self.certbot_prompt.clone() {
-                    let domain = prompt.domains[prompt.current_domain_idx].clone();
-                    prompt.approvals.insert(domain, yes);
-                    prompt.current_domain_idx += 1;
-                    if prompt.current_domain_idx < prompt.domains.len() {
-                        self.certbot_prompt = Some(prompt);
-                    } else {
-                        self.execute_start_instance_with_approvals(&prompt.instance_id, &prompt.image, &prompt.command, Some(prompt.approvals));
-                        self.certbot_prompt = None;
-                    }
-                }
-            }
-            ClickAction::ConfirmKill( yes ) => {
-                if yes
-                {
-                    self.execute_kill_process();
-                }
-                self.is_confirm_kill = false;
-            }
-            ClickAction::ConfirmSystem( yes ) => {
-                if let Some(( _is_upgrade, ref cmd )) = self.confirm_system_action.clone()
-                {
-                    if yes
-                    {
-                        self.execute_system_command( cmd.clone() );
-                    }
-                }
-                self.confirm_system_action = None;
-            }
-            ClickAction::ConfirmInstall( yes ) => {
-                if yes
-                {
-                    self.install_container_tool();
-                }
-                self.confirm_install_tool = None;
-            }
-            ClickAction::ConfirmUseDocker( yes ) => {
-                if yes
-                {
-                    self.select_use_docker();
-                }
-                self.confirm_use_docker = None;
-            }
-            ClickAction::ConfirmDeleteRegistry( yes ) => {
-                if let Some( ref name ) = self.confirm_delete_registry.clone()
-                {
-                    if yes
-                    {
-                        self.execute_delete_registry( name );
-                    }
-                }
-                self.confirm_delete_registry = None;
-            }
-            ClickAction::ConfirmDeleteOrg( yes ) => {
-                if let Some( ref scope ) = self.confirm_delete_org.clone()
-                {
-                    if yes
-                    {
-                        self.execute_delete_organization( scope );
-                    }
-                }
-                self.confirm_delete_org = None;
-            }
-            ClickAction::ConfirmStopService( yes ) => {
-                if let Some( ref name ) = self.confirm_stop_service.clone()
-                {
-                    if yes
-                    {
-                        self.execute_service_command( "stop", name );
-                    }
-                }
-                self.confirm_stop_service = None;
-            }
-            ClickAction::ConfirmRestartService( yes ) => {
-                if let Some( ref name ) = self.confirm_restart_service.clone()
-                {
-                    if yes
-                    {
-                        self.execute_service_command( "restart", name );
-                    }
-                }
-                self.confirm_restart_service = None;
+            ClickAction::TriggerKey( ch ) => {
+                let _ = self.handle_key( KeyEvent::new( KeyCode::Char( ch ), KeyModifiers::NONE ) );
             }
             ClickAction::FormSubmitActive => {
+                if let Some( ref mut form ) = self.active_form
+                    && !form.validate()
+                {
+                    return;
+                }
                 if let Some( form ) = self.active_form.take()
                 {
                     match form {
@@ -256,54 +306,27 @@ impl TerminalManager {
                 }
                 self.active_form = None;
             }
-            ClickAction::ConfirmRemoveInstance( yes ) => {
-                if let Some( ref name ) = self.confirm_remove_instance.clone()
-                {
-                    if yes {
-                        self.execute_remove_instance( name );
-                    }
-                    self.confirm_remove_instance = None;
-                }
-            }
-            ClickAction::ConfirmClearCertificate( yes ) => {
-                if let Some( ref name ) = self.confirm_clear_certificate.clone()
-                {
-                    if yes {
-                        self.execute_clear_certificate( name );
-                    }
-                    self.confirm_clear_certificate = None;
-                }
-            }
-            ClickAction::ConfirmStartNewInstance( yes ) => {
-                if let Some( instance_id ) = self.confirm_start_new_instance.take()
-                {
-                    if yes {
-                        let _ = self.update_data();
-                        self.execute_start_instance( &instance_id );
-                        self.send_daemon_command("/api/instance/enable", json!({ "id": instance_id }));
-                    } else {
-                        self.send_daemon_command("/api/instance/disable", json!({ "id": instance_id }));
-                        self.show_status("INSTANCE CREATED BUT NOT STARTED.", 3000);
-                    }
-                }
-            }
             ClickAction::SelectDropdownOption( idx ) => {
                 if let Some( ref mut active_form ) = self.active_form
                 {
                     let count = active_form.field_count();
+                    let mut edited_field = None;
                     for i in 0..count {
-                        if let FormField::Select(ref mut select) = active_form.field_at_mut(i) {
-                            if select.is_open {
+                        if let FormField::Select(ref mut select) = active_form.field_at_mut(i)
+                            && select.is_open {
                                 select.selected_idx = idx;
                                 select.active_idx = idx;
                                 select.is_open = false;
+                                edited_field = Some(i);
                                 break;
                             }
-                        }
+                    }
+                    if let Some(field_idx) = edited_field {
+                        active_form.clear_error_at(field_idx);
                     }
                 }
             }
-             ClickAction::ContextMenuOption( idx ) => {
+            ClickAction::ContextMenuOption( idx ) => {
                 if let Some( menu ) = self.context_menu.take()
                 {
                     self.execute_context_menu_option( menu, idx );
@@ -340,16 +363,14 @@ impl TerminalManager {
                                 label: "Restart".to_string(),
                                 color: MenuColor::Yellow,
                                 callback: Box::new(move |mgr| {
-                                    mgr.confirm_restart_service = Some(restart_name.clone());
-                                    mgr.confirm_restart_service_yes = false;
+                                    mgr.open_confirm( ConfirmKind::RestartService( restart_name.clone() ), false );
                                 }),
                             },
                             ContextMenuOption {
                                 label: "Stop".to_string(),
                                 color: MenuColor::Red,
                                 callback: Box::new(move |mgr| {
-                                    mgr.confirm_stop_service = Some(stop_name.clone());
-                                    mgr.confirm_stop_service_yes = false;
+                                    mgr.open_confirm( ConfirmKind::StopService( stop_name.clone() ), false );
                                 }),
                             },
                         ],
@@ -382,8 +403,7 @@ impl TerminalManager {
                                 label: "Delete".to_string(),
                                 color: MenuColor::Red,
                                 callback: Box::new(move |mgr| {
-                                    mgr.confirm_delete_registry = Some(registry_name.clone());
-                                    mgr.confirm_delete_registry_yes = false;
+                                    mgr.open_confirm( ConfirmKind::DeleteRegistry( registry_name.clone() ), false );
                                 }),
                             },
                         ],
@@ -416,8 +436,7 @@ impl TerminalManager {
                                 label: "Delete".to_string(),
                                 color: MenuColor::Red,
                                 callback: Box::new(move |mgr| {
-                                    mgr.confirm_delete_org = Some(scope_name.clone());
-                                    mgr.confirm_delete_org_yes = false;
+                                    mgr.open_confirm( ConfirmKind::DeleteOrg( scope_name.clone() ), false );
                                 }),
                             },
                         ],
@@ -439,8 +458,7 @@ impl TerminalManager {
                             label: "Stop".to_string(),
                             color: MenuColor::Red,
                             callback: Box::new(move |mgr| {
-                                mgr.confirm_instance_action = Some( InstanceAction::Stop );
-                                mgr.confirm_instance_yes = false;
+                                mgr.open_confirm( ConfirmKind::InstanceAction( InstanceAction::Stop ), false );
                             }),
                         });
 
@@ -448,8 +466,7 @@ impl TerminalManager {
                             label: "Restart".to_string(),
                             color: MenuColor::Yellow,
                             callback: Box::new(move |mgr| {
-                                mgr.confirm_instance_action = Some( InstanceAction::Restart );
-                                mgr.confirm_instance_yes = false;
+                                mgr.open_confirm( ConfirmKind::InstanceAction( InstanceAction::Restart ), false );
                             }),
                         });
                     } else {
@@ -469,10 +486,9 @@ impl TerminalManager {
                         color: MenuColor::Normal,
                         callback: Box::new(move |mgr| {
                             let package_name = update_instance.package.clone().unwrap_or_else(|| update_instance.id.clone());
-                            mgr.active_form = Some( ActiveForm::UpdateInstance( UpdateInstanceForm {
-                                 version: SelectField::new( vec![ "(fetching versions...)".to_string() ], String::new() ),
-                                 active_field: UpdateInstanceFormField::Version,
-                             }));
+                            mgr.active_form = Some( ActiveForm::UpdateInstance( UpdateInstanceForm::new(
+                                 SelectField::new( vec![ "(fetching versions...)".to_string() ], String::new() ),
+                             )));
                             mgr.fetch_package_versions_for_update(&package_name);
                         }),
                     });
@@ -482,8 +498,7 @@ impl TerminalManager {
                         label: "Remove".to_string(),
                         color: MenuColor::Red,
                         callback: Box::new(move |mgr| {
-                            mgr.confirm_remove_instance = Some( remove_name.clone() );
-                            mgr.confirm_remove_instance_yes = false;
+                            mgr.open_confirm( ConfirmKind::RemoveInstance( remove_name.clone() ), false );
                         }),
                     });
 
@@ -509,22 +524,27 @@ impl TerminalManager {
     fn execute_service_command( &mut self, action_str: &str, name: &str )
     {
         self.show_status( &format!( "Executing service {} on \"{}\"...", action_str, name ), 4000 );
-        self.render();
+        let client = self.client.clone();
+        let tx = self.task_tx.clone();
+        let act = action_str.to_string();
+        let svc = name.to_string();
 
-        let success = self.send_daemon_command(
-            &format!( "/api/service/{}", action_str ),
-            json!({ "name": name })
-        );
-
-        if success
-        {
-            self.show_status( &format!( "Successfully executed {} on service \"{}\"", action_str, name ), 3000 );
-        }
-        else
-        {
-            self.show_status( &format!( "Failed to execute {} on service \"{}\"", action_str, name ), 4000 );
-        }
-        let _ = self.update_data();
+        std::thread::spawn(move || {
+            let success = client.send_command(
+                &format!( "/api/service/{}", act ),
+                json!({ "name": svc })
+            );
+            let msg = if success {
+                format!( "Successfully executed {} on service \"{}\"", act, svc )
+            } else {
+                format!( "Failed to execute {} on service \"{}\"", act, svc )
+            };
+            let _ = tx.send( TaskResult::QuickActionComplete {
+                status_msg: msg,
+                duration_ms: if success { 3000 } else { 4000 },
+                refresh: true,
+            });
+        });
     }
 
     pub fn execute_double_click_action( &mut self, action: ClickAction, click_x: usize )
@@ -542,8 +562,7 @@ impl TerminalManager {
                     
                     if instance.status == "RUNNING"
                     {
-                        self.confirm_instance_action = Some( InstanceAction::Restart );
-                        self.confirm_instance_yes = false;
+                        self.open_confirm( ConfirmKind::InstanceAction( InstanceAction::Restart ), false );
                     }
                     else
                     {
@@ -566,32 +585,69 @@ impl TerminalManager {
     pub fn handle_event( &mut self, event: Event ) -> bool
     {
         if self.editor_state.is_some() {
-            if let Event::Key( key ) = event {
-                let mut editor = self.editor_state.take().unwrap();
-                let exit_editor = editor.handle_key(key, &self.client);
-                if !exit_editor {
-                    self.editor_state = Some(editor);
-                } else {
-                    let _ = self.update_data();
-                    if editor.file_type == "env" {
-                        if let Some(id) = editor.pod_id {
-                            self.check_port_variables_and_continue(&id);
-                        }
+            match event {
+                Event::Key( key ) => {
+                    let mut editor = self.editor_state.take().unwrap();
+                    let exit_editor = editor.handle_key(key, &self.client);
+                    if !exit_editor {
+                        self.editor_state = Some(editor);
+                    } else {
+                        self.request_state_snapshot_async();
+                        if editor.file_type == "env"
+                            && let Some(id) = editor.pod_id.clone() {
+                                self.check_port_variables_and_continue(&id);
+                            }
                     }
                 }
+                Event::Mouse( mouse ) => {
+                    let mut editor = self.editor_state.take().unwrap();
+                    let exit_editor = editor.handle_mouse(
+                        mouse,
+                        self.terminal_width as usize,
+                        self.terminal_height as usize,
+                        &self.client,
+                    );
+                    if !exit_editor {
+                        self.editor_state = Some(editor);
+                    } else {
+                        self.request_state_snapshot_async();
+                        if editor.file_type == "env"
+                            && let Some(id) = editor.pod_id.clone() {
+                                self.check_port_variables_and_continue(&id);
+                            }
+                    }
+                }
+                _ => {}
             }
             return false;
         }
 
         if self.capabilities_state.is_some() {
-            if let Event::Key( key ) = event {
-                let mut cap_editor = self.capabilities_state.take().unwrap();
-                let exit_cap = cap_editor.handle_key(key, &self.client);
-                if !exit_cap {
-                    self.capabilities_state = Some(cap_editor);
-                } else {
-                    let _ = self.update_data();
+            match event {
+                Event::Key( key ) => {
+                    let mut cap_editor = self.capabilities_state.take().unwrap();
+                    let exit_cap = cap_editor.handle_key(key, &self.client);
+                    if !exit_cap {
+                        self.capabilities_state = Some(cap_editor);
+                    } else {
+                        self.request_state_snapshot_async();
+                    }
                 }
+                Event::Mouse( mouse ) => {
+                    let mut cap_editor = self.capabilities_state.take().unwrap();
+                    let exit_cap = cap_editor.handle_mouse(
+                        mouse,
+                        self.terminal_width as usize,
+                        self.terminal_height as usize,
+                        &self.client,
+                    );
+                    if !exit_cap {
+                        self.capabilities_state = Some(cap_editor);
+                    } else {
+                        self.request_state_snapshot_async();
+                    }
+                }
+                _ => {}
             }
             return false;
         }
@@ -603,7 +659,7 @@ impl TerminalManager {
             Event::Resize( w, h ) => {
                 self.terminal_width = w;
                 self.terminal_height = h;
-                self.force_full_redraw = true;
+                self.diff_engine.invalidate();
                 print!( "\x1b[2J\x1b[H" );
                 let _ = stdout().flush();
                 false
@@ -614,112 +670,167 @@ impl TerminalManager {
 
     pub fn handle_mouse( &mut self, mouse: MouseEvent ) -> bool
     {
+        if self.view_mode == ViewMode::LogInspect {
+            let view_height = self.terminal_height.saturating_sub(2) as usize;
+            if self.log_viewer.handle_mouse(mouse, self.terminal_width as usize, view_height) {
+                self.view_mode = ViewMode::Instances;
+                self.log_viewer.lines.clear();
+            }
+            return false;
+        }
+
         let x = mouse.column as usize;
         let y = mouse.row as usize;
 
-        let mut dismiss_menu = false;
+        if self.show_help {
+            if mouse.kind == MouseEventKind::Down( MouseButton::Left ) {
+                self.show_help = false;
+            }
+            return false;
+        }
+
+        if self.command_palette.is_some() {
+            if mouse.kind == MouseEventKind::Down( MouseButton::Left ) {
+                if let Some(region) = hit_test_regions( &self.touch_regions, x, y ) {
+                    self.command_palette = None;
+                    self.execute_click_action(region.action, x);
+                } else {
+                    self.command_palette = None;
+                }
+            }
+            return false;
+        }
+
         if let Some( ref menu ) = self.context_menu
         {
-            let max_opt_len = menu.options.iter().map(|o| o.label.len()).max().unwrap_or(0);
-            let menu_w = max_opt_len + 4;
-            let menu_h = menu.options.len() + 2;
-            let draw_x = menu.x.min( self.terminal_width as usize - menu_w );
-            let draw_y = menu.y.min( self.terminal_height as usize - menu_h );
-
-            if mouse.kind == MouseEventKind::Down( MouseButton::Left )
+            let inside = is_inside_context_menu(
+                menu.x,
+                menu.y,
+                menu.max_label_len(),
+                menu.options.len(),
+                self.terminal_width as usize,
+                self.terminal_height as usize,
+                x,
+                y,
+            );
+            if mouse.kind == MouseEventKind::Down( MouseButton::Left ) && !inside
             {
-                if !(x >= draw_x && x < draw_x + menu_w && y >= draw_y && y < draw_y + menu_h)
+                self.context_menu = None;
+                return false;
+            }
+            if mouse.kind == MouseEventKind::Down( MouseButton::Right )
+            {
+                self.context_menu = None;
+                if inside
                 {
-                    dismiss_menu = true;
+                    return false;
                 }
             }
-            else if mouse.kind == MouseEventKind::Down( MouseButton::Right )
-            {
-                let inside_menu = x >= draw_x && x < draw_x + menu_w && y >= draw_y && y < draw_y + menu_h;
-                if !inside_menu {
-                    self.context_menu = None;
-                } else {
-                    dismiss_menu = true;
-                }
-            }
-        }
-        if dismiss_menu {
-            self.context_menu = None;
-            return false;
         }
 
         match mouse.kind
         {
-            MouseEventKind::Down( MouseButton::Left ) => {
-                let mut dismiss_click = false;
-                if let Some( ref menu ) = self.context_menu
+            MouseEventKind::Scroll( MouseButton::WheelUp ) => {
+                if let Some( ref mut menu ) = self.context_menu
                 {
-                    let max_opt_len = menu.options.iter().map(|o| o.label.len()).max().unwrap_or(0);
-                    let menu_w = max_opt_len + 4;
-                    let menu_h = menu.options.len() + 2;
-                    let draw_x = menu.x.min(self.terminal_width as usize - menu_w);
-                    let draw_y = menu.y.min(self.terminal_height as usize - menu_h);
-                    
-                    let inside_menu = x >= draw_x && x < draw_x + menu_w && y >= draw_y && y < draw_y + menu_h;
-                    if !inside_menu
-                    {
-                        dismiss_click = true;
+                    if menu.selected_idx > 0 {
+                        menu.selected_idx -= 1;
+                    } else if !menu.options.is_empty() {
+                        menu.selected_idx = menu.options.len() - 1;
                     }
                 }
-                if dismiss_click
+                else if let Some( ref mut active_form ) = self.active_form
                 {
-                    self.context_menu = None;
-                    return false;
+                    let count = active_form.field_count();
+                    for i in 0..count {
+                        if let FormField::Select(ref mut select) = active_form.field_at_mut(i)
+                            && select.is_open {
+                                if select.active_idx > 0 {
+                                    select.active_idx -= 1;
+                                }
+                                break;
+                            }
+                    }
                 }
-
+                else if self.active_confirm.is_none()
+                {
+                    let split_x = (self.terminal_width as usize * 58) / 100;
+                    if (self.view_mode == ViewMode::Processes || self.view_mode == ViewMode::Services)
+                        && x > split_x
+                    {
+                        self.right_pane_scroll = self.right_pane_scroll.saturating_sub( 2 );
+                    }
+                    else
+                    {
+                        self.navigate_up();
+                    }
+                }
+            }
+            MouseEventKind::Scroll( MouseButton::WheelDown ) => {
+                if let Some( ref mut menu ) = self.context_menu
+                {
+                    if menu.selected_idx + 1 < menu.options.len() {
+                        menu.selected_idx += 1;
+                    } else {
+                        menu.selected_idx = 0;
+                    }
+                }
+                else if let Some( ref mut active_form ) = self.active_form
+                {
+                    let count = active_form.field_count();
+                    for i in 0..count {
+                        if let FormField::Select(ref mut select) = active_form.field_at_mut(i)
+                            && select.is_open {
+                                if select.active_idx + 1 < select.options.len() {
+                                    select.active_idx += 1;
+                                }
+                                break;
+                            }
+                    }
+                }
+                else if self.active_confirm.is_none()
+                {
+                    let split_x = (self.terminal_width as usize * 58) / 100;
+                    if (self.view_mode == ViewMode::Processes || self.view_mode == ViewMode::Services)
+                        && x > split_x
+                    {
+                        self.right_pane_scroll = self.right_pane_scroll.saturating_add( 2 );
+                    }
+                    else
+                    {
+                        self.navigate_down();
+                    }
+                }
+            }
+            MouseEventKind::Down( MouseButton::Left ) => {
                 let mut dropdown_open = false;
                 if let Some( ref mut active_form ) = self.active_form
                 {
                     let count = active_form.field_count();
                     for i in 0..count {
-                        if let FormField::Select(ref select) = active_form.field_at_mut(i) {
-                            if select.is_open {
+                        if let FormField::Select(ref select) = active_form.field_at_mut(i)
+                            && select.is_open {
                                 dropdown_open = true;
                                 break;
                             }
-                        }
                     }
                 }
 
-                let clicked_region = self.touch_regions.iter()
-                    .filter(|r| r.bounds_x.contains(&x) && r.bounds_y.contains(&y))
-                    .max_by_key(|r| r.z_index)
-                    .cloned();
+                let clicked_region = hit_test_regions( &self.touch_regions, x, y );
 
                 if dropdown_open
                 {
                     if let Some( ref region ) = clicked_region
+                        && let ClickAction::SelectDropdownOption( _ ) = region.action
                     {
-                        match region.action
-                        {
-                            ClickAction::SelectDropdownOption( _ ) => {
-                                self.execute_click_action( region.action.clone(), x );
-                            }
-                            _ => {
-                                if let Some( ref mut active_form ) = self.active_form {
-                                    let count = active_form.field_count();
-                                    for i in 0..count {
-                                        if let FormField::Select(ref mut select) = active_form.field_at_mut(i) {
-                                            select.is_open = false;
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        self.execute_click_action( region.action.clone(), x );
                     }
-                    else
+                    else if let Some( ref mut active_form ) = self.active_form
                     {
-                        if let Some( ref mut active_form ) = self.active_form {
-                            let count = active_form.field_count();
-                            for i in 0..count {
-                                if let FormField::Select(ref mut select) = active_form.field_at_mut(i) {
-                                    select.is_open = false;
-                                }
+                        let count = active_form.field_count();
+                        for i in 0..count {
+                            if let FormField::Select(ref mut select) = active_form.field_at_mut(i) {
+                                select.is_open = false;
                             }
                         }
                     }
@@ -728,24 +839,13 @@ impl TerminalManager {
 
                 if let Some(region) = clicked_region
                 {
-                    let is_double_click = if let Some(last_time) = self.last_click_time
-                    {
-                        if let Some(last_pos) = self.last_click_pos
-                        {
-                            last_pos == (x, y) && last_time.elapsed() < Duration::from_millis( 400 )
-                        }
-                        else
-                        {
-                            false
-                        }
-                    }
-                    else
-                    {
-                        false
-                    };
-
-                    self.last_click_time = Some(Instant::now());
-                    self.last_click_pos = Some((x, y));
+                    let is_double_click = is_double_click_at(
+                        &mut self.last_click_time,
+                        &mut self.last_click_pos,
+                        x,
+                        y,
+                        Duration::from_millis( 400 ),
+                    );
 
                     if is_double_click
                     {
@@ -758,12 +858,7 @@ impl TerminalManager {
                 }
             }
             MouseEventKind::Down( MouseButton::Right ) => {
-                let clicked_region = self.touch_regions.iter()
-                    .filter(|r| r.bounds_x.contains(&x) && r.bounds_y.contains(&y))
-                    .max_by_key(|r| r.z_index)
-                    .cloned();
-
-                if let Some(region) = clicked_region
+                if let Some(region) = hit_test_regions( &self.touch_regions, x, y )
                 {
                     self.execute_right_click_action(region.action, x, y);
                 }
@@ -776,6 +871,7 @@ impl TerminalManager {
 
     fn navigate_up( &mut self )
     {
+        self.right_pane_scroll = 0;
         if( self.view_mode == ViewMode::Instances )
         {
             if( self.selected_instance_index > 0 )
@@ -812,6 +908,7 @@ impl TerminalManager {
 
     fn navigate_down( &mut self )
     {
+        self.right_pane_scroll = 0;
         if( self.view_mode == ViewMode::Instances )
         {
             if( self.selected_instance_index + 1 < self.instances.len() )
@@ -855,130 +952,41 @@ impl TerminalManager {
 
         if( key.modifiers.contains( KeyModifiers::CONTROL ) && key.code == KeyCode::Char( 'l' ))
         {
-            self.force_full_redraw = true;
+            self.diff_engine.invalidate();
             print!( "\x1b[2J\x1b[H" );
             let _ = stdout().flush();
             return false;
         }
 
         if self.view_mode == ViewMode::LogInspect {
-            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-                let _ = execute!(std::io::stdout(), DisableMouseCapture);
-                return true;
+            let view_height = self.terminal_height.saturating_sub(2) as usize;
+            if self.log_viewer.handle_key(key.code, view_height) {
+                let _ = execute!(std::io::stdout(), EnableMouseCapture);
+                self.view_mode = ViewMode::Instances;
+                self.log_viewer.lines.clear();
             }
+            return false;
+        }
 
-            // A. Search Input Mode
-            if self.is_inspect_search_mode {
-                match key.code {
-                    KeyCode::Esc => {
-                        self.is_inspect_search_mode = false;
-                        self.inspect_search_query.clear();
-                        self.inspect_search_results.clear();
-                        self.inspect_search_index = 0;
-                    }
-                    KeyCode::Enter => {
-                        self.is_inspect_search_mode = false;
-                        self.run_inspect_search();
-                    }
-                    KeyCode::Backspace => {
-                        self.inspect_search_query.pop();
-                    }
-                    KeyCode::Char(c) => {
-                        self.inspect_search_query.push(c);
-                    }
-                    _ => {}
-                }
-                return false;
+        if self.show_help {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter) {
+                self.show_help = false;
             }
+            return false;
+        }
 
-            // B. Date Dialog Mode
-            if let Some(mut text) = self.inspect_date_dialog.take() {
-                match key.code {
-                    KeyCode::Esc => {
-                        self.inspect_date_dialog = None;
-                        self.inspect_date_format_msg.clear();
-                    }
-                    KeyCode::Enter => {
-                        if self.navigate_to_inspect_date(&text) {
-                            self.inspect_date_dialog = None;
-                            self.inspect_date_format_msg.clear();
-                        } else {
-                            self.inspect_date_format_msg = "Format error / Date not found".to_string();
-                            self.inspect_date_dialog = Some(text);
-                        }
-                    }
-                    KeyCode::Backspace => {
-                        text.pop();
-                        self.inspect_date_dialog = Some(text);
-                    }
-                    KeyCode::Char(c) => {
-                        text.push(c);
-                        self.inspect_date_dialog = Some(text);
-                    }
-                    _ => {
-                        self.inspect_date_dialog = Some(text);
-                    }
+        if let Some( ref mut palette ) = self.command_palette
+        {
+            match palette.handle_key( key.code, 10 )
+            {
+                PaletteAction::Cancel => {
+                    self.command_palette = None;
                 }
-                return false;
-            }
-
-            // C. Normal Navigation Mode inside Log Inspect
-            match key.code {
-                KeyCode::Esc | KeyCode::Char('q') => {
-                    let _ = execute!(std::io::stdout(), EnableMouseCapture);
-                    self.view_mode = ViewMode::Instances;
-                    self.inspect_log_lines.clear();
-                    self.inspect_scroll_offset = 0;
-                    self.inspect_search_query.clear();
-                    self.inspect_search_results.clear();
+                PaletteAction::Execute( action ) => {
+                    self.command_palette = None;
+                    self.execute_click_action( action, 0 );
                 }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    let view_height = self.terminal_height.saturating_sub(2) as usize;
-                    let max_scroll = self.inspect_log_lines.len().saturating_sub(view_height);
-                    if self.inspect_scroll_offset < max_scroll {
-                        self.inspect_scroll_offset += 1;
-                    }
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if self.inspect_scroll_offset > 0 {
-                        self.inspect_scroll_offset -= 1;
-                    }
-                }
-                KeyCode::PageUp => {
-                    let view_height = self.terminal_height.saturating_sub(2) as usize;
-                    let max_scroll = self.inspect_log_lines.len().saturating_sub(view_height);
-                    self.inspect_scroll_offset = (self.inspect_scroll_offset + view_height).min(max_scroll);
-                }
-                KeyCode::PageDown => {
-                    let view_height = self.terminal_height.saturating_sub(2) as usize;
-                    self.inspect_scroll_offset = self.inspect_scroll_offset.saturating_sub(view_height);
-                }
-                KeyCode::Char('/') => {
-                    self.is_inspect_search_mode = true;
-                    self.inspect_search_query.clear();
-                    self.inspect_search_results.clear();
-                    self.inspect_search_index = 0;
-                }
-                KeyCode::Char('n') => {
-                    if !self.inspect_search_results.is_empty() {
-                        self.inspect_search_index = (self.inspect_search_index + 1) % self.inspect_search_results.len();
-                        self.scroll_to_inspect_line(self.inspect_search_results[self.inspect_search_index]);
-                    }
-                }
-                KeyCode::Char('N') => {
-                    if !self.inspect_search_results.is_empty() {
-                        if self.inspect_search_index > 0 {
-                            self.inspect_search_index -= 1;
-                        } else {
-                            self.inspect_search_index = self.inspect_search_results.len() - 1;
-                        }
-                        self.scroll_to_inspect_line(self.inspect_search_results[self.inspect_search_index]);
-                    }
-                }
-                KeyCode::Char('t') => {
-                    self.open_inspect_date_dialog();
-                }
-                _ => {}
+                PaletteAction::Changed | PaletteAction::None => {}
             }
             return false;
         }
@@ -1020,271 +1028,26 @@ impl TerminalManager {
             }
         }
 
-        // 1. Confirmation Modals
-        if let Some(( _is_upgrade, ref cmd )) = self.confirm_system_action
+        // 1. Unified Confirmation Modal
+        if let Some( ref mut dialog ) = self.active_confirm
         {
-            let mut yes = self.confirm_system_yes;
-            match confirm::handle_confirm_key( key.code, &mut yes )
+            if key.code == KeyCode::Esc
             {
-                ConfirmResult::Yes => {
-                    let cmd_clone = cmd.clone();
-                    self.confirm_system_action = None;
-                    self.execute_system_command( cmd_clone );
-                }
-                ConfirmResult::Dismiss => {
-                    self.confirm_system_action = None;
-                }
-                ConfirmResult::None => {}
-            }
-            self.confirm_system_yes = yes;
-            return false;
-        }
-
-        if let Some( ref name ) = self.confirm_stop_service
-        {
-            let mut yes = self.confirm_stop_service_yes;
-            match confirm::handle_confirm_key( key.code, &mut yes )
-            {
-                ConfirmResult::Yes => {
-                    let name_clone = name.clone();
-                    self.confirm_stop_service = None;
-                    self.execute_service_command( "stop", &name_clone );
-                }
-                ConfirmResult::Dismiss => {
-                    self.confirm_stop_service = None;
-                }
-                ConfirmResult::None => {}
-            }
-            self.confirm_stop_service_yes = yes;
-            return false;
-        }
-
-        if let Some( ref name ) = self.confirm_restart_service
-        {
-            let mut yes = self.confirm_restart_service_yes;
-            match confirm::handle_confirm_key( key.code, &mut yes )
-            {
-                ConfirmResult::Yes => {
-                    let name_clone = name.clone();
-                    self.confirm_restart_service = None;
-                    self.execute_service_command( "restart", &name_clone );
-                }
-                ConfirmResult::Dismiss => {
-                    self.confirm_restart_service = None;
-                }
-                ConfirmResult::None => {}
-            }
-            self.confirm_restart_service_yes = yes;
-            return false;
-        }
-
-        if let Some( ref name ) = self.confirm_delete_registry
-        {
-            let mut yes = self.confirm_delete_registry_yes;
-            match confirm::handle_confirm_key( key.code, &mut yes )
-            {
-                ConfirmResult::Yes => {
-                    let name_clone = name.clone();
-                    self.confirm_delete_registry = None;
-                    self.execute_delete_registry( &name_clone );
-                }
-                ConfirmResult::Dismiss => {
-                    self.confirm_delete_registry = None;
-                }
-                ConfirmResult::None => {}
-            }
-            self.confirm_delete_registry_yes = yes;
-            return false;
-        }
-
-        if let Some( ref scope ) = self.confirm_delete_org
-        {
-            let mut yes = self.confirm_delete_org_yes;
-            match confirm::handle_confirm_key( key.code, &mut yes )
-            {
-                ConfirmResult::Yes => {
-                    let scope_clone = scope.clone();
-                    self.confirm_delete_org = None;
-                    self.execute_delete_organization( &scope_clone );
-                }
-                ConfirmResult::Dismiss => {
-                    self.confirm_delete_org = None;
-                }
-                ConfirmResult::None => {}
-            }
-            self.confirm_delete_org_yes = yes;
-            return false;
-        }
-
-        if let Some( _ ) = self.confirm_install_tool
-        {
-            let mut yes = self.confirm_install_yes;
-            match confirm::handle_confirm_key( key.code, &mut yes )
-            {
-                ConfirmResult::Yes => {
-                    self.confirm_install_tool = None;
-                    self.install_container_tool();
-                }
-                ConfirmResult::Dismiss => {
-                    self.confirm_install_tool = None;
-                }
-                ConfirmResult::None => {}
-            }
-            self.confirm_install_yes = yes;
-            return false;
-        }
-
-        if let Some( _ ) = self.confirm_use_docker
-        {
-            let mut yes = self.confirm_use_docker_yes;
-            match confirm::handle_confirm_key( key.code, &mut yes )
-            {
-                ConfirmResult::Yes => {
-                    self.confirm_use_docker = None;
-                    self.select_use_docker();
-                }
-                ConfirmResult::Dismiss => {
-                    self.confirm_use_docker = None;
-                }
-                ConfirmResult::None => {}
-            }
-            self.confirm_use_docker_yes = yes;
-            return false;
-        }
-
-        if let Some( action ) = self.confirm_instance_action
-        {
-            let mut yes = self.confirm_instance_yes;
-            match confirm::handle_confirm_key( key.code, &mut yes )
-            {
-                ConfirmResult::Yes => {
-                    self.execute_confirm_instance_action( action );
-                    self.confirm_instance_action = None;
-                }
-                ConfirmResult::Dismiss => {
-                    self.confirm_instance_action = None;
-                }
-                ConfirmResult::None => {}
-            }
-            self.confirm_instance_yes = yes;
-            return false;
-        }
-
-        if let Some(mut prompt) = self.certbot_prompt.clone()
-        {
-            if key.code == KeyCode::Esc {
-                if let Some(inst) = self.instances.iter_mut().find(|p| p.id == prompt.instance_id) {
-                    if inst.status == "STARTING" {
-                        inst.status = "STOPPED".to_string();
-                    }
-                }
-                self.certbot_prompt = None;
+                self.cancel_confirm();
                 return false;
             }
-            let mut yes = self.certbot_prompt_yes;
-            match confirm::handle_confirm_key( key.code, &mut yes )
-            {
-                ConfirmResult::Yes => {
-                    let domain = prompt.domains[prompt.current_domain_idx].clone();
-                    prompt.approvals.insert(domain, true);
-                    prompt.current_domain_idx += 1;
-                    if prompt.current_domain_idx < prompt.domains.len() {
-                        self.certbot_prompt = Some(prompt);
-                    } else {
-                        self.execute_start_instance_with_approvals(&prompt.instance_id, &prompt.image, &prompt.command, Some(prompt.approvals));
-                        self.certbot_prompt = None;
-                    }
-                }
-                ConfirmResult::Dismiss => {
-                    let domain = prompt.domains[prompt.current_domain_idx].clone();
-                    prompt.approvals.insert(domain, false);
-                    prompt.current_domain_idx += 1;
-                    if prompt.current_domain_idx < prompt.domains.len() {
-                        self.certbot_prompt = Some(prompt);
-                    } else {
-                        self.execute_start_instance_with_approvals(&prompt.instance_id, &prompt.image, &prompt.command, Some(prompt.approvals));
-                        self.certbot_prompt = None;
-                    }
-                }
-                ConfirmResult::None => {}
-            }
-            self.certbot_prompt_yes = yes;
-            return false;
-        }
 
-        if let Some( name ) = self.confirm_clear_certificate.clone()
-        {
-            let mut yes = self.confirm_clear_certificate_yes;
-            match confirm::handle_confirm_key( key.code, &mut yes )
+            let res = confirm::handle_confirm_key( key.code, &mut dialog.yes_selected );
+            match res
             {
                 ConfirmResult::Yes => {
-                    self.execute_clear_certificate( &name );
-                    self.confirm_clear_certificate = None;
+                    self.resolve_confirm( true );
                 }
                 ConfirmResult::Dismiss => {
-                    self.confirm_clear_certificate = None;
+                    self.resolve_confirm( false );
                 }
                 ConfirmResult::None => {}
             }
-            self.confirm_clear_certificate_yes = yes;
-            return false;
-        }
-
-        if let Some( name ) = self.confirm_remove_instance.clone()
-        {
-            let mut yes = self.confirm_remove_instance_yes;
-            match confirm::handle_confirm_key( key.code, &mut yes )
-            {
-                ConfirmResult::Yes => {
-                    self.execute_remove_instance( &name );
-                    self.confirm_remove_instance = None;
-                }
-                ConfirmResult::Dismiss => {
-                    self.confirm_remove_instance = None;
-                }
-                ConfirmResult::None => {}
-            }
-            self.confirm_remove_instance_yes = yes;
-            return false;
-        }
-
-        if let Some( instance_id ) = self.confirm_start_new_instance.clone()
-        {
-            let mut yes = self.confirm_start_new_instance_yes;
-            match confirm::handle_confirm_key( key.code, &mut yes )
-            {
-                ConfirmResult::Yes => {
-                    self.confirm_start_new_instance = None;
-                    let _ = self.update_data();
-                    self.execute_start_instance( &instance_id );
-                    self.send_daemon_command("/api/instance/enable", json!({ "id": instance_id }));
-                }
-                ConfirmResult::Dismiss => {
-                    self.confirm_start_new_instance = None;
-                    self.send_daemon_command("/api/instance/disable", json!({ "id": instance_id }));
-                    self.show_status("INSTANCE CREATED BUT NOT STARTED.", 3000);
-                }
-                ConfirmResult::None => {}
-            }
-            self.confirm_start_new_instance_yes = yes;
-            return false;
-        }
-
-        if( self.is_confirm_kill )
-        {
-            let mut yes = self.confirm_kill_yes;
-            match confirm::handle_confirm_key( key.code, &mut yes )
-            {
-                ConfirmResult::Yes => {
-                    self.execute_kill_process();
-                    self.is_confirm_kill = false;
-                }
-                ConfirmResult::Dismiss => {
-                    self.is_confirm_kill = false;
-                }
-                ConfirmResult::None => {}
-            }
-            self.confirm_kill_yes = yes;
             return false;
         }
 
@@ -1294,24 +1057,20 @@ impl TerminalManager {
             let mut should_fetch_versions = false;
             let mut pkg_name = None;
 
-            if let ActiveForm::CreateInstance(f) = form {
-                if f.active_field == CreateInstanceFormField::Package {
+            if let ActiveForm::CreateInstance(f) = form
+                && f.active_field == CreateInstanceFormField::Package {
                     pkg_name = Some(f.package.value.trim().to_string());
                 }
-            }
 
             match form.handle_key( key )
             {
                 FormKeyResult::Consumed => {
-                    if let ActiveForm::CreateInstance(f) = form {
-                        if f.active_field == CreateInstanceFormField::Version {
-                            if let Some(ref name) = pkg_name {
-                                if !name.is_empty() && Some(name) != f.last_fetched_package.as_ref() {
+                    if let ActiveForm::CreateInstance(f) = form
+                        && f.active_field == CreateInstanceFormField::Version
+                            && let Some(ref name) = pkg_name
+                                && !name.is_empty() && Some(name) != f.last_fetched_package.as_ref() {
                                     should_fetch_versions = true;
                                 }
-                            }
-                        }
-                    }
                 }
                 FormKeyResult::Submit( f ) => {
                     self.active_form = None;
@@ -1354,28 +1113,48 @@ impl TerminalManager {
                 KeyCode::Esc => {
                     self.is_filter_mode = false;
                     self.filter_query.clear();
-                    self.selected_index = 0;
-                    self.scroll_offset = 0;
-                    self.update_filtered_list();
+                    if self.view_mode == ViewMode::Processes {
+                        self.selected_index = 0;
+                        self.scroll_offset = 0;
+                        self.update_filtered_list();
+                    }
                 }
                 KeyCode::Enter => {
                     self.is_filter_mode = false;
                 }
                 KeyCode::Backspace => {
                     self.filter_query.pop();
-                    self.selected_index = 0;
-                    self.scroll_offset = 0;
-                    self.update_filtered_list();
+                    if self.view_mode == ViewMode::Processes {
+                        self.selected_index = 0;
+                        self.scroll_offset = 0;
+                        self.update_filtered_list();
+                    }
                 }
                 KeyCode::Char( c ) => {
                     self.filter_query.push( c );
-                    self.selected_index = 0;
-                    self.scroll_offset = 0;
-                    self.update_filtered_list();
+                    if self.view_mode == ViewMode::Processes {
+                        self.selected_index = 0;
+                        self.scroll_offset = 0;
+                        self.update_filtered_list();
+                    }
                 }
                 _ => {}
             }
 
+            return false;
+        }
+
+        // Global Command Palette & Help Shortcuts
+        if (key.modifiers.contains( KeyModifiers::CONTROL ) && key.code == KeyCode::Char( 'p' ))
+            || key.code == KeyCode::Char( ':' )
+        {
+            self.open_command_palette();
+            return false;
+        }
+
+        if key.code == KeyCode::Char( '?' )
+        {
+            self.show_help = !self.show_help;
             return false;
         }
 
@@ -1398,8 +1177,7 @@ impl TerminalManager {
                 {
                     if( !self.filtered_processes.is_empty() )
                     {
-                        self.is_confirm_kill = true;
-                        self.confirm_kill_yes = false;
+                        self.open_confirm( ConfirmKind::KillProcess, false );
                     }
                 }
                 else
@@ -1421,7 +1199,8 @@ impl TerminalManager {
                     ViewMode::Certificates => ViewMode::Processes,
                     ViewMode::LogInspect => ViewMode::LogInspect
                 };
-                let _ = self.fetch_state_snapshot();
+                self.right_pane_scroll = 0;
+                self.request_state_snapshot_async();
             }
             KeyCode::BackTab => {
                 self.view_mode = match( self.view_mode )
@@ -1434,9 +1213,11 @@ impl TerminalManager {
                     ViewMode::Certificates => ViewMode::Settings,
                     ViewMode::LogInspect => ViewMode::LogInspect
                 };
-                let _ = self.fetch_state_snapshot();
+                self.right_pane_scroll = 0;
+                self.request_state_snapshot_async();
             }
             KeyCode::PageUp => {
+                self.right_pane_scroll = 0;
                 if( self.view_mode == ViewMode::Instances )
                 {
                     self.selected_instance_index = self.selected_instance_index.saturating_sub( 10 );
@@ -1451,6 +1232,7 @@ impl TerminalManager {
                 }
             }
             KeyCode::PageDown => {
+                self.right_pane_scroll = 0;
                 if( self.view_mode == ViewMode::Instances )
                 {
                     self.selected_instance_index = ( self.selected_instance_index + 10 ).min( self.instances.len().saturating_sub( 1 ));
@@ -1465,7 +1247,7 @@ impl TerminalManager {
                 }
             }
             KeyCode::Char( '/' ) => {
-                if( self.view_mode == ViewMode::Processes )
+                if( self.view_mode == ViewMode::Processes || self.view_mode == ViewMode::Instances )
                 {
                     self.is_filter_mode = true;
                     self.filter_query.clear();
@@ -1479,35 +1261,34 @@ impl TerminalManager {
                     self.update_filtered_list();
                 }
                 else if( self.view_mode == ViewMode::Instances )
-                {
-                    if let Some( instance ) = self.instances.get( self.selected_instance_index )
+                    && let Some( instance ) = self.instances.get( self.selected_instance_index )
                     {
                         let name = instance.id.clone();
                         let status = instance.status.clone();
 
                         if( status == "RUNNING" )
                         {
-                            self.confirm_instance_action = Some( InstanceAction::Stop );
-                            self.confirm_instance_yes = false;
+                            self.open_confirm( ConfirmKind::InstanceAction( InstanceAction::Stop ), false );
                         }
                         else
                         {
                             self.execute_start_instance(&name);
                         }
                     }
-                }
             }
             KeyCode::Char( 't' ) => {
-                if( self.view_mode == ViewMode::Instances )
+                if( self.view_mode == ViewMode::Processes )
+                {
+                    self.process_tree_mode = !self.process_tree_mode;
+                    self.update_filtered_list();
+                }
+                else if( self.view_mode == ViewMode::Instances )
                 {
                     if let Some( instance ) = self.instances.get( self.selected_instance_index )
-                    {
-                        if( instance.status == "RUNNING" )
+                        &&( instance.status == "RUNNING" )
                         {
-                            self.confirm_instance_action = Some( InstanceAction::Stop );
-                            self.confirm_instance_yes = false;
+                            self.open_confirm( ConfirmKind::InstanceAction( InstanceAction::Stop ), false );
                         }
-                    }
                 }
                 else if( self.view_mode == ViewMode::Services )
                 {
@@ -1516,58 +1297,62 @@ impl TerminalManager {
                     self.update_filtered_services();
                 }
             }
+            KeyCode::Char( ' ' ) => {
+                if self.view_mode == ViewMode::Processes && self.process_tree_mode
+                {
+                    self.toggle_selected_process_branch();
+                }
+            }
             KeyCode::Char( 'r' ) => {
                 if( self.view_mode == ViewMode::Instances )
-                {
-                    if let Some( instance ) = self.instances.get( self.selected_instance_index )
-                    {
-                        if( instance.status == "RUNNING" )
+                    && let Some( instance ) = self.instances.get( self.selected_instance_index )
+                        &&( instance.status == "RUNNING" )
                         {
-                            self.confirm_instance_action = Some( InstanceAction::Restart );
-                            self.confirm_instance_yes = false;
+                            self.open_confirm( ConfirmKind::InstanceAction( InstanceAction::Restart ), false );
                         }
-                    }
-                }
             }
             KeyCode::Char( 'x' ) => {
                 if( self.view_mode == ViewMode::Instances )
                 {
                     if let Some( instance ) = self.instances.get( self.selected_instance_index )
                     {
-                        self.confirm_remove_instance = Some( instance.id.clone() );
-                        self.confirm_remove_instance_yes = false;
+                        self.open_confirm( ConfirmKind::RemoveInstance( instance.id.clone() ), false );
                     }
                 }
                 else if( self.view_mode == ViewMode::Certificates )
-                {
-                    if let Some( cert ) = self.certificates.get( self.selected_certificate_index )
+                    && let Some( cert ) = self.certificates.get( self.selected_certificate_index )
                     {
-                        self.confirm_clear_certificate = Some( cert.name.clone() );
-                        self.confirm_clear_certificate_yes = false;
+                        self.open_confirm( ConfirmKind::ClearCertificate( cert.name.clone() ), false );
                     }
-                }
             }
             KeyCode::Char( 'E' ) => {
                 if( self.view_mode == ViewMode::Settings )
                 {
                     self.show_status( "Fetching daemon configuration...", 3000 );
-                    self.render();
-                    match self.client.fetch_daemon_config_raw()
-                    {
-                        Ok( content ) => {
-                            let editor = crate::editor::TextEditor::new(
-                                "aether.yml".to_string(),
-                                content,
-                                "yaml".to_string(),
-                                false,
-                                None
-                            );
-                            self.editor_state = Some( editor );
+                    let client = self.client.clone();
+                    let tx = self.task_tx.clone();
+                    std::thread::spawn(move || {
+                        match client.fetch_daemon_config_raw()
+                        {
+                            Ok( content ) => {
+                                let editor = crate::editor::TextEditor::new(
+                                    "aether.yml".to_string(),
+                                    content,
+                                    "yaml".to_string(),
+                                    false,
+                                    None,
+                                );
+                                let _ = tx.send( TaskResult::OpenTextEditor( editor ) );
+                            }
+                            Err( err ) => {
+                                let _ = tx.send( TaskResult::QuickActionComplete {
+                                    status_msg: format!( "Error: {}", err ),
+                                    duration_ms: 4000,
+                                    refresh: false,
+                                });
+                            }
                         }
-                        Err( err ) => {
-                            self.show_status( &format!( "Error: {}", err ), 4000 );
-                        }
-                    }
+                    });
                 }
             }
 
@@ -1575,21 +1360,24 @@ impl TerminalManager {
                 if( self.view_mode == ViewMode::Instances )
                 {
                     self.selected_instance_tab = InstanceTab::Details;
-                    let _ = self.fetch_state_snapshot();
+                    self.right_pane_scroll = 0;
+                    self.request_state_snapshot_async();
                 }
             }
             KeyCode::Char( '2' ) => {
                 if( self.view_mode == ViewMode::Instances )
                 {
                     self.selected_instance_tab = InstanceTab::Networking;
-                    let _ = self.fetch_state_snapshot();
+                    self.right_pane_scroll = 0;
+                    self.request_state_snapshot_async();
                 }
             }
             KeyCode::Char( '3' ) => {
                 if( self.view_mode == ViewMode::Instances )
                 {
                     self.selected_instance_tab = InstanceTab::InstanceLog;
-                    let _ = self.fetch_state_snapshot();
+                    self.right_pane_scroll = 0;
+                    self.request_state_snapshot_async();
                 }
             }
             KeyCode::Char( 'p' ) => {
@@ -1605,13 +1393,7 @@ impl TerminalManager {
                 }
                 else if( self.view_mode == ViewMode::Instances )
                 {
-                    self.active_form = Some( ActiveForm::CreateInstance( CreateInstanceForm {
-                        package: InputField::new( String::new() ),
-                        version: SelectField::new( vec![ "(no versions fetched)".to_string() ], String::new() ),
-                        instance_name: InputField::new( String::new() ),
-                        active_field: CreateInstanceFormField::Package,
-                        last_fetched_package: None,
-                    }));
+                    self.active_form = Some( ActiveForm::CreateInstance( CreateInstanceForm::new() ) );
                 }
             }
             KeyCode::Char( 'C' ) => {
@@ -1621,21 +1403,28 @@ impl TerminalManager {
                     if let Some( name ) = instance_name
                     {
                         self.show_status( "Fetching capabilities...", 3000 );
-                        self.render();
-                        match self.client.fetch_instance_config_raw( &name )
-                        {
-                            Ok( content ) => {
-                                let cap_editor = crate::capabilities::CapabilitiesEditor::new(
-                                    name.clone(),
-                                    name,
-                                    content
-                                );
-                                self.capabilities_state = Some( cap_editor );
+                        let client = self.client.clone();
+                        let tx = self.task_tx.clone();
+                        std::thread::spawn(move || {
+                            match client.fetch_instance_config_raw( &name )
+                            {
+                                Ok( content ) => {
+                                    let cap_editor = crate::capabilities::CapabilitiesEditor::new(
+                                        name.clone(),
+                                        name,
+                                        content,
+                                    );
+                                    let _ = tx.send( TaskResult::OpenCapabilitiesEditor( cap_editor ) );
+                                }
+                                Err( err ) => {
+                                    let _ = tx.send( TaskResult::QuickActionComplete {
+                                        status_msg: format!( "Error: {}", err ),
+                                        duration_ms: 4000,
+                                        refresh: false,
+                                    });
+                                }
                             }
-                            Err( err ) => {
-                                self.show_status( &format!( "Error: {}", err ), 4000 );
-                            }
-                        }
+                        });
                     }
                 }
             }
@@ -1660,62 +1449,61 @@ impl TerminalManager {
             KeyCode::Char( 'u' ) => {
                 if( self.view_mode == ViewMode::OS && self.is_linux_host() )
                 {
-                    self.confirm_system_action = Some(( false, "apt-get update && apt-get upgrade -y".to_string() ));
-                    self.confirm_system_yes = false;
+                    self.open_confirm(
+                        ConfirmKind::SystemAction {
+                            is_upgrade: false,
+                            cmd: "apt-get update && apt-get upgrade -y".to_string(),
+                        },
+                        false,
+                    );
                 }
                 else if( self.view_mode == ViewMode::Instances )
-                {
-                    if let Some(instance) = self.instances.get(self.selected_instance_index) {
+                    && let Some(instance) = self.instances.get(self.selected_instance_index) {
                         let package_name = instance.package.clone().unwrap_or_else(|| instance.id.clone());
-                        self.active_form = Some( ActiveForm::UpdateInstance( UpdateInstanceForm {
-                            version: SelectField::new( vec![ "(fetching versions...)".to_string() ], String::new() ),
-                            active_field: UpdateInstanceFormField::Version,
-                        }));
+                        self.active_form = Some( ActiveForm::UpdateInstance( UpdateInstanceForm::new(
+                            SelectField::new( vec![ "(fetching versions...)".to_string() ], String::new() ),
+                        )));
                         self.fetch_package_versions_for_update(&package_name);
                     }
-                }
             }
             KeyCode::Char( 'g' ) => {
                 if( self.view_mode == ViewMode::OS && self.is_linux_host() )
                 {
-                    self.confirm_system_action = Some(( true, "do-release-upgrade".to_string() ));
-                    self.confirm_system_yes = false;
+                    self.open_confirm(
+                        ConfirmKind::SystemAction {
+                            is_upgrade: true,
+                            cmd: "do-release-upgrade".to_string(),
+                        },
+                        false,
+                    );
                 }
             }
             KeyCode::Char( 'b' ) | KeyCode::Char( 'B' ) => {
-                if self.view_mode == ViewMode::Instances {
-                    if let Some(instance) = self.instances.get(self.selected_instance_index) {
+                if self.view_mode == ViewMode::Instances
+                    && let Some(instance) = self.instances.get(self.selected_instance_index) {
                         let instance_id = instance.id.clone();
                         self.execute_backup_instance(&instance_id);
                     }
-                }
             }
             KeyCode::Char( 'i' ) | KeyCode::Char( 'l' ) | KeyCode::Char( 'L' ) => {
                 let show_podman_warning = self.configured_runtime == "podman" && !self.has_podman && self.is_linux_host();
                 if key.code == KeyCode::Char('i') && (self.view_mode == ViewMode::OS || self.view_mode == ViewMode::Instances) && show_podman_warning {
-                    self.confirm_install_tool = Some( true );
-                    self.confirm_install_yes = false;
+                    self.open_confirm( ConfirmKind::InstallTool, false );
                 } else if self.view_mode == ViewMode::Instances {
                     let instance_name = self.instances.get( self.selected_instance_index ).map( |p| p.id.clone() );
                     if let Some( name ) = instance_name
                     {
                         self.show_status( "Loading instance logs...", 3000 );
-                        self.render();
-                        match self.client.fetch_instance_logs( &name, 20000, None )
-                        {
-                            Ok( lines ) => {
-                                let _ = execute!( stdout(), DisableMouseCapture );
-                                self.inspect_log_lines = lines;
-                                self.inspect_scroll_offset = 0;
-                                self.inspect_search_query.clear();
-                                self.inspect_search_results.clear();
-                                self.inspect_search_index = 0;
-                                self.view_mode = ViewMode::LogInspect;
-                            }
-                            Err( err ) => {
-                                self.show_status( &format!( "Error: {}", err ), 4000 );
-                            }
-                        }
+                        let title = self.format_instance_display_name( &name );
+                        let client = self.client.clone();
+                        let tx = self.task_tx.clone();
+                        std::thread::spawn(move || {
+                            let result = client.fetch_instance_logs( &name, 20000, None );
+                            let _ = tx.send( TaskResult::InstanceLogsLoaded {
+                                title,
+                                result,
+                            });
+                        });
                     }
                 }
             }
@@ -1725,8 +1513,7 @@ impl TerminalManager {
                     let warning = self.configured_runtime == "podman" && !self.has_podman;
                     if( warning && self.has_docker )
                     {
-                        self.confirm_use_docker = Some( true );
-                        self.confirm_use_docker_yes = false;
+                        self.open_confirm( ConfirmKind::UseDocker, false );
                     }
                 }
                 else if( self.view_mode == ViewMode::Settings )
@@ -1737,8 +1524,7 @@ impl TerminalManager {
                         reg_list.sort();
                         if let Some( name ) = reg_list.get( self.selected_registry_index )
                         {
-                            self.confirm_delete_registry = Some( name.clone() );
-                            self.confirm_delete_registry_yes = false;
+                            self.open_confirm( ConfirmKind::DeleteRegistry( name.clone() ), false );
                         }
                     }
                     else if( self.settings_focus == SettingsFocus::OrganizationsList )
@@ -1747,8 +1533,7 @@ impl TerminalManager {
                         org_list.sort();
                         if let Some( scope ) = org_list.get( self.selected_org_index )
                         {
-                            self.confirm_delete_org = Some( scope.clone() );
-                            self.confirm_delete_org_yes = false;
+                            self.open_confirm( ConfirmKind::DeleteOrg( scope.clone() ), false );
                         }
                     }
                 }
@@ -1760,23 +1545,30 @@ impl TerminalManager {
                     if let Some( name ) = instance_name
                     {
                         self.show_status( "Fetching pod .env configuration...", 3000 );
-                        self.render();
-                        match self.client.fetch_instance_env_raw( &name )
-                        {
-                            Ok( content ) => {
-                                let editor = crate::editor::TextEditor::new(
-                                    format!( "instances/{}/.env", name ),
-                                    content,
-                                    "env".to_string(),
-                                    false,
-                                    Some( name )
-                                );
-                                self.editor_state = Some( editor );
+                        let client = self.client.clone();
+                        let tx = self.task_tx.clone();
+                        std::thread::spawn(move || {
+                            match client.fetch_instance_env_raw( &name )
+                            {
+                                Ok( content ) => {
+                                    let editor = crate::editor::TextEditor::new(
+                                        format!( "instances/{}/.env", name ),
+                                        content,
+                                        "env".to_string(),
+                                        false,
+                                        Some( name ),
+                                    );
+                                    let _ = tx.send( TaskResult::OpenTextEditor( editor ) );
+                                }
+                                Err( err ) => {
+                                    let _ = tx.send( TaskResult::QuickActionComplete {
+                                        status_msg: format!( "Error: {}", err ),
+                                        duration_ms: 4000,
+                                        refresh: false,
+                                    });
+                                }
                             }
-                            Err( err ) => {
-                                self.show_status( &format!( "Error: {}", err ), 4000 );
-                            }
-                        }
+                        });
                     }
                 }
             }
@@ -1787,62 +1579,67 @@ impl TerminalManager {
                     if let Some( name ) = instance_name
                     {
                         self.show_status( "Fetching pod configuration...", 3000 );
-                        self.render();
-                        match self.client.fetch_instance_config_raw( &name )
-                        {
-                            Ok( content ) => {
-                                let editor = crate::editor::TextEditor::new(
-                                    format!( "instances/{}/config.json", name ),
-                                    content,
-                                    "json".to_string(),
-                                    true,
-                                    Some( name )
-                                );
-                                self.editor_state = Some( editor );
+                        let client = self.client.clone();
+                        let tx = self.task_tx.clone();
+                        std::thread::spawn(move || {
+                            match client.fetch_instance_config_raw( &name )
+                            {
+                                Ok( content ) => {
+                                    let editor = crate::editor::TextEditor::new(
+                                        format!( "instances/{}/config.json", name ),
+                                        content,
+                                        "json".to_string(),
+                                        true,
+                                        Some( name ),
+                                    );
+                                    let _ = tx.send( TaskResult::OpenTextEditor( editor ) );
+                                }
+                                Err( err ) => {
+                                    let _ = tx.send( TaskResult::QuickActionComplete {
+                                        status_msg: format!( "Error: {}", err ),
+                                        duration_ms: 4000,
+                                        refresh: false,
+                                    });
+                                }
                             }
-                            Err( err ) => {
-                                self.show_status( &format!( "Error: {}", err ), 4000 );
-                            }
-                        }
+                        });
                     }
                 }
                 else if( self.view_mode == ViewMode::Settings && self.active_form.is_none() )
                 {
-                    self.active_form = Some( ActiveForm::Settings( SettingsForm {
-                        runtime: SelectField::new( vec![ "podman".to_string(), "docker".to_string() ], self.configured_runtime.clone() ),
-                        api_bind: InputField::new( self.api_bind.clone() ),
-                        instances_path: InputField::new( self.instances_path.clone() ),
-                        cpu_limit: InputField::new( self.cpu_limit.map( |v| v.to_string() ).unwrap_or_default() ),
-                        memory_limit: InputField::new( self.memory_limit.clone().unwrap_or_default() ),
-                        active_field: SettingsFormField::Runtime,
-                    }));
+                    self.active_form = Some( ActiveForm::Settings( SettingsForm::new(
+                        SelectField::new( vec![ "podman".to_string(), "docker".to_string() ], self.configured_runtime.clone() ),
+                        InputField::new( self.api_bind.clone() ),
+                        InputField::new( self.instances_path.clone() ),
+                        InputField::new( self.cpu_limit.map( |v| v.to_string() ).unwrap_or_default() ),
+                        InputField::new( self.memory_limit.clone().unwrap_or_default() ),
+                    )));
                 }
             }
             KeyCode::Char( 'a' ) => {
                 if( self.view_mode == ViewMode::Instances )
                 {
                     self.selected_instance_tab = InstanceTab::AetherLog;
+                    self.right_pane_scroll = 0;
                 }
                 else if( self.view_mode == ViewMode::Settings && self.active_form.is_none() )
                 {
                     if( self.settings_focus == SettingsFocus::RegistriesAdd || self.settings_focus == SettingsFocus::RegistriesList )
                     {
-                        self.active_form = Some( ActiveForm::Registry( RegistryForm {
-                            name: InputField::new( String::new() ),
-                            url: InputField::new( "https://".to_string() ),
-                            token: InputField::new( String::new() ),
-                            active_field: RegistryFormField::Name,
-                        }));
+                        self.active_form = Some( ActiveForm::Registry( RegistryForm::new(
+                            String::new(),
+                            "https://".to_string(),
+                            String::new(),
+                        )));
                     }
                     else if( self.settings_focus == SettingsFocus::OrganizationsAdd || self.settings_focus == SettingsFocus::OrganizationsList )
                     {
                         let mut reg_list: Vec<String> = self.npm_registries.keys().cloned().collect();
                         reg_list.sort();
-                        self.active_form = Some( ActiveForm::Org( OrganizationForm {
-                            scope: InputField::new( String::new() ),
-                            registry_name: SelectField::new( reg_list, String::new() ),
-                            active_field: OrganizationFormField::Scope,
-                        }));
+                        self.active_form = Some( ActiveForm::Org( OrganizationForm::new(
+                            String::new(),
+                            SelectField::new( reg_list, String::new() ),
+                        )));
                     }
                 }
             }
@@ -1862,16 +1659,22 @@ impl TerminalManager {
                 if( !self.filter_query.is_empty() )
                 {
                     self.filter_query.clear();
-                    self.selected_index = 0;
-                    self.scroll_offset = 0;
-                    self.update_filtered_list();
+                    if self.view_mode == ViewMode::Processes {
+                        self.selected_index = 0;
+                        self.scroll_offset = 0;
+                        self.update_filtered_list();
+                    }
                 }
             }
             KeyCode::Char( 'q' ) => {
                 return true;
             }
             KeyCode::Enter => {
-                if( self.view_mode == ViewMode::Settings && self.active_form.is_none() )
+                if self.view_mode == ViewMode::Processes && self.process_tree_mode
+                {
+                    self.toggle_selected_process_branch();
+                }
+                else if( self.view_mode == ViewMode::Settings && self.active_form.is_none() )
                 {
                     match self.settings_focus {
                         SettingsFocus::RegistriesList => {
@@ -1880,21 +1683,19 @@ impl TerminalManager {
                             if( self.selected_registry_index < list.len() )
                             {
                                 let (name, cfg) = list[self.selected_registry_index];
-                                self.active_form = Some( ActiveForm::Registry( RegistryForm {
-                                    name: InputField::new( name.to_string() ),
-                                    url: InputField::new( cfg.url.to_string() ),
-                                    token: InputField::new( cfg.token.clone().unwrap_or_default() ),
-                                    active_field: RegistryFormField::Name,
-                                }));
+                                self.active_form = Some( ActiveForm::Registry( RegistryForm::new(
+                                    name.to_string(),
+                                    cfg.url.to_string(),
+                                    cfg.token.clone().unwrap_or_default(),
+                                )));
                             }
                         }
                         SettingsFocus::RegistriesAdd => {
-                            self.active_form = Some( ActiveForm::Registry( RegistryForm {
-                                name: InputField::new( String::new() ),
-                                url: InputField::new( "https://".to_string() ),
-                                token: InputField::new( String::new() ),
-                                active_field: RegistryFormField::Name,
-                            }));
+                            self.active_form = Some( ActiveForm::Registry( RegistryForm::new(
+                                String::new(),
+                                "https://".to_string(),
+                                String::new(),
+                            )));
                         }
                         SettingsFocus::OrganizationsList => {
                             let mut list: Vec<(&String, &String)> = self.npm_organizations.iter().collect();
@@ -1904,28 +1705,26 @@ impl TerminalManager {
                                 let (scope, reg_name) = list[self.selected_org_index];
                                 let mut registries_list: Vec<String> = self.npm_registries.keys().cloned().collect();
                                 registries_list.sort();
-                                self.active_form = Some( ActiveForm::Org( OrganizationForm {
-                                    scope: InputField::new( scope.to_string() ),
-                                    registry_name: SelectField::new( registries_list, reg_name.to_string() ),
-                                    active_field: OrganizationFormField::Scope,
-                                }));
+                                self.active_form = Some( ActiveForm::Org( OrganizationForm::new(
+                                    scope.to_string(),
+                                    SelectField::new( registries_list, reg_name ),
+                                )));
                             }
                         }
                         SettingsFocus::OrganizationsAdd => {
                             let mut registries_list: Vec<String> = self.npm_registries.keys().cloned().collect();
                             registries_list.sort();
-                            self.active_form = Some( ActiveForm::Org( OrganizationForm {
-                                scope: InputField::new( String::new() ),
-                                registry_name: SelectField::new( registries_list, String::new() ),
-                                active_field: OrganizationFormField::Scope,
-                            }));
+                            self.active_form = Some( ActiveForm::Org( OrganizationForm::new(
+                                String::new(),
+                                SelectField::new( registries_list, String::new() ),
+                            )));
                         }
                     }
                 }
             }
-            KeyCode::Backspace | KeyCode::Delete => {
+            KeyCode::Backspace | KeyCode::Delete
                 if( self.view_mode == ViewMode::Settings && self.active_form.is_none() )
-                {
+                => {
                     match self.settings_focus {
                         SettingsFocus::RegistriesList => {
                             let mut list: Vec<(&String, &types::NpmRegistryConfig)> = self.npm_registries.iter().collect();
@@ -1933,8 +1732,7 @@ impl TerminalManager {
                             if( self.selected_registry_index < list.len() )
                             {
                                 let (name, _) = list[self.selected_registry_index];
-                                self.confirm_delete_registry = Some( name.to_string() );
-                                self.confirm_delete_registry_yes = false;
+                                self.open_confirm( ConfirmKind::DeleteRegistry( name.to_string() ), false );
                             }
                         }
                         SettingsFocus::OrganizationsList => {
@@ -1943,14 +1741,12 @@ impl TerminalManager {
                             if( self.selected_org_index < list.len() )
                             {
                                 let (scope, _) = list[self.selected_org_index];
-                                self.confirm_delete_org = Some( scope.to_string() );
-                                self.confirm_delete_org_yes = false;
+                                self.open_confirm( ConfirmKind::DeleteOrg( scope.to_string() ), false );
                             }
                         }
                         _ => {}
                     }
                 }
-            }
             _ => {}
         }
 
@@ -1994,17 +1790,23 @@ impl TerminalManager {
         if let Some( target ) = self.filtered_processes.get( self.selected_index )
         {
             let pid = target.pid;
-
-            if( self.send_daemon_command( "/api/kill", json!({ "pid": pid }) ))
-            {
-                self.show_status( &format!( "Successfully sent SIGKILL to PID {}", pid ), 2500 );
-            }
-            else
-            {
-                self.show_status( &format!( "Failed to terminate PID {}", pid ), 3000 );
-            }
+            self.show_status( &format!( "Sending SIGKILL to PID {}...", pid ), 2500 );
+            let client = self.client.clone();
+            let tx = self.task_tx.clone();
+            std::thread::spawn(move || {
+                let ok = client.send_command( "/api/kill", json!({ "pid": pid }) );
+                let msg = if ok {
+                    format!( "Successfully sent SIGKILL to PID {}", pid )
+                } else {
+                    format!( "Failed to terminate PID {}", pid )
+                };
+                let _ = tx.send( TaskResult::QuickActionComplete {
+                    status_msg: msg,
+                    duration_ms: 2500,
+                    refresh: true,
+                });
+            });
         }
-        let _ = self.update_data();
     }
 
     fn set_sort_column( &mut self, col: SortBy )
@@ -2021,116 +1823,5 @@ impl TerminalManager {
 
         self.sort_processes();
         self.update_filtered_list();
-    }
-
-    fn run_inspect_search(&mut self) {
-        self.inspect_search_results.clear();
-        self.inspect_search_index = 0;
-        if self.inspect_search_query.is_empty() {
-            return;
-        }
-
-        let query = self.inspect_search_query.to_lowercase();
-        for (idx, line) in self.inspect_log_lines.iter().enumerate() {
-            let stripped = crate::terminal::utils::strip_ansi(line).to_lowercase();
-            if stripped.contains(&query) {
-                self.inspect_search_results.push(idx);
-            }
-        }
-
-        if !self.inspect_search_results.is_empty() {
-            self.scroll_to_inspect_line(self.inspect_search_results[0]);
-        }
-    }
-
-    fn scroll_to_inspect_line(&mut self, line_idx: usize) {
-        let view_height = self.terminal_height.saturating_sub(2) as usize;
-        let log_len = self.inspect_log_lines.len();
-        if log_len <= view_height {
-            self.inspect_scroll_offset = 0;
-            return;
-        }
-
-        let target_offset = log_len.saturating_sub(line_idx).saturating_sub(view_height / 2);
-        let max_scroll = log_len.saturating_sub(view_height);
-        self.inspect_scroll_offset = target_offset.min(max_scroll);
-    }
-
-    fn open_inspect_date_dialog(&mut self) {
-        let log_len = self.inspect_log_lines.len();
-        let scan_start = log_len.saturating_sub(100);
-        
-        let mut detected_format = "YYYY-MM-DD HH:MM:SS";
-        let mut sample_value = webergency_stack_core::time::UtcDateTime::now().format("%Y-%m-%d %H:%M:%S");
-
-        for idx in (scan_start..log_len).rev() {
-            let line = crate::terminal::utils::strip_ansi(&self.inspect_log_lines[idx]);
-            
-            if let Some(pos) = crate::terminal::utils::find_timestamp_iso(&line) {
-                detected_format = "YYYY-MM-DD HH:MM:SS";
-                sample_value = line[pos..pos+19].to_string();
-                break;
-            }
-            
-            if let Some(pos) = crate::terminal::utils::find_timestamp_clf(&line) {
-                detected_format = "DD/MMM/YYYY:HH:MM:SS";
-                sample_value = line[pos..pos+20].to_string();
-                break;
-            }
-
-            if let Some(pos) = crate::terminal::utils::find_timestamp_syslog(&line) {
-                detected_format = "MMM DD HH:MM:SS";
-                sample_value = line[pos..pos+15].to_string();
-                break;
-            }
-        }
-
-        self.inspect_date_template = detected_format.to_string();
-        self.inspect_date_dialog = Some(sample_value);
-        self.inspect_date_format_msg = "Press Enter to Go".to_string();
-    }
-
-    fn navigate_to_inspect_date(&mut self, target_str: &str) -> bool {
-        if target_str.is_empty() {
-            return false;
-        }
-
-        let target_lower = target_str.trim().to_lowercase();
-        let mut best_match_idx = None;
-        for (idx, line) in self.inspect_log_lines.iter().enumerate() {
-            let cleaned = crate::terminal::utils::strip_ansi(line);
-            let cleaned_lower = cleaned.to_lowercase();
-            if let Some(pos) = cleaned_lower.find(&target_lower) {
-                if crate::terminal::utils::is_valid_timestamp_position(&cleaned, pos, target_lower.len()) {
-                    best_match_idx = Some(idx);
-                    break;
-                }
-            }
-        }
-
-        if let Some(idx) = best_match_idx {
-            self.scroll_to_inspect_line(idx);
-            return true;
-        }
-
-        let parsed_target = crate::terminal::utils::parse_any_date(target_str);
-        if let Some(t_date) = parsed_target {
-            let mut closest_idx = None;
-            for (idx, line) in self.inspect_log_lines.iter().enumerate() {
-                let cleaned = crate::terminal::utils::strip_ansi(line);
-                if let Some(l_date) = crate::terminal::utils::extract_and_parse_date(&cleaned) {
-                    if l_date >= t_date {
-                        closest_idx = Some(idx);
-                        break;
-                    }
-                }
-            }
-            if let Some(idx) = closest_idx {
-                self.scroll_to_inspect_line(idx);
-                return true;
-            }
-        }
-
-        false
     }
 }

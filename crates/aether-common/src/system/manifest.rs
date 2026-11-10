@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use webergency_stack_core::config::{ConfigValue, ToJson, FromJson};
+use webergency_stack_core::codec::{ConfigValue, ToJson, FromJson};
 
 fn default_health_interval() -> u32 {
     5
@@ -35,7 +35,7 @@ impl ToJson for HealthCheckConfig {
 }
 
 impl FromJson for HealthCheckConfig {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             path: val.get_as_or("path", "/healthz".to_string()),
             port: val.get_as_opt("port")?,
@@ -126,7 +126,7 @@ impl ToJson for IngressConfig {
 }
 
 impl FromJson for IngressConfig {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             websocket: val.get_as_opt("websocket")?,
             rate_limit: val.get_as_opt("rateLimit")?,
@@ -166,7 +166,7 @@ pub fn extract_ingress_config(container: &ConfigValue) -> Option<IngressConfig> 
             .or_else(|| obj.get("client_max_body_size"))
             .or_else(|| obj.get("maxBodySize"))
             .or_else(|| obj.get("max_body_size"))
-            .and_then(|v| json_value_as_string(v));
+            .and_then(json_value_as_string);
 
         let proxy_timeout_seconds = obj
             .get("proxyTimeoutSeconds")
@@ -238,7 +238,7 @@ impl ToJson for ReplicasConfig
 
 impl FromJson for ReplicasConfig
 {
-    fn from_json(val: &ConfigValue) -> Result<Self, String>
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError>
     {
         Ok(Self {
             count: val.get_or_default("count"),
@@ -342,7 +342,7 @@ fn extract_limits(container: &ConfigValue) -> (Option<f64>, Option<String>) {
         let cpu = limits_obj.get("cpu").and_then(|v| v.as_f64());
         let memory = limits_obj
             .get("memory")
-            .and_then(|v| json_value_as_string(v));
+            .and_then(json_value_as_string);
         (cpu, memory)
     } else {
         (None, None)
@@ -464,7 +464,7 @@ pub fn load_pod_manifest(dir: &Path) -> Result<Option<PodManifestFields>, String
     if pkg_path.exists() {
         let content = fs::read_to_string(&pkg_path)
             .map_err(|e| format!("Error reading {}: {}", pkg_path.display(), e))?;
-        let pkg_json: ConfigValue = webergency_stack_core::config::json::from_str(&content)
+        let pkg_json: ConfigValue = webergency_stack_core::codec::json::from_str(&content)
             .map_err(|e| format!("Error parsing {}: {}", pkg_path.display(), e))?;
         if let Some(container) = pkg_json.get("container") {
             return Ok(Some(fields_from_container(container)));

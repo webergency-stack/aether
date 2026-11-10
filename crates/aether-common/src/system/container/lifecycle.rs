@@ -1,6 +1,6 @@
 use std::fs;
 use std::process::Command;
-use webergency_stack_core::service::System;
+use webergency_stack_core::obs::host::System;
 use crate::system::config::{get_instances_path, load_daemon_config};
 use crate::system::registry::{load_instance_registry, save_instance_registry, InstanceEntry, InstanceEvents};
 use crate::system::metrics::get_process_list;
@@ -92,6 +92,8 @@ pub fn create_instance(package: &str, instance_name: &str, version: Option<&str>
         backoff_until: None,
         health_status: None,
         replica_health: None,
+        last_exit_code: None,
+        crash_diagnosis: None,
     };
     registry.insert( instance_id.clone(), new_entry );
     save_instance_registry( &registry );
@@ -121,16 +123,14 @@ pub fn create_instance(package: &str, instance_name: &str, version: Option<&str>
     }
 
     for var_name in detected_vars {
-        if !variables.contains_key(&var_name) {
-            variables.insert(var_name, String::new());
-        }
+        variables.entry(var_name).or_insert_with(String::new);
     }
 
     crate::system::crypto::save_instance_env(&instance_id, &variables)?;
 
     let config_json = webergency_stack_core::json!({});
     let config_path = instances_path.join(&instance_id).join("config.json");
-    let _ = fs::write(&config_path, webergency_stack_core::config::json::to_string_pretty(&config_json));
+    let _ = fs::write(&config_path, webergency_stack_core::codec::json::to_string_pretty(&config_json));
 
     // Resolve the raw ports and other properties into the registry
     let _ = resolve_instance_sandbox_config(&instance_id);
@@ -147,8 +147,8 @@ pub fn create_instance(package: &str, instance_name: &str, version: Option<&str>
             }
         } else {
             let registry_final = load_instance_registry();
-            if let Some(entry) = registry_final.get(&instance_id) {
-                if let Some(sandbox) = &entry.sandbox {
+            if let Some(entry) = registry_final.get(&instance_id)
+                && let Some(sandbox) = &entry.sandbox {
                     let image = format!("aether-{}:{}", sanitize_image_name(&entry.package), entry.version);
                     let command = if sandbox.command.is_empty() {
                         vec!["bash".to_string()]
@@ -157,7 +157,6 @@ pub fn create_instance(package: &str, instance_name: &str, version: Option<&str>
                     };
                     start_pod(&instance_id, &image, &command);
                 }
-            }
         }
     }
 
@@ -251,7 +250,7 @@ pub fn remove_instance(instance_id: &str) -> Result<(), String> {
     if nginx_changed
     {
         log_aether_event(instance_id, "Nginx config files deleted. Reloading Nginx...");
-        let reload_status = std::process::Command::new( "nginx" ).args( &["-s", "reload"] ).status();
+        let reload_status = std::process::Command::new( "nginx" ).args( ["-s", "reload"] ).status();
         match reload_status {
             Ok(status) if status.success() => {
                 log_aether_event(instance_id, "Nginx reloaded successfully.");
@@ -275,7 +274,7 @@ pub fn remove_instance(instance_id: &str) -> Result<(), String> {
 
         // Check if any remaining instance uses this domain
         let mut domain_still_used = false;
-        for (other_id, _) in &updated_registry {
+        for other_id in updated_registry.keys() {
             let other_domains = crate::system::utils::get_instance_https_domains(other_id);
             for other_d in other_domains {
                 if crate::system::utils::match_domain_pattern(&domain, &other_d)
@@ -289,14 +288,12 @@ pub fn remove_instance(instance_id: &str) -> Result<(), String> {
             }
         }
 
-        if !domain_still_used {
-            if let Some(cert_dir) = crate::system::utils::find_cert_dir_for_domain(&domain) {
-                if !crate::system::prune::is_protected_certificate(&cert_dir, protected_domain.as_deref()) {
+        if !domain_still_used
+            && let Some(cert_dir) = crate::system::utils::find_cert_dir_for_domain(&domain)
+                && !crate::system::prune::is_protected_certificate(&cert_dir, protected_domain.as_deref()) {
                     log_aether_event(instance_id, &format!("Deleting unshared SSL certificate '{}' for domain '{}'...", cert_dir, domain));
                     let _ = crate::system::daemon_ext::delete_certificate(&cert_dir);
                 }
-            }
-        }
     }
 
     Ok(())
@@ -315,12 +312,14 @@ pub fn update_instance_reconciled(
     update_instance_reconciled_with_progress(instance_id, new_version, reconciled_vars, custom_ports, None)
 }
 
+pub type ProgressCallback<'a> = &'a (dyn Fn(&str, &str, Option<u8>) + Send + Sync);
+
 pub fn update_instance_reconciled_with_progress(
     instance_id: &str,
     new_version: &str,
     reconciled_vars: Option<std::collections::HashMap<String, String>>,
     custom_ports: Option<std::collections::HashMap<String, String>>,
-    progress: Option<&(dyn Fn(&str, &str, Option<u8>) + Send + Sync)>,
+    progress: Option<ProgressCallback<'_>>,
 ) -> Result<(), String> {
     crate::system::utils::validate_safe_identifier(instance_id)?;
     let resolved_version = resolve_instance_target_version(instance_id, new_version)?;
@@ -358,19 +357,17 @@ pub fn update_instance_reconciled_with_progress(
     let history_dir = instance_dir.join(".history").join(&old_version);
     let _ = fs::create_dir_all(&history_dir);
     let _ = crate::system::crypto::save_env_to_dir(&history_dir, &current_vars);
-    if old_config_path.exists() {
-        if let Ok(content) = fs::read_to_string(&old_config_path) {
-            if let Ok(mut json_val) = webergency_stack_core::config::json::from_str::<webergency_stack_core::config::ConfigValue>(&content) {
+    if old_config_path.exists()
+        && let Ok(content) = fs::read_to_string(&old_config_path)
+            && let Ok(mut json_val) = webergency_stack_core::codec::json::from_str::<webergency_stack_core::codec::ConfigValue>(&content) {
                 if let Some(obj) = json_val.as_object_mut() {
                     obj.remove("variables");
                 }
                 let _ = fs::write(
                     history_dir.join("config.json"),
-                    webergency_stack_core::config::json::to_string_pretty(&json_val),
+                    webergency_stack_core::codec::json::to_string_pretty(&json_val),
                 );
             }
-        }
-    }
     if instance_dir.join(".env.example").exists() {
         let _ = fs::copy(instance_dir.join(".env.example"), history_dir.join(".env.example"));
     }
@@ -439,7 +436,7 @@ pub fn update_instance_reconciled_with_progress(
 
     // 5. Write reconciled variables exclusively to encrypted .env.enc and strip any variables from config.json
     let mut config_obj = if let Ok(content) = fs::read_to_string(&old_config_path) {
-        webergency_stack_core::config::json::from_str::<webergency_stack_core::config::ConfigValue>(&content)
+        webergency_stack_core::codec::json::from_str::<webergency_stack_core::codec::ConfigValue>(&content)
             .ok()
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default()
@@ -449,7 +446,7 @@ pub fn update_instance_reconciled_with_progress(
     config_obj.remove("variables");
     let _ = fs::write(
         &old_config_path,
-        webergency_stack_core::config::json::to_string_pretty(&webergency_stack_core::config::ConfigValue::Object(config_obj)),
+        webergency_stack_core::codec::json::to_string_pretty(&webergency_stack_core::codec::ConfigValue::Object(config_obj)),
     );
 
     crate::system::crypto::save_instance_env(instance_id, &final_variables)?;

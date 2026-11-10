@@ -1,4 +1,4 @@
-use webergency_stack_core::config::{ConfigValue, ToJson, FromJson};
+use webergency_stack_core::codec::{ConfigValue, ToJson, FromJson};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -27,7 +27,7 @@ impl ToJson for InstanceEvents {
 }
 
 impl FromJson for InstanceEvents {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             created: val.get_as("created")?,
             updated: val.get_as("updated")?,
@@ -53,7 +53,7 @@ impl ToJson for PodLimits {
 }
 
 impl FromJson for PodLimits {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             cpu: val.get_as_opt("cpu")?,
             memory: val.get_as_opt("memory")?,
@@ -95,7 +95,7 @@ impl ToJson for SandboxRegistryConfig {
 }
 
 impl FromJson for SandboxRegistryConfig {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             id: val.get_as("id")?,
             command: val.get_as_or("command", Vec::new()),
@@ -127,7 +127,11 @@ pub struct InstanceEntry {
     pub backoff_until: Option<u64>,
     pub health_status: Option<String>,
     pub replica_health: Option<std::collections::HashMap<String, String>>,
+    pub last_exit_code: Option<i32>,
+    pub crash_diagnosis: Option<String>,
 }
+
+pub type RegistryEntry = InstanceEntry;
 
 impl ToJson for InstanceEntry {
     fn to_json(&self) -> ConfigValue {
@@ -144,13 +148,15 @@ impl ToJson for InstanceEntry {
             "consecutiveFailures": self.consecutive_failures,
             "backoffUntil": self.backoff_until,
             "healthStatus": self.health_status,
-            "replicaHealth": self.replica_health
+            "replicaHealth": self.replica_health,
+            "lastExitCode": self.last_exit_code,
+            "crashDiagnosis": self.crash_diagnosis
         })
     }
 }
 
 impl FromJson for InstanceEntry {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             name: val.get_as("name")?,
             package: val.get_as("package")?,
@@ -165,31 +171,36 @@ impl FromJson for InstanceEntry {
             backoff_until: val.get_as_opt("backoffUntil")?,
             health_status: val.get_as_opt("healthStatus")?,
             replica_health: val.get_as_opt("replicaHealth")?,
+            last_exit_code: val
+                .get_as_opt("lastExitCode")?
+                .or_else(|| val.get_as_opt("last_exit_code").ok().flatten()),
+            crash_diagnosis: val
+                .get_as_opt("crashDiagnosis")?
+                .or_else(|| val.get_as_opt("crash_diagnosis").ok().flatten()),
         })
     }
 }
 
+type RegistryCacheEntry = ( Option<SystemTime>, std::collections::HashMap<String, InstanceEntry> );
+
 // In-process cache storing (disk mtime, cached registry)
-static REGISTRY_CACHE: Mutex<Option<(Option<SystemTime>, std::collections::HashMap<String, InstanceEntry>)>> = Mutex::new(None);
+static REGISTRY_CACHE: Mutex<Option<RegistryCacheEntry>> = Mutex::new(None);
 
 pub fn get_registry_file_path() -> PathBuf {
     let instances_path = get_instances_path();
     let parent_path = instances_path.parent().map(|p| p.join("instances.json"));
     
-    if let Some(ref p) = parent_path {
-        if p.exists() {
+    if let Some(ref p) = parent_path
+        && p.exists() {
             return p.clone();
         }
-    }
     
     // Check if parent directory can be written to
-    if let Some(ref p) = parent_path {
-        if let Some(parent) = p.parent() {
-            if fs::create_dir_all(parent).is_ok() {
+    if let Some(ref p) = parent_path
+        && let Some(parent) = p.parent()
+            && fs::create_dir_all(parent).is_ok() {
                 return p.clone();
             }
-        }
-    }
 
     // Fallback to temp directory
     let temp_reg = std::env::temp_dir().join("aether").join("instances.json");
@@ -201,7 +212,7 @@ pub fn get_registry_file_path() -> PathBuf {
 
 pub fn load_instance_registry_from_path(path: &Path) -> std::collections::HashMap<String, InstanceEntry> {
     if let Ok(content) = fs::read_to_string(path) {
-        webergency_stack_core::config::json::from_str::<std::collections::HashMap<String, InstanceEntry>>(&content)
+        webergency_stack_core::codec::json::from_str::<std::collections::HashMap<String, InstanceEntry>>(&content)
             .unwrap_or_default()
     } else {
         std::collections::HashMap::new()
@@ -213,14 +224,14 @@ pub fn save_instance_registry_to_path(reg: &std::collections::HashMap<String, In
         let _ = fs::create_dir_all(parent);
     }
 
-    let nonce_bytes = webergency_stack_core::crypto::random_bytes(8).unwrap_or_else(|_| vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    let nonce_bytes = webergency_stack_core::security::crypto::random_bytes(8).unwrap_or_else(|_| vec![1, 2, 3, 4, 5, 6, 7, 8]);
     let nonce: u64 = u64::from_ne_bytes(nonce_bytes.try_into().unwrap());
     let tmp_path = match path.parent() {
         Some(parent) => parent.join(format!(".instances.json.tmp.{}.{}", std::process::id(), nonce)),
         None => PathBuf::from(format!(".instances.json.tmp.{}.{}", std::process::id(), nonce)),
     };
 
-    let serialized = webergency_stack_core::config::json::to_string_pretty(reg);
+    let serialized = webergency_stack_core::codec::json::to_string_pretty(reg);
 
     // 1. Write to temporary staging file
     let write_ok = (|| -> std::io::Result<()> {
@@ -255,11 +266,10 @@ pub fn load_instance_registry() -> std::collections::HashMap<String, InstanceEnt
     let current_mtime = fs::metadata(&registry_path).ok().and_then(|m| m.modified().ok());
 
     let mut cache = REGISTRY_CACHE.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some((cached_mtime, ref cached_data)) = *cache {
-        if cached_mtime.is_some() && cached_mtime == current_mtime {
+    if let Some((cached_mtime, ref cached_data)) = *cache
+        && cached_mtime.is_some() && cached_mtime == current_mtime {
             return cached_data.clone();
         }
-    }
 
     let registry = load_instance_registry_from_path(&registry_path);
     *cache = Some((current_mtime, registry.clone()));
@@ -314,7 +324,7 @@ impl ToJson for PackageRegistry {
 }
 
 impl FromJson for PackageRegistry {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             packages: val.get_as_or("packages", std::collections::HashMap::new()),
         })
@@ -322,6 +332,61 @@ impl FromJson for PackageRegistry {
 }
 pub fn load_package_registry() -> PackageRegistry { PackageRegistry::default() }
 pub fn save_package_registry(_reg: &PackageRegistry) -> bool { true }
+
+pub fn get_tenants_file_path() -> PathBuf {
+    let reg_path = get_registry_file_path();
+    reg_path
+        .parent()
+        .map(|p| p.join("instance_tenants.json"))
+        .unwrap_or_else(|| PathBuf::from("instance_tenants.json"))
+}
+
+pub fn load_instance_tenants() -> std::collections::HashMap<String, String> {
+    let path = get_tenants_file_path();
+    if let Ok(content) = fs::read_to_string(&path) {
+        webergency_stack_core::codec::json::from_str::<std::collections::HashMap<String, String>>(&content)
+            .unwrap_or_default()
+    } else {
+        std::collections::HashMap::new()
+    }
+}
+
+pub fn save_instance_tenants(map: &std::collections::HashMap<String, String>) -> bool {
+    let path = get_tenants_file_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let serialized = webergency_stack_core::codec::json::to_string_pretty(map);
+    fs::write(&path, serialized).is_ok()
+}
+
+pub fn get_instance_tenant(instance_id: &str) -> String {
+    let map = load_instance_tenants();
+    map.get(instance_id)
+        .cloned()
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| "default".to_string())
+}
+
+pub fn set_instance_tenant(instance_id: &str, tenant_id: &str) -> bool {
+    let mut map = load_instance_tenants();
+    let clean = if tenant_id.trim().is_empty() {
+        "default".to_string()
+    } else {
+        tenant_id.trim().to_string()
+    };
+    map.insert(instance_id.to_string(), clean);
+    save_instance_tenants(&map)
+}
+
+pub fn remove_instance_tenant(instance_id: &str) -> bool {
+    let mut map = load_instance_tenants();
+    if map.remove(instance_id).is_some() {
+        save_instance_tenants(&map)
+    } else {
+        true
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -349,6 +414,8 @@ mod tests {
             backoff_until: None,
             health_status: Some("HEALTHY".to_string()),
             replica_health: None,
+            last_exit_code: Some(137),
+            crash_diagnosis: Some("OOM Killed (SIGKILL / Exit 137)".to_string()),
         };
         reg.insert("test_id_123".to_string(), entry);
 
@@ -359,6 +426,11 @@ mod tests {
         let loaded = load_instance_registry_from_path(&test_path);
         assert!(loaded.contains_key("test_id_123"));
         assert_eq!(loaded.get("test_id_123").unwrap().name, "test-app");
+        assert_eq!(loaded.get("test_id_123").unwrap().last_exit_code, Some(137));
+        assert_eq!(
+            loaded.get("test_id_123").unwrap().crash_diagnosis.as_deref(),
+            Some("OOM Killed (SIGKILL / Exit 137)")
+        );
 
         let _ = fs::remove_file(&test_path);
     }
@@ -385,6 +457,8 @@ mod tests {
             backoff_until: None,
             health_status: None,
             replica_health: None,
+            last_exit_code: None,
+            crash_diagnosis: None,
         };
         reg.insert("x7k9p2".to_string(), entry);
 

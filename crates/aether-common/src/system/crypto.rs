@@ -5,14 +5,14 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use webergency_stack_core::crypto::{
+use webergency_stack_core::security::crypto::{
     aes_256_gcm_encrypt, aes_256_gcm_decrypt,
     hkdf_extract, hkdf_expand,
     pbkdf2_hmac_sha256,
     random_bytes,
     from_hex, to_hex,
 };
-pub use webergency_stack_core::config::{
+pub use webergency_stack_core::codec::{
     parse_env_str, serialize_env_str,
 };
 
@@ -43,12 +43,10 @@ pub fn get_master_key_path() -> PathBuf
     let inst_path = crate::system::get_instances_path();
 
     if let Some( parent ) = inst_path.parent()
-    {
-        if( parent.exists() || fs::create_dir_all( parent ).is_ok() )
+        &&( parent.exists() || fs::create_dir_all( parent ).is_ok() )
         {
             return parent.join( "master.key" );
         }
-    }
 
     let fallback_dir = std::env::temp_dir().join( "aether" );
     let _ = fs::create_dir_all( &fallback_dir );
@@ -58,15 +56,11 @@ pub fn get_master_key_path() -> PathBuf
 pub fn get_or_create_master_key() -> Result<Vec<u8>, String>
 {
     if let Ok( key_hex ) = std::env::var( "AETHER_MASTER_KEY" )
-    {
-        if let Ok( bytes ) = from_hex( &key_hex )
-        {
-            if( bytes.len() == 32 )
+        && let Ok( bytes ) = from_hex( &key_hex )
+            &&( bytes.len() == 32 )
             {
                 return Ok( bytes );
             }
-        }
-    }
 
     let path = get_master_key_path();
 
@@ -86,23 +80,19 @@ pub fn get_or_create_master_key() -> Result<Vec<u8>, String>
             let trimmed = s.trim();
 
             if let Ok( bytes ) = from_hex( trimmed )
-            {
-                if( bytes.len() == 32 )
+                &&( bytes.len() == 32 )
                 {
                     return Ok( bytes );
                 }
-            }
         }
     }
 
     // Check cached fallback if disk write is not persistent
     if let Ok( guard ) = CACHED_MASTER_KEY.lock()
-    {
-        if let Some( ref k ) = *guard
+        && let Some( ref k ) = *guard
         {
             return Ok( k.clone() );
         }
-    }
 
     // Generate new 32-byte key via core random_bytes
     let key = random_bytes( 32 )?;

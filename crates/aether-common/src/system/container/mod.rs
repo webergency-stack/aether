@@ -146,6 +146,8 @@ mod tests {
             backoff_until: Some( 12345678 ),
             health_status: Some( "HEALTHY".to_string()),
             replica_health: None,
+            last_exit_code: None,
+            crash_diagnosis: None,
         };
 
         let candidate_sandbox_id = 2;
@@ -189,5 +191,21 @@ mod tests {
         assert!(get_tracked_sandbox_pids().contains(&999_999));
         let _ = reap_tracked_sandbox_pids();
         assert!(!get_tracked_sandbox_pids().contains(&999_999));
+    }
+
+    #[test]
+    fn test_parse_inspect_exit_output() {
+        let diag_oom = parse_inspect_exit_output("137:true\n").expect("parse oom");
+        assert_eq!(diag_oom.exit_code, 137);
+        assert!(diag_oom.oom_killed);
+        assert_eq!(diag_oom.summary, "OOM Killed (SIGKILL / Exit 137)");
+
+        let diag_err = parse_inspect_exit_output("1:false").expect("parse exit 1");
+        assert_eq!(diag_err.exit_code, 1);
+        assert!(!diag_err.oom_killed);
+        assert_eq!(diag_err.summary, "Unhandled Application Exception (Exit 1)");
+
+        assert!(parse_inspect_exit_output("").is_none());
+        assert!(parse_inspect_exit_output("invalid").is_none());
     }
 }

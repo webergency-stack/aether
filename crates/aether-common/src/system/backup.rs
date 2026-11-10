@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use webergency_stack_core::storage::{
     TarBuilder, gzip_compress, gzip_decompress,
 };
-use webergency_stack_core::config::{ConfigValue, ToJson, FromJson};
+use webergency_stack_core::codec::{ConfigValue, ToJson, FromJson};
 use crate::system::config::get_instances_path;
 use crate::system::registry::{load_instance_registry, save_instance_registry, InstanceEntry};
 use crate::system::utils::{
@@ -41,7 +41,7 @@ impl ToJson for BackupMetadata
 
 impl FromJson for BackupMetadata
 {
-    fn from_json(val: &ConfigValue) -> Result<Self, String>
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError>
     {
         Ok(Self {
             instance_id: val.get_as("instance_id")?,
@@ -79,7 +79,7 @@ pub fn create_instance_backup(
         return Err( format!( "Instance '{}' not found on filesystem or registry", instance_id ) );
     }
 
-    let timestamp = webergency_stack_core::time::UtcDateTime::now().format( "%Y%m%d_%H%M%S" );
+    let timestamp = webergency_stack_core::rt::time::UtcDateTime::now().format( "%Y%m%d_%H%M%S" );
     let default_filename = format!( "{}_backup_{}.tar.gz", instance_id, timestamp );
     let managed_dir = get_managed_backups_dir();
 
@@ -118,7 +118,7 @@ pub fn create_instance_backup(
             instance_info: entry,
             has_portable_secrets,
         };
-        let meta_json = webergency_stack_core::config::json::to_vec_pretty( &meta );
+        let meta_json = webergency_stack_core::codec::json::to_vec_pretty( &meta );
 
         tar.append_file( "meta.json", &meta_json, 0o644 )
             .map_err( |e| format!( "Failed to append metadata to tar: {}", e ) )?;
@@ -173,16 +173,12 @@ pub fn secrets_omitted_for_backup( passphrase: Option<&str>, env_enc_exists: boo
 
 fn sanitize_config_json_bytes( raw: &[u8] ) -> Vec<u8>
 {
-    if let Ok( mut val ) = webergency_stack_core::config::json::from_slice::<ConfigValue>( raw )
-    {
-        if let Some( obj ) = val.as_object_mut()
-        {
-            if( obj.remove( "variables" ).is_some() )
+    if let Ok( mut val ) = webergency_stack_core::codec::json::from_slice::<ConfigValue>( raw )
+        && let Some( obj ) = val.as_object_mut()
+            &&( obj.remove( "variables" ).is_some() )
             {
-                return webergency_stack_core::config::json::to_vec( &val );
+                return webergency_stack_core::codec::json::to_vec( &val );
             }
-        }
-    }
     raw.to_vec()
 }
 
@@ -328,7 +324,7 @@ fn unpack_backup_tar(
             return Err( format!( "Archive contains disallowed entry type {:?}", typeflag as char ) );
         }
 
-        let pad = if( size % 512 != 0 ){ 512 - ( size % 512 ) } else { 0 };
+        let pad = if!size.is_multiple_of(512){ 512 - ( size % 512 ) } else { 0 };
         let data_start = offset + 512;
         let data_end = data_start + size;
 
@@ -341,7 +337,7 @@ fn unpack_backup_tar(
 
         if( path == Path::new( "meta.json" ) )
         {
-            let parsed: BackupMetadata = webergency_stack_core::config::json::from_slice( raw_bytes )
+            let parsed: BackupMetadata = webergency_stack_core::codec::json::from_slice( raw_bytes )
                 .map_err( |e| format!( "Invalid meta.json in backup archive: {}", e ) )?;
             *meta_out = Some( parsed );
         }
@@ -413,7 +409,7 @@ pub fn restore_instance_backup( backup_path: &Path, passphrase: Option<&str> ) -
     let temp_extract = std::env::temp_dir().join( format!(
         "aether_restore_{}_{}",
         std::process::id(),
-        webergency_stack_core::time::UtcDateTime::now_nanos()
+        webergency_stack_core::rt::time::UtcDateTime::now_nanos()
     ) );
     let _ = fs::create_dir_all( &temp_extract );
 
@@ -443,13 +439,11 @@ pub fn restore_instance_backup( backup_path: &Path, passphrase: Option<&str> ) -
     }
 
     if let Some( ref entry ) = meta.instance_info
-    {
-        if let Err( e ) = validate_restored_entry( &instance_id, entry )
+        && let Err( e ) = validate_restored_entry( &instance_id, entry )
         {
             let _ = fs::remove_dir_all( &temp_extract );
             return Err( format!( "Invalid instance_info in backup metadata: {}", e ) );
         }
-    }
 
     let extracted_instance_dir = temp_extract.join( "instance" );
     let target_instance_dir = instances_path.join( &instance_id );
@@ -555,7 +549,7 @@ impl ToJson for BackupArchiveInfo
 
 impl FromJson for BackupArchiveInfo
 {
-    fn from_json(val: &ConfigValue) -> Result<Self, String>
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError>
     {
         Ok(Self {
             filename: val.get_as("filename")?,
@@ -573,7 +567,7 @@ fn inspect_backup_archive_meta( archive_path: &Path ) -> Option<BackupMetadata>
     let gz_bytes = fs::read( archive_path ).ok()?;
     let tar_bytes = gzip_decompress( &gz_bytes ).ok()?;
     let meta_bytes = webergency_stack_core::storage::read_tar_file( std::io::Cursor::new( &tar_bytes ), "meta.json" ).ok()??;
-    webergency_stack_core::config::json::from_slice::<BackupMetadata>( &meta_bytes ).ok()
+    webergency_stack_core::codec::json::from_slice::<BackupMetadata>( &meta_bytes ).ok()
 }
 
 pub fn list_managed_backups() -> Result<Vec<BackupArchiveInfo>, String>
@@ -669,7 +663,7 @@ mod tests
 
             let size_str = String::from_utf8_lossy( &header[124..136] );
             let size = u64::from_str_radix( size_str.trim().trim_matches( '\0' ), 8 ).unwrap_or( 0 ) as usize;
-            let pad = if( size % 512 != 0 ){ 512 - ( size % 512 ) } else { 0 };
+            let pad = if!size.is_multiple_of(512){ 512 - ( size % 512 ) } else { 0 };
             offset += 512 + size + pad;
         }
 
@@ -716,6 +710,8 @@ mod tests
             backoff_until: None,
             health_status: None,
             replica_health: None,
+            last_exit_code: None,
+            crash_diagnosis: None,
         } );
         save_instance_registry( &registry );
 
@@ -772,6 +768,8 @@ mod tests
             backoff_until: None,
             health_status: None,
             replica_health: None,
+            last_exit_code: None,
+            crash_diagnosis: None,
         } );
         save_instance_registry( &registry2 );
 
@@ -852,7 +850,7 @@ mod tests
                 instance_info: None,
                 has_portable_secrets: false,
             };
-            let meta_bytes = webergency_stack_core::config::json::to_vec( &meta );
+            let meta_bytes = webergency_stack_core::codec::json::to_vec( &meta );
             tar.append_file( "meta.json", &meta_bytes, 0o644 ).unwrap();
             tar.finish().unwrap();
             let gz = gzip_compress( &tar_buf );
@@ -922,10 +920,12 @@ mod tests
                     backoff_until: None,
                     health_status: None,
                     replica_health: None,
+                    last_exit_code: None,
+                    crash_diagnosis: None,
                 } ),
                 has_portable_secrets: false,
             };
-            let meta_bytes = webergency_stack_core::config::json::to_vec( &meta );
+            let meta_bytes = webergency_stack_core::codec::json::to_vec( &meta );
             tar.append_file( "meta.json", &meta_bytes, 0o644 ).unwrap();
             tar.finish().unwrap();
             let gz = gzip_compress( &tar_buf );

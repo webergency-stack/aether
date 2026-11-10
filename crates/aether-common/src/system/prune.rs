@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use webergency_stack_core::config::{ConfigValue, ToJson, FromJson};
+use webergency_stack_core::codec::{ConfigValue, ToJson, FromJson};
 use crate::system::registry::load_instance_registry;
 use crate::system::config::get_instances_path;
 use crate::system::utils::match_domain_pattern;
@@ -49,7 +49,7 @@ impl ToJson for PruneOptions {
 }
 
 impl FromJson for PruneOptions {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         let def = Self::default();
         Ok(Self {
             dry_run: val.get_as_or("dryRun", def.dry_run),
@@ -93,7 +93,7 @@ impl ToJson for PruneResult {
 }
 
 impl FromJson for PruneResult {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             dry_run: val.get_or_default("dryRun"),
             removed_instances: val.get_as_or("removedInstances", Vec::new()),
@@ -142,7 +142,7 @@ pub fn get_all_registered_domains() -> HashSet<String> {
         }
 
         if let Some(ref sb) = entry.sandbox {
-            for (_, url) in &sb.ports {
+            for url in sb.ports.values() {
                 let without_proto = if let Some(pos) = url.find("://") {
                     &url[pos + 3..]
                 } else {
@@ -166,24 +166,20 @@ pub fn prune_orphaned_instances(options: &PruneOptions, result: &mut PruneResult
 
     if let Ok(entries) = fs::read_dir(&instances_path) {
         for entry in entries.flatten() {
-            if let Ok(ft) = entry.file_type() {
-                if ft.is_dir() {
-                    if let Some(dir_name) = entry.file_name().to_str() {
-                        if !active_ids.contains(dir_name) {
+            if let Ok(ft) = entry.file_type()
+                && ft.is_dir()
+                    && let Some(dir_name) = entry.file_name().to_str()
+                        && !active_ids.contains(dir_name) {
                             let dir_path = entry.path();
                             let dir_size = get_dir_size(&dir_path);
                             result.reclaimed_bytes += dir_size;
                             result.removed_instances.push(dir_name.to_string());
 
-                            if !options.dry_run {
-                                if let Err(e) = fs::remove_dir_all(&dir_path) {
+                            if !options.dry_run
+                                && let Err(e) = fs::remove_dir_all(&dir_path) {
                                     result.errors.push(format!("Failed to remove orphaned instance dir '{}': {}", dir_name, e));
                                 }
-                            }
                         }
-                    }
-                }
-            }
         }
     }
 }
@@ -234,12 +230,12 @@ pub fn prune_orphaned_nginx_configs(options: &PruneOptions, result: &mut PruneRe
     }
 
     // Also check for broken or orphaned symlinks in sites-enabled
-    if enabled_dir.exists() {
-        if let Ok(entries) = fs::read_dir(enabled_dir) {
+    if enabled_dir.exists()
+        && let Ok(entries) = fs::read_dir(enabled_dir) {
             for entry in entries.flatten() {
-                if let Some(fname) = entry.file_name().to_str() {
-                    if (fname.starts_with("aether-") || fname.starts_with("aether-temp-")) && fname.ends_with(".conf") {
-                        if !result.removed_nginx_configs.contains(&fname.to_string()) {
+                if let Some(fname) = entry.file_name().to_str()
+                    && (fname.starts_with("aether-") || fname.starts_with("aether-temp-")) && fname.ends_with(".conf")
+                        && !result.removed_nginx_configs.contains(&fname.to_string()) {
                             let id_part = if fname.starts_with("aether-temp-") {
                                 ""
                             } else {
@@ -253,11 +249,8 @@ pub fn prune_orphaned_nginx_configs(options: &PruneOptions, result: &mut PruneRe
                                 }
                             }
                         }
-                    }
-                }
             }
         }
-    }
 
     if nginx_changed && !options.dry_run {
         let test_status = Command::new("nginx").args(["-t"]).status();
@@ -306,11 +299,10 @@ pub fn prune_orphaned_certificates(options: &PruneOptions, result: &mut PruneRes
 
         if !in_use {
             result.removed_certs.push(cert.name.clone());
-            if !options.dry_run {
-                if let Err(e) = delete_certificate(&cert.name) {
+            if !options.dry_run
+                && let Err(e) = delete_certificate(&cert.name) {
                     result.errors.push(format!("Failed to delete certificate '{}': {}", cert.name, e));
                 }
-            }
         }
     }
 }
@@ -322,8 +314,8 @@ pub fn prune_orphaned_containers_and_images(options: &PruneOptions, result: &mut
     let container_tool = if config.runtime == "docker" { "docker" } else { "podman" };
 
     // 1. Containers
-    if options.prune_containers {
-        if let Ok(output) = Command::new(container_tool)
+    if options.prune_containers
+        && let Ok(output) = Command::new(container_tool)
             .args(["ps", "-a", "--format", "{{.ID}}|{{.Names}}|{{.Status}}"])
             .output()
         {
@@ -335,8 +327,7 @@ pub fn prune_orphaned_containers_and_images(options: &PruneOptions, result: &mut
                     let c_name = parts[1].trim();
                     let c_status = parts[2].trim();
 
-                    if c_name.starts_with("aether-") {
-                        let id_part = &c_name["aether-".len()..];
+                    if let Some(id_part) = c_name.strip_prefix("aether-") {
                         let base_id = id_part.split('_').next().unwrap_or(id_part);
 
                         // If not active, or if exited/stopped
@@ -355,7 +346,6 @@ pub fn prune_orphaned_containers_and_images(options: &PruneOptions, result: &mut
                 }
             }
         }
-    }
 
     // 2. Images
     if options.prune_images {
@@ -377,7 +367,7 @@ pub fn prune_orphaned_containers_and_images(options: &PruneOptions, result: &mut
         }
 
         // 2b. Gather images configured in registered instances
-        for (_, entry) in &registry {
+        for entry in registry.values() {
             let clean_pkg = entry.package.trim_start_matches('@');
             let safe_pkg: String = clean_pkg.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
             active_images.insert(format!("aether-{}:{}", safe_pkg, entry.version));
@@ -432,8 +422,7 @@ pub fn prune_orphaned_netns(options: &PruneOptions, result: &mut PruneResult) {
         let text = String::from_utf8_lossy(&output.stdout);
         for line in text.lines() {
             let ns_name = line.split_whitespace().next().unwrap_or("");
-            if ns_name.starts_with("aether_ns_") {
-                let id_part = &ns_name["aether_ns_".len()..];
+            if let Some(id_part) = ns_name.strip_prefix("aether_ns_") {
                 let base_id = id_part.split('_').next().unwrap_or(id_part);
                 if !active_ids.contains(base_id) {
                     result.removed_netns.push(ns_name.to_string());
@@ -497,7 +486,7 @@ mod tests {
         res.removed_nginx_configs.push("aether-inst1.conf".to_string());
         res.reclaimed_bytes = 1048576;
 
-        let json = webergency_stack_core::config::json::to_string(&res);
+        let json = webergency_stack_core::codec::json::to_string(&res);
         assert!(json.contains("removedInstances"));
         assert!(json.contains("removedNginxConfigs"));
         assert!(json.contains("reclaimedBytes"));

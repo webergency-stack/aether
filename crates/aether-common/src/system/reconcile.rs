@@ -3,74 +3,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use webergency_stack_core::config::{ConfigValue, ToJson, FromJson};
+use webergency_stack_core::codec::{ConfigValue, ToJson, FromJson};
+pub use webergency_stack_core::storage::migration::{VariableChangeType, VariableDiff};
 use crate::system::config::get_instances_path;
 use crate::system::crypto::load_instance_env;
 use crate::system::registry::load_instance_registry;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VariableChangeType {
-    New,       // Exists in target, absent in current running environment
-    Obsolete,  // Exists in current running environment, absent in target
-    Modified,  // Exists in current and target/historical snapshot, but value differs
-}
-
-impl ToJson for VariableChangeType {
-    fn to_json(&self) -> ConfigValue {
-        ConfigValue::String(match self {
-            VariableChangeType::New => "new".to_string(),
-            VariableChangeType::Obsolete => "obsolete".to_string(),
-            VariableChangeType::Modified => "modified".to_string(),
-        })
-    }
-}
-
-impl FromJson for VariableChangeType {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
-        match val.as_str() {
-            Some("new") => Ok(VariableChangeType::New),
-            Some("obsolete") => Ok(VariableChangeType::Obsolete),
-            Some("modified") => Ok(VariableChangeType::Modified),
-            other => Err(format!("Unknown VariableChangeType: {:?}", other)),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct VariableDiff {
-    pub key: String,
-    pub change_type: VariableChangeType,
-    pub current_value: Option<String>,
-    pub default_value: Option<String>,
-    pub historical_value: Option<String>,
-    pub is_required: bool,
-}
-
-impl ToJson for VariableDiff {
-    fn to_json(&self) -> ConfigValue {
-        webergency_stack_core::json!({
-            "key": self.key,
-            "changeType": self.change_type,
-            "currentValue": self.current_value,
-            "defaultValue": self.default_value,
-            "historicalValue": self.historical_value,
-            "isRequired": self.is_required
-        })
-    }
-}
-
-impl FromJson for VariableDiff {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
-        Ok(Self {
-            key: val.get_as("key")?,
-            change_type: val.get_as("changeType")?,
-            current_value: val.get_as_opt("currentValue")?,
-            default_value: val.get_as_opt("defaultValue")?,
-            historical_value: val.get_as_opt("historicalValue")?,
-            is_required: val.get_or_default("isRequired"),
-        })
-    }
-}
 
 #[derive(Debug, Clone, Default)]
 pub struct PortDiff {
@@ -92,7 +29,7 @@ impl ToJson for PortDiff {
 }
 
 impl FromJson for PortDiff {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             old_ports: val.get_as_or("oldPorts", HashMap::new()),
             new_ports: val.get_as_or("newPorts", HashMap::new()),
@@ -128,7 +65,7 @@ impl ToJson for MigrationPreview {
 }
 
 impl FromJson for MigrationPreview {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             instance_id: val.get_as("instanceId")?,
             current_version: val.get_as("currentVersion")?,
@@ -215,8 +152,8 @@ pub fn extract_manifest_template_vars(dir: &Path) -> (HashSet<String>, HashMap<S
     };
 
     if let Some(ypath) = yaml_file {
-        if let Ok(content) = fs::read_to_string(ypath) {
-            if let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<ConfigValue>(&content) {
+        if let Ok(content) = fs::read_to_string(ypath)
+            && let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<ConfigValue>(&content) {
                 let container = crate::system::manifest::container_section(&yaml_val);
                 raw_ports = crate::system::manifest::extract_ports_map(&container);
                 let domains = crate::system::manifest::extract_domains_list(&container);
@@ -229,11 +166,10 @@ pub fn extract_manifest_template_vars(dir: &Path) -> (HashSet<String>, HashMap<S
                     extract_template_vars_from_str(v, &mut detected_vars);
                 }
             }
-        }
-    } else if pkg_path.exists() {
-        if let Ok(content) = fs::read_to_string(&pkg_path) {
-            if let Ok(pkg_json) = webergency_stack_core::config::json::from_str::<ConfigValue>(&content) {
-                if let Some(container) = pkg_json.get("container") {
+    } else if pkg_path.exists()
+        && let Ok(content) = fs::read_to_string(&pkg_path)
+            && let Ok(pkg_json) = webergency_stack_core::codec::json::from_str::<ConfigValue>(&content)
+                && let Some(container) = pkg_json.get("container") {
                     raw_ports = crate::system::manifest::extract_ports_map(container);
                     let domains = crate::system::manifest::extract_domains_list(container);
 
@@ -245,15 +181,13 @@ pub fn extract_manifest_template_vars(dir: &Path) -> (HashSet<String>, HashMap<S
                         extract_template_vars_from_str(v, &mut detected_vars);
                     }
                 }
-            }
-        }
-    }
 
     (detected_vars, raw_ports)
 }
 
 /// Compute preview diff between active variables, historical snapshot, and target manifest.
 /// Pure calculation decoupled from network/downloading for unit testing.
+#[allow(clippy::too_many_arguments)]
 pub fn compute_preview_diff(
     instance_id: &str,
     current_version: &str,
@@ -294,8 +228,8 @@ pub fn compute_preview_diff(
         if let Some(curr_val) = current_vars.get(target_key) {
             // Key is in current running instance.
             // If historical value exists and differs from current value, mark as Modified.
-            if let Some(ref h_val) = hist_val {
-                if h_val != curr_val {
+            if let Some(ref h_val) = hist_val
+                && h_val != curr_val {
                     variable_diffs.push(VariableDiff {
                         key: target_key.clone(),
                         change_type: VariableChangeType::Modified,
@@ -305,7 +239,6 @@ pub fn compute_preview_diff(
                         is_required,
                     });
                 }
-            }
         } else {
             // Key is absent in current running instance -> New variable
             variable_diffs.push(VariableDiff {
@@ -553,11 +486,10 @@ pub fn reconcile_variables_headless(
             }
             VariableChangeType::Obsolete => {
                 // In headless mode, keep obsolete variables unless explicit override purges it
-                if let Some(val) = explicit_overrides.get(&diff.key) {
-                    if val.is_empty() {
+                if let Some(val) = explicit_overrides.get(&diff.key)
+                    && val.is_empty() {
                         reconciled.remove(&diff.key);
                     }
-                }
             }
         }
     }

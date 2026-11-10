@@ -186,7 +186,31 @@ pub fn validate_network_interface( iface: &str ) -> Result<(), String>
 /// Each pod receives a dedicated table `table inet aether_pod_{instance_id}`
 /// containing O(1) interval sets (`allowed_ips`, `allowed_ports`, `allowed_ips_v6`, `allowed_ports_v6`),
 /// prerouting DNS DNAT (UDP + TCP), postrouting MASQUERADE, and forward chain filtering.
+///
+/// The script begins with idempotent `table inet ...` + `flush table inet ...` commands so
+/// `nft -f -` atomically creates or replaces the table in a single kernel transaction.
 pub fn generate_nftables_rules(
+    instance_id:     &str,
+    sandbox_id:      u32,
+    dns_port:        u16,
+    allowed_ips:     &[String],
+    vpn:             Option<&VpnSandboxConfig>,
+    allowed_domains: &[String]
+) -> Result<String, String>
+{
+    generate_atomic_nftables_transaction(
+        instance_id,
+        sandbox_id,
+        dns_port,
+        allowed_ips,
+        vpn,
+        allowed_domains,
+    )
+}
+
+/// Generates an idempotent atomic `nft -f -` transaction that creates-or-flushes and replaces
+/// `table inet aether_pod_{instance_id}` in a single kernel `nf_tables` commit.
+pub fn generate_atomic_nftables_transaction(
     instance_id:     &str,
     sandbox_id:      u32,
     dns_port:        u16,
@@ -355,7 +379,9 @@ pub fn generate_nftables_rules(
     };
 
     Ok( format!(
-r#"table inet {table_name} {{
+r#"table inet {table_name}
+flush table inet {table_name}
+table inet {table_name} {{
     set allowed_ips {{
         type ipv4_addr
         flags interval
@@ -421,9 +447,35 @@ r#"table inet {table_name} {{
     ) )
 }
 
-/// Applies an atomic nftables ruleset script via `nft -f -` through stdin.
-pub fn apply_nftables_rules( script: &str ) -> Result<(), String>
+/// Generates an idempotent atomic nftables script for host-level `veth_h*` firewall compatibility.
+pub fn generate_host_compat_nft_rules() -> String
 {
+    r#"table inet aether_host_compat
+flush table inet aether_host_compat
+table inet aether_host_compat {
+    chain input {
+        type filter hook input priority filter - 10; policy accept;
+        iifname "veth_h*" udp dport 53 accept
+        iifname "veth_h*" tcp dport 53 accept
+    }
+
+    chain forward {
+        type filter hook forward priority filter - 10; policy accept;
+        iifname "veth_h*" accept
+        oifname "veth_h*" ct state established,related accept
+    }
+}
+"#.to_string()
+}
+
+/// Applies an atomic nftables batch script via `nft -f -` over stdin in one kernel transaction.
+pub fn apply_nft_batch_script( script: &str ) -> Result<(), String>
+{
+    if script.trim().is_empty()
+    {
+        return Ok(());
+    }
+
     #[cfg(not(target_os = "linux"))]
     {
         let _ = script;
@@ -455,75 +507,313 @@ pub fn apply_nftables_rules( script: &str ) -> Result<(), String>
             return Err( format!( "nftables transaction failed (status: {}): {}", output.status, stderr.trim() ) );
         }
 
-        ensure_host_firewall_rules();
-
         Ok(())
     }
 }
 
-/// Ensures host-level firewall (iptables / UFW) compatibility rules for Aether veth interfaces.
+/// Applies an atomic nftables ruleset script via `nft -f -` through stdin.
+pub fn apply_nftables_rules( script: &str ) -> Result<(), String>
+{
+    apply_nft_batch_script( script )?;
+    ensure_host_firewall_rules();
+    Ok(())
+}
+
+static HOST_FIREWALL_RULES_APPLIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Ensures host-level firewall (nftables / iptables / UFW) compatibility rules for Aether veth interfaces.
 ///
-/// On Linux distributions with UFW or custom iptables rules where the default policy
-/// for INPUT or FORWARD chains is DROP/REJECT, Netfilter's iptables chains run alongside
-/// nftables. This function ensures that incoming DNS queries on `veth_h+` and forwarded
-/// egress traffic from `veth_h+` are accepted by iptables, allowing Aether's dedicated
-/// per-instance nftables tables to enforce fine-grained whitelist filtering.
+/// Guarded by a process-wide `OnceLock<bool>` so host-level rules are applied at most once per
+/// daemon/sandbox process lifetime, eliminating `/run/xtables.lock` contention during pod rollouts.
 pub fn ensure_host_firewall_rules()
 {
-    #[cfg(not(target_os = "linux"))]
+    let _ = HOST_FIREWALL_RULES_APPLIED.get_or_init( || {
+        #[cfg(target_os = "linux")]
+        {
+            let compat_script = generate_host_compat_nft_rules();
+            let _ = apply_nft_batch_script( &compat_script );
+
+            // 1. INPUT chain: accept UDP and TCP DNS queries arriving on host veth interfaces
+            let check_dns = Command::new( "iptables" )
+                .args( ["-C", "INPUT", "-i", "veth_h+", "-p", "udp", "--dport", "53", "-j", "ACCEPT"] )
+                .output();
+            if let Ok( out ) = check_dns {
+                if !out.status.success() {
+                    let _ = Command::new( "iptables" )
+                        .args( ["-I", "INPUT", "1", "-i", "veth_h+", "-p", "udp", "--dport", "53", "-j", "ACCEPT"] )
+                        .status();
+                }
+            }
+
+            let check_dns_tcp = Command::new( "iptables" )
+                .args( ["-C", "INPUT", "-i", "veth_h+", "-p", "tcp", "--dport", "53", "-j", "ACCEPT"] )
+                .output();
+            if let Ok( out ) = check_dns_tcp {
+                if !out.status.success() {
+                    let _ = Command::new( "iptables" )
+                        .args( ["-I", "INPUT", "1", "-i", "veth_h+", "-p", "tcp", "--dport", "53", "-j", "ACCEPT"] )
+                        .status();
+                }
+            }
+
+            // 2. FORWARD chain: accept forwarded traffic from host veth interfaces
+            let check_fwd_in = Command::new( "iptables" )
+                .args( ["-C", "FORWARD", "-i", "veth_h+", "-j", "ACCEPT"] )
+                .output();
+            if let Ok( out ) = check_fwd_in {
+                if !out.status.success() {
+                    let _ = Command::new( "iptables" )
+                        .args( ["-I", "FORWARD", "1", "-i", "veth_h+", "-j", "ACCEPT"] )
+                        .status();
+                }
+            }
+
+            // 3. FORWARD chain: accept established/related return traffic to host veth interfaces
+            let check_fwd_out = Command::new( "iptables" )
+                .args( ["-C", "FORWARD", "-o", "veth_h+", "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"] )
+                .output();
+            if let Ok( out ) = check_fwd_out {
+                if !out.status.success() {
+                    let _ = Command::new( "iptables" )
+                        .args( ["-I", "FORWARD", "2", "-o", "veth_h+", "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"] )
+                        .status();
+                }
+            }
+        }
+        true
+    } );
+}
+
+/// Builds an atomic `nft -f -` batch script emitting `delete element` (for evicted entries) and
+/// `add element` (for added IPv4/IPv6 IPs and port ranges), skipping any invalid entries.
+pub fn build_nft_set_batch_script(
+    instance_id: &str,
+    added_ips:   &[String],
+    added_ports: &[(String, Vec<PortRange>)],
+    evicted:     &[String],
+) -> String
+{
+    if crate::system::utils::validate_safe_identifier( instance_id ).is_err()
     {
-        // No-op on non-linux systems
+        return String::new();
     }
 
-    #[cfg(target_os = "linux")]
+    let table_name = get_nft_table_name( instance_id );
+    let mut script = String::new();
+
+    for ev in evicted
     {
-        // 1. INPUT chain: accept UDP and TCP DNS queries arriving on host veth interfaces
-        let check_dns = Command::new( "iptables" )
-            .args( ["-C", "INPUT", "-i", "veth_h+", "-p", "udp", "--dport", "53", "-j", "ACCEPT"] )
-            .output();
-        if let Ok( out ) = check_dns {
-            if !out.status.success() {
-                let _ = Command::new( "iptables" )
-                    .args( ["-I", "INPUT", "1", "-i", "veth_h+", "-p", "udp", "--dport", "53", "-j", "ACCEPT"] )
-                    .status();
-            }
+        let Ok(( target_ip, ports )) = parse_destination_target( ev ) else {
+            continue;
+        };
+        if !is_ip_or_cidr( &target_ip )
+        {
+            continue;
         }
-
-        let check_dns_tcp = Command::new( "iptables" )
-            .args( ["-C", "INPUT", "-i", "veth_h+", "-p", "tcp", "--dport", "53", "-j", "ACCEPT"] )
-            .output();
-        if let Ok( out ) = check_dns_tcp {
-            if !out.status.success() {
-                let _ = Command::new( "iptables" )
-                    .args( ["-I", "INPUT", "1", "-i", "veth_h+", "-p", "tcp", "--dport", "53", "-j", "ACCEPT"] )
-                    .status();
-            }
+        let is_v6 = is_ipv6_or_cidr( &target_ip );
+        if ports.is_empty()
+        {
+            let set_name = if is_v6 { "allowed_ips_v6" } else { "allowed_ips" };
+            script.push_str( &format!(
+                "delete element inet {} {} {{ {} }}\n",
+                table_name, set_name, target_ip
+            ) );
         }
-
-        // 2. FORWARD chain: accept forwarded traffic from host veth interfaces
-        let check_fwd_in = Command::new( "iptables" )
-            .args( ["-C", "FORWARD", "-i", "veth_h+", "-j", "ACCEPT"] )
-            .output();
-        if let Ok( out ) = check_fwd_in {
-            if !out.status.success() {
-                let _ = Command::new( "iptables" )
-                    .args( ["-I", "FORWARD", "1", "-i", "veth_h+", "-j", "ACCEPT"] )
-                    .status();
-            }
-        }
-
-        // 3. FORWARD chain: accept established/related return traffic to host veth interfaces
-        let check_fwd_out = Command::new( "iptables" )
-            .args( ["-C", "FORWARD", "-o", "veth_h+", "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"] )
-            .output();
-        if let Ok( out ) = check_fwd_out {
-            if !out.status.success() {
-                let _ = Command::new( "iptables" )
-                    .args( ["-I", "FORWARD", "2", "-o", "veth_h+", "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"] )
-                    .status();
+        else
+        {
+            let set_name = if is_v6 { "allowed_ports_v6" } else { "allowed_ports" };
+            for pr in ports
+            {
+                script.push_str( &format!(
+                    "delete element inet {} {} {{ {} . {} }}\n",
+                    table_name,
+                    set_name,
+                    target_ip,
+                    pr.to_nft_string()
+                ) );
             }
         }
     }
+
+    let mut valid_ips_v4 = Vec::new();
+    let mut valid_ips_v6 = Vec::new();
+    for ip in added_ips
+    {
+        let s = ip.as_str();
+        if is_ip_or_cidr( s )
+        {
+            if is_ipv6_or_cidr( s )
+            {
+                valid_ips_v6.push( s );
+            }
+            else
+            {
+                valid_ips_v4.push( s );
+            }
+        }
+    }
+
+    if !valid_ips_v4.is_empty()
+    {
+        script.push_str( &format!(
+            "add element inet {} allowed_ips {{ {} }}\n",
+            table_name,
+            valid_ips_v4.join( ", " )
+        ) );
+    }
+    if !valid_ips_v6.is_empty()
+    {
+        script.push_str( &format!(
+            "add element inet {} allowed_ips_v6 {{ {} }}\n",
+            table_name,
+            valid_ips_v6.join( ", " )
+        ) );
+    }
+
+    let mut port_elements_v4 = Vec::new();
+    let mut port_elements_v6 = Vec::new();
+    for ( ip, ports ) in added_ports
+    {
+        if is_ip_or_cidr( ip )
+        {
+            let is_v6 = is_ipv6_or_cidr( ip );
+            for pr in ports
+            {
+                let elem = format_nft_port_element( ip, pr );
+                if is_v6
+                {
+                    port_elements_v6.push( elem );
+                }
+                else
+                {
+                    port_elements_v4.push( elem );
+                }
+            }
+        }
+    }
+
+    if !port_elements_v4.is_empty()
+    {
+        script.push_str( &format!(
+            "add element inet {} allowed_ports {{ {} }}\n",
+            table_name,
+            port_elements_v4.join( ", " )
+        ) );
+    }
+    if !port_elements_v6.is_empty()
+    {
+        script.push_str( &format!(
+            "add element inet {} allowed_ports_v6 {{ {} }}\n",
+            table_name,
+            port_elements_v6.join( ", " )
+        ) );
+    }
+
+    script
+}
+
+/// Validated version of [`build_nft_set_batch_script`] that returns `Err` if `instance_id` or any
+/// IP/CIDR/port entry is malformed.
+pub fn build_nft_set_batch(
+    instance_id: &str,
+    added_ips:   &[String],
+    added_ports: &[(String, Vec<PortRange>)],
+    evicted:     &[String],
+) -> Result<String, String>
+{
+    crate::system::utils::validate_safe_identifier( instance_id )?;
+
+    for ev in evicted
+    {
+        let trimmed = ev.trim();
+        if trimmed.is_empty() { continue; }
+        let ( target, _ ) = parse_destination_target( trimmed )?;
+        if !is_ip_or_cidr( &target )
+        {
+            return Err( format!( "Invalid evicted IP or CIDR '{}'", ev ) );
+        }
+    }
+
+    for ip in added_ips
+    {
+        let trimmed = ip.trim();
+        if trimmed.is_empty() { continue; }
+        if !is_ip_or_cidr( trimmed )
+        {
+            return Err( format!( "Invalid added IP or CIDR '{}'", ip ) );
+        }
+    }
+
+    for ( ip, _ ) in added_ports
+    {
+        let trimmed = ip.trim();
+        if !is_ip_or_cidr( trimmed )
+        {
+            return Err( format!( "Invalid added port IP or CIDR '{}'", ip ) );
+        }
+    }
+
+    Ok( build_nft_set_batch_script( instance_id, added_ips, added_ports, evicted ) )
+}
+
+/// Parses a slice of allowlist entries (`1.2.3.4`, `10.0.0.0/8:443,8000-8080`, `[2001:db8::1]:443`)
+/// and applies them in a single atomic `nft -f -` transaction via [`apply_nft_batch_script`].
+pub fn add_whitelisted_ips_batch( instance_id: &str, entries: &[String] ) -> Result<String, String>
+{
+    crate::system::utils::validate_safe_identifier( instance_id )?;
+
+    let mut added_ips = Vec::new();
+    let mut added_ports = Vec::new();
+
+    for entry in entries
+    {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() { continue; }
+
+        let ( target, ports ) = parse_destination_target( trimmed )?;
+        if !is_ip_or_cidr( &target )
+        {
+            return Err( format!( "Invalid IP or CIDR '{}'", entry ) );
+        }
+
+        if ports.is_empty()
+        {
+            added_ips.push( target );
+        }
+        else
+        {
+            added_ports.push( ( target, ports ) );
+        }
+    }
+
+    let script = build_nft_set_batch( instance_id, &added_ips, &added_ports, &[] )?;
+    apply_nft_batch_script( &script )?;
+    Ok( script )
+}
+
+/// Parses a slice of allowlist entries (`1.2.3.4`, `10.0.0.0/8:443,8000-8080`, `[2001:db8::1]:443`)
+/// and deletes them in a single atomic `nft -f -` transaction via [`apply_nft_batch_script`].
+pub fn delete_whitelisted_ips_batch( instance_id: &str, entries: &[String] ) -> Result<String, String>
+{
+    crate::system::utils::validate_safe_identifier( instance_id )?;
+
+    let mut evicted = Vec::new();
+    for entry in entries
+    {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() { continue; }
+
+        let ( target, _ ) = parse_destination_target( trimmed )?;
+        if !is_ip_or_cidr( &target )
+        {
+            return Err( format!( "Invalid IP or CIDR '{}'", entry ) );
+        }
+        evicted.push( trimmed.to_string() );
+    }
+
+    let script = build_nft_set_batch( instance_id, &[], &[], &evicted )?;
+    apply_nft_batch_script( &script )?;
+    Ok( script )
 }
 
 /// Dynamically inserts an authorized IP address (with optional port specification) into the pod's nftables sets in O(1) time.
@@ -768,12 +1058,10 @@ pub fn is_ipv6_or_cidr( entry: &str ) -> bool
     if let Some(( ip, cidr )) = trimmed.split_once( '/' )
     {
         if let Ok( mask ) = cidr.parse::<u8>()
-        {
-            if let Ok( std::net::IpAddr::V6(_) ) = ip.parse::<std::net::IpAddr>()
+            && let Ok( std::net::IpAddr::V6(_) ) = ip.parse::<std::net::IpAddr>()
             {
                 return mask <= 128;
             }
-        }
         false
     }
     else
@@ -1373,5 +1661,126 @@ mod tests
         let ( parsed_v6, ports_v6 ) = parse_destination_target( &key_v6 ).unwrap();
         assert_eq!( parsed_v6, "2001:db8::1" );
         assert_eq!( ports_v6, vec![PortRange::Range( 8000, 8080 )] );
+    }
+
+    #[test]
+    fn test_generate_atomic_nftables_transaction_flush_and_replace()
+    {
+        let rules = generate_nftables_rules(
+            "atomicpod",
+            4,
+            5304,
+            &["1.1.1.1".to_string()],
+            None,
+            &["api.example.com".to_string()]
+        ).unwrap();
+
+        let expected_header = "table inet aether_pod_atomicpod\nflush table inet aether_pod_atomicpod\ntable inet aether_pod_atomicpod {";
+        assert!( rules.starts_with( expected_header ), "Ruleset must begin with idempotent create + flush + table block" );
+
+        let direct = generate_atomic_nftables_transaction(
+            "atomicpod",
+            4,
+            5304,
+            &["1.1.1.1".to_string()],
+            None,
+            &["api.example.com".to_string()]
+        ).unwrap();
+        assert_eq!( rules, direct );
+    }
+
+    #[test]
+    fn test_build_nft_set_batch_and_script()
+    {
+        let script = build_nft_set_batch_script(
+            "pod1",
+            &["1.1.1.1".to_string(), "2001:db8::1".to_string(), "invalid_ip".to_string()],
+            &[
+                ( "10.0.0.0/8".to_string(), vec![PortRange::Single( 443 ), PortRange::Range( 8000, 8080 )] ),
+                ( "2001:db8::2".to_string(), vec![PortRange::Single( 8443 )] ),
+            ],
+            &[
+                "9.9.9.9".to_string(),
+                "8.8.8.8:53".to_string(),
+                "[2001:db8::9]:443".to_string(),
+                "bad; flush ruleset".to_string(),
+            ],
+        );
+
+        assert!( script.contains( "delete element inet aether_pod_pod1 allowed_ips { 9.9.9.9 }" ) );
+        assert!( script.contains( "delete element inet aether_pod_pod1 allowed_ports { 8.8.8.8 . 53 }" ) );
+        assert!( script.contains( "delete element inet aether_pod_pod1 allowed_ports_v6 { 2001:db8::9 . 443 }" ) );
+        assert!( script.contains( "add element inet aether_pod_pod1 allowed_ips { 1.1.1.1 }" ) );
+        assert!( script.contains( "add element inet aether_pod_pod1 allowed_ips_v6 { 2001:db8::1 }" ) );
+        assert!( script.contains( "add element inet aether_pod_pod1 allowed_ports { 10.0.0.0/8 . 443, 10.0.0.0/8 . 8000-8080 }" ) );
+        assert!( script.contains( "add element inet aether_pod_pod1 allowed_ports_v6 { 2001:db8::2 . 8443 }" ) );
+        assert!( !script.contains( "flush ruleset" ) );
+
+        assert!( build_nft_set_batch(
+            "pod1",
+            &["not_an_ip".to_string()],
+            &[],
+            &[],
+        ).is_err() );
+
+        let validated = build_nft_set_batch(
+            "pod1",
+            &["1.1.1.1".to_string()],
+            &[( "10.0.0.0/8".to_string(), vec![PortRange::Single( 443 )] )],
+            &["9.9.9.9".to_string()],
+        ).unwrap();
+        assert!( validated.contains( "delete element inet aether_pod_pod1 allowed_ips { 9.9.9.9 }" ) );
+        assert!( validated.contains( "add element inet aether_pod_pod1 allowed_ips { 1.1.1.1 }" ) );
+        assert!( validated.contains( "add element inet aether_pod_pod1 allowed_ports { 10.0.0.0/8 . 443 }" ) );
+    }
+
+    #[test]
+    fn test_add_and_delete_whitelisted_ips_batch()
+    {
+        let add_script = add_whitelisted_ips_batch(
+            "batchpod",
+            &[
+                "1.2.3.4".to_string(),
+                "10.0.0.0/8:443,8000-8080".to_string(),
+                "[2001:db8::1]:443".to_string(),
+                "2001:db8::/32".to_string(),
+            ],
+        ).unwrap();
+
+        assert!( add_script.contains( "add element inet aether_pod_batchpod allowed_ips { 1.2.3.4 }" ) );
+        assert!( add_script.contains( "add element inet aether_pod_batchpod allowed_ips_v6 { 2001:db8::/32 }" ) );
+        assert!( add_script.contains( "add element inet aether_pod_batchpod allowed_ports { 10.0.0.0/8 . 443, 10.0.0.0/8 . 8000-8080 }" ) );
+        assert!( add_script.contains( "add element inet aether_pod_batchpod allowed_ports_v6 { 2001:db8::1 . 443 }" ) );
+
+        let del_script = delete_whitelisted_ips_batch(
+            "batchpod",
+            &[
+                "1.2.3.4".to_string(),
+                "10.0.0.0/8:443,8000-8080".to_string(),
+                "[2001:db8::1]:443".to_string(),
+            ],
+        ).unwrap();
+
+        assert!( del_script.contains( "delete element inet aether_pod_batchpod allowed_ips { 1.2.3.4 }" ) );
+        assert!( del_script.contains( "delete element inet aether_pod_batchpod allowed_ports { 10.0.0.0/8 . 443 }" ) );
+        assert!( del_script.contains( "delete element inet aether_pod_batchpod allowed_ports { 10.0.0.0/8 . 8000-8080 }" ) );
+        assert!( del_script.contains( "delete element inet aether_pod_batchpod allowed_ports_v6 { 2001:db8::1 . 443 }" ) );
+
+        assert!( add_whitelisted_ips_batch( "batchpod", &["evil.domain.com".to_string()] ).is_err() );
+        assert!( delete_whitelisted_ips_batch( "batchpod", &["evil.domain.com".to_string()] ).is_err() );
+    }
+
+    #[test]
+    fn test_generate_host_compat_nft_rules()
+    {
+        let rules = generate_host_compat_nft_rules();
+        assert!( rules.starts_with( "table inet aether_host_compat\nflush table inet aether_host_compat\ntable inet aether_host_compat {" ) );
+        assert!( rules.contains( "iifname \"veth_h*\" udp dport 53 accept" ) );
+        assert!( rules.contains( "iifname \"veth_h*\" tcp dport 53 accept" ) );
+        assert!( rules.contains( "iifname \"veth_h*\" accept" ) );
+        assert!( rules.contains( "oifname \"veth_h*\" ct state established,related accept" ) );
+
+        ensure_host_firewall_rules();
+        assert_eq!( HOST_FIREWALL_RULES_APPLIED.get(), Some( &true ) );
     }
 }

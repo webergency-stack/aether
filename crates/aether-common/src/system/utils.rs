@@ -36,7 +36,7 @@ pub fn get_veth_names( instance_id: &str, sandbox_id: u32 ) -> (String, String)
 }
 
 pub fn get_current_iso_time() -> String {
-    webergency_stack_core::time::UtcDateTime::now().to_rfc3339()
+    webergency_stack_core::rt::time::UtcDateTime::now().to_rfc3339()
 }
 
 /// Computes the elapsed duration in seconds from an ISO-8601 (RFC3339) or Unix timestamp string to now.
@@ -45,8 +45,8 @@ pub fn calculate_uptime_secs(started_at: Option<&str>) -> u64 {
     let trimmed = s.trim();
     if trimmed.is_empty() { return 0; }
 
-    if let Ok(dt) = webergency_stack_core::time::UtcDateTime::parse_rfc3339(trimmed) {
-        let now = webergency_stack_core::time::UtcDateTime::now();
+    if let Ok(dt) = webergency_stack_core::rt::time::UtcDateTime::parse_rfc3339(trimmed) {
+        let now = webergency_stack_core::rt::time::UtcDateTime::now();
         return now.to_unix_secs().saturating_sub(dt.to_unix_secs());
     }
 
@@ -119,7 +119,7 @@ pub fn get_managed_backups_dir() -> std::path::PathBuf {
         }
         let fallback = std::env::temp_dir().join("aether_managed_backups");
         let _ = fs::create_dir_all(&fallback);
-        return fallback;
+        fallback
     }
     #[cfg(not(test))]
     {
@@ -222,18 +222,17 @@ pub fn resolve_managed_backup_path(path: &std::path::Path) -> Result<std::path::
     }
 
     let resolved = managed_dir.join(file_name);
-    if let Ok(meta) = fs::symlink_metadata(&resolved) {
-        if meta.file_type().is_symlink() {
+    if let Ok(meta) = fs::symlink_metadata(&resolved)
+        && meta.file_type().is_symlink() {
             return Err(format!("Backup path '{}' cannot be a symlink", raw));
         }
-    }
 
     Ok(resolved)
 }
 
 pub fn generate_instance_id() -> String {
     const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
-    let bytes = webergency_stack_core::crypto::random_bytes(6).unwrap_or_else(|_| vec![1, 2, 3, 4, 5, 6]);
+    let bytes = webergency_stack_core::security::crypto::random_bytes(6).unwrap_or_else(|_| vec![1, 2, 3, 4, 5, 6]);
     bytes.iter().map(|&b| CHARS[(b as usize) % CHARS.len()] as char).collect()
 }
 
@@ -245,19 +244,17 @@ pub fn match_domain_pattern(domain: &str, pattern: &str) -> bool {
     }
     if pattern.starts_with("*.") {
         let suffix = &pattern[1..];
-        if domain.ends_with(suffix) {
-            let domain_prefix = &domain[..domain.len() - suffix.len()];
-            if !domain_prefix.contains('.') {
+        if let Some(domain_prefix) = domain.strip_suffix(suffix)
+            && !domain_prefix.contains('.') {
                 return true;
             }
-        }
     }
     false
 }
 
 pub fn cert_covers_domain(cert_path: &str, target_domain: &str) -> bool {
     let output = std::process::Command::new("openssl")
-        .args(&["x509", "-in", cert_path, "-text", "-noout"])
+        .args(["x509", "-in", cert_path, "-text", "-noout"])
         .output();
     if let Ok(out) = output {
         let text = String::from_utf8_lossy(&out.stdout);
@@ -304,22 +301,19 @@ pub fn find_cert_dir_for_domain(domain: &str) -> Option<String> {
 
     if let Ok(entries) = std::fs::read_dir("/etc/letsencrypt/live") {
         for entry in entries.flatten() {
-            if let Ok(file_type) = entry.file_type() {
-                if file_type.is_dir() {
-                    if let Some(dir_name) = entry.file_name().to_str() {
+            if let Ok(file_type) = entry.file_type()
+                && file_type.is_dir()
+                    && let Some(dir_name) = entry.file_name().to_str() {
                         if dir_name == "README" {
                             continue;
                         }
                         let cert_path = format!("/etc/letsencrypt/live/{}/cert.pem", dir_name);
                         let fullchain_path = format!("/etc/letsencrypt/live/{}/fullchain.pem", dir_name);
-                        if std::path::Path::new(&cert_path).exists() && std::path::Path::new(&fullchain_path).exists() {
-                            if cert_covers_domain(&cert_path, domain) {
+                        if std::path::Path::new(&cert_path).exists() && std::path::Path::new(&fullchain_path).exists()
+                            && cert_covers_domain(&cert_path, domain) {
                                 return Some(dir_name.to_string());
                             }
-                        }
                     }
-                }
-            }
         }
     }
     None
@@ -480,8 +474,7 @@ pub fn format_log_line(line: &str, colorize: bool) -> String {
         let ts = &line[0..21];
         let rest = line[21..].trim_start();
 
-        if rest.starts_with("[stderr] ") {
-            let msg = &rest[9..];
+        if let Some(msg) = rest.strip_prefix("[stderr] ") {
             format!("\x1b[90m{}\x1b[0m \x1b[1m\x1b[31m[stderr]\x1b[0m \x1b[31m{}\x1b[0m", ts, msg)
         } else if rest == "[stderr]" {
             format!("\x1b[90m{}\x1b[0m \x1b[1m\x1b[31m[stderr]\x1b[0m", ts)
@@ -522,8 +515,8 @@ pub struct EgressEntry {
     pub raw: String,
 }
 
-impl webergency_stack_core::config::ToJson for EgressEntry {
-    fn to_json(&self) -> webergency_stack_core::config::ConfigValue {
+impl webergency_stack_core::codec::ToJson for EgressEntry {
+    fn to_json(&self) -> webergency_stack_core::codec::ConfigValue {
         webergency_stack_core::json!({
             "timestamp": self.timestamp,
             "eventType": self.event_type,
@@ -536,8 +529,8 @@ impl webergency_stack_core::config::ToJson for EgressEntry {
     }
 }
 
-impl webergency_stack_core::config::FromJson for EgressEntry {
-    fn from_json(val: &webergency_stack_core::config::ConfigValue) -> Result<Self, String> {
+impl webergency_stack_core::codec::FromJson for EgressEntry {
+    fn from_json(val: &webergency_stack_core::codec::ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             timestamp: val.get_as("timestamp")?,
             event_type: val.get_as_or("eventType", val.get_as_or("event_type", String::new())),
@@ -640,6 +633,126 @@ pub fn format_egress_line(line: &str, colorize: bool) -> String {
         )
     } else {
         line.to_string()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrashDiagnosis {
+    pub exit_code: i32,
+    pub oom_killed: bool,
+    pub summary: String,
+    pub detail: String,
+    pub remediation: String,
+}
+
+impl webergency_stack_core::codec::ToJson for CrashDiagnosis {
+    fn to_json(&self) -> webergency_stack_core::codec::ConfigValue {
+        webergency_stack_core::json!({
+            "exitCode": self.exit_code,
+            "oomKilled": self.oom_killed,
+            "summary": self.summary,
+            "detail": self.detail,
+            "remediation": self.remediation
+        })
+    }
+}
+
+impl webergency_stack_core::codec::FromJson for CrashDiagnosis {
+    fn from_json(
+        val: &webergency_stack_core::codec::ConfigValue,
+    ) -> Result<Self, webergency_stack_core::error::CodecError> {
+        Ok(Self {
+            exit_code: val.get_as("exitCode")?,
+            oom_killed: val.get_or_default("oomKilled"),
+            summary: val.get_as("summary")?,
+            detail: val.get_or_default("detail"),
+            remediation: val.get_or_default("remediation"),
+        })
+    }
+}
+
+/// Classifies a container exit code and OOM flag into a structured root-cause diagnosis.
+pub fn diagnose_exit_code(exit_code: i32, oom_killed: bool) -> CrashDiagnosis {
+    if oom_killed || exit_code == 137 {
+        CrashDiagnosis {
+            exit_code,
+            oom_killed,
+            summary: "OOM Killed (SIGKILL / Exit 137)".to_string(),
+            detail: "The container was terminated with SIGKILL (exit 137), typically triggered by the Linux kernel Out-Of-Memory (OOM) killer or a forced host kill when memory limits are exceeded.".to_string(),
+            remediation: "Increase the container memory limit in aether.yaml (limits.memory) or inspect application heap usage for memory leaks.".to_string(),
+        }
+    } else if exit_code == 139 {
+        CrashDiagnosis {
+            exit_code,
+            oom_killed,
+            summary: "Segmentation Fault (SIGSEGV / Exit 139)".to_string(),
+            detail: "The process accessed an invalid memory address and was terminated by SIGSEGV.".to_string(),
+            remediation: "Check native addons, FFI bindings, or binary compatibility with the container base image.".to_string(),
+        }
+    } else if exit_code == 134 {
+        CrashDiagnosis {
+            exit_code,
+            oom_killed,
+            summary: "Process Aborted (SIGABRT / Exit 134)".to_string(),
+            detail: "The runtime or native library called abort() (SIGABRT), often due to an assertion failure, heap corruption, or V8 fatal out-of-memory.".to_string(),
+            remediation: "Inspect instance stderr logs for assertion failures, panics, or V8 heap exhaustion.".to_string(),
+        }
+    } else if exit_code == 143 {
+        CrashDiagnosis {
+            exit_code,
+            oom_killed,
+            summary: "Graceful Termination (SIGTERM / Exit 143)".to_string(),
+            detail: "The process received SIGTERM and exited during shutdown.".to_string(),
+            remediation: "Verify whether the stop or rollout was intentional and ensure SIGTERM handlers flush in-flight requests cleanly.".to_string(),
+        }
+    } else if exit_code == 130 {
+        CrashDiagnosis {
+            exit_code,
+            oom_killed,
+            summary: "Interrupted (SIGINT / Exit 130)".to_string(),
+            detail: "The process was interrupted via SIGINT.".to_string(),
+            remediation: "No action required if interrupted manually; otherwise check supervisor signal forwarding.".to_string(),
+        }
+    } else if exit_code == 126 {
+        CrashDiagnosis {
+            exit_code,
+            oom_killed,
+            summary: "Command Not Executable (Exit 126)".to_string(),
+            detail: "The configured entrypoint or command exists in the container image but lacks executable permissions or has an invalid binary format.".to_string(),
+            remediation: "Ensure chmod +x is applied to the entrypoint script and verify target CPU architecture matches the host.".to_string(),
+        }
+    } else if exit_code == 127 {
+        CrashDiagnosis {
+            exit_code,
+            oom_killed,
+            summary: "Command / Entrypoint Not Found (Exit 127)".to_string(),
+            detail: "The specified command or binary could not be found in the container PATH.".to_string(),
+            remediation: "Verify container.command in aether.yaml and ensure required runtime binaries are installed in the image.".to_string(),
+        }
+    } else if exit_code == 1 {
+        CrashDiagnosis {
+            exit_code,
+            oom_killed,
+            summary: "Unhandled Application Exception (Exit 1)".to_string(),
+            detail: "The application process terminated with general error code 1 due to an uncaught exception or startup failure.".to_string(),
+            remediation: "Run `aether logs <instance>` to inspect stack traces, missing environment variables, or port binding errors.".to_string(),
+        }
+    } else if exit_code == 0 {
+        CrashDiagnosis {
+            exit_code,
+            oom_killed,
+            summary: "Clean Exit (Exit 0)".to_string(),
+            detail: "The process exited normally with status code 0.".to_string(),
+            remediation: "If this service should stay running continuously, ensure the start command runs in the foreground rather than daemonizing.".to_string(),
+        }
+    } else {
+        CrashDiagnosis {
+            exit_code,
+            oom_killed,
+            summary: format!("Exited with Code {}", exit_code),
+            detail: format!("The container process terminated with non-zero exit status {}.", exit_code),
+            remediation: "Inspect application logs via `aether logs <instance>` to determine the failure cause.".to_string(),
+        }
     }
 }
 
@@ -805,16 +918,16 @@ mod tests {
         assert_eq!(calculate_uptime_secs(Some("")), 0);
 
         // 30 seconds ago
-        let past = webergency_stack_core::time::UtcDateTime::now() - std::time::Duration::from_secs(30);
+        let past = webergency_stack_core::rt::time::UtcDateTime::now() - std::time::Duration::from_secs(30);
         let past_iso = past.to_rfc3339();
         let secs = calculate_uptime_secs(Some(&past_iso));
-        assert!(secs >= 29 && secs <= 32);
+        assert!((29..=32).contains(&secs));
 
         // Numeric timestamp (seconds)
         let now_epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         let past_epoch = (now_epoch - 45).to_string();
         let secs_epoch = calculate_uptime_secs(Some(&past_epoch));
-        assert!(secs_epoch >= 44 && secs_epoch <= 47);
+        assert!((44..=47).contains(&secs_epoch));
     }
 
     #[test]
@@ -920,6 +1033,8 @@ mod tests {
                 backoff_until: None,
                 health_status: None,
                 replica_health: None,
+                last_exit_code: None,
+                crash_diagnosis: None,
             },
         );
 
@@ -947,6 +1062,48 @@ mod tests {
         assert!(resolve_managed_backup_path(std::path::Path::new("sub/nested.tar.gz")).is_err());
         assert!(resolve_managed_backup_path(std::path::Path::new("-flag.tar.gz")).is_err());
         assert!(resolve_managed_backup_path(std::path::Path::new("not_tar_gz.txt")).is_err());
+    }
+
+    #[test]
+    fn test_diagnose_exit_code_all_variants() {
+        let oom_flag = diagnose_exit_code(1, true);
+        assert_eq!(oom_flag.exit_code, 1);
+        assert!(oom_flag.oom_killed);
+        assert_eq!(oom_flag.summary, "OOM Killed (SIGKILL / Exit 137)");
+        assert!(!oom_flag.detail.is_empty());
+        assert!(!oom_flag.remediation.is_empty());
+
+        let oom_137 = diagnose_exit_code(137, false);
+        assert_eq!(oom_137.exit_code, 137);
+        assert!(!oom_137.oom_killed);
+        assert_eq!(oom_137.summary, "OOM Killed (SIGKILL / Exit 137)");
+
+        let segv = diagnose_exit_code(139, false);
+        assert_eq!(segv.summary, "Segmentation Fault (SIGSEGV / Exit 139)");
+
+        let abrt = diagnose_exit_code(134, false);
+        assert_eq!(abrt.summary, "Process Aborted (SIGABRT / Exit 134)");
+
+        let term = diagnose_exit_code(143, false);
+        assert_eq!(term.summary, "Graceful Termination (SIGTERM / Exit 143)");
+
+        let sigint = diagnose_exit_code(130, false);
+        assert_eq!(sigint.summary, "Interrupted (SIGINT / Exit 130)");
+
+        let not_exec = diagnose_exit_code(126, false);
+        assert_eq!(not_exec.summary, "Command Not Executable (Exit 126)");
+
+        let not_found = diagnose_exit_code(127, false);
+        assert_eq!(not_found.summary, "Command / Entrypoint Not Found (Exit 127)");
+
+        let err1 = diagnose_exit_code(1, false);
+        assert_eq!(err1.summary, "Unhandled Application Exception (Exit 1)");
+
+        let clean = diagnose_exit_code(0, false);
+        assert_eq!(clean.summary, "Clean Exit (Exit 0)");
+
+        let other = diagnose_exit_code(42, false);
+        assert_eq!(other.summary, "Exited with Code 42");
     }
 }
 

@@ -45,8 +45,8 @@ impl StagedEnvFile {
             return None;
         }
 
-        let random_bytes = webergency_stack_core::crypto::random_bytes(16).unwrap_or_else(|_| vec![0u8; 16]);
-        let rand_hex = webergency_stack_core::crypto::to_hex(&random_bytes);
+        let random_bytes = webergency_stack_core::security::crypto::random_bytes(16).unwrap_or_else(|_| vec![0u8; 16]);
+        let rand_hex = webergency_stack_core::security::crypto::to_hex(&random_bytes);
 
         let filename = format!("aether_{}_{}.env", instance_id, rand_hex);
         let path = target_dir.join(filename);

@@ -1,12 +1,12 @@
 #![allow(unused_parens)]
 
-use webergency_stack_core::config::traits::{ToJson, FromJson};
-use webergency_stack_core::config::yaml::{parse_yaml, to_yaml_string as core_to_yaml_string};
+use webergency_stack_core::codec::traits::{ToJson, FromJson};
+use webergency_stack_core::codec::yaml::{parse_yaml, to_yaml_string as core_to_yaml_string};
 
 pub fn from_yaml_str<T: FromJson>( content: &str ) -> Result<T, String>
 {
-    let config_val = parse_yaml( content )?;
-    T::from_json( &config_val )
+    let config_val = parse_yaml( content ).map_err( |e| e.to_string() )?;
+    T::from_json( &config_val ).map_err( |e| e.to_string() )
 }
 
 pub fn to_yaml_string<T: ToJson>( val: &T ) -> Result<String, String>
@@ -19,7 +19,7 @@ pub fn to_yaml_string<T: ToJson>( val: &T ) -> Result<String, String>
 mod tests
 {
     use super::*;
-    use webergency_stack_core::config::ConfigValue;
+    use webergency_stack_core::codec::ConfigValue;
 
     #[derive(Debug, PartialEq)]
     struct SampleConfig
@@ -43,7 +43,7 @@ mod tests
 
     impl FromJson for SampleConfig
     {
-        fn from_json( val: &ConfigValue ) -> Result<Self, String>
+        fn from_json( val: &ConfigValue ) -> Result<Self, webergency_stack_core::error::CodecError>
         {
             Ok( Self {
                 runtime: val.get_as( "runtime" )?,

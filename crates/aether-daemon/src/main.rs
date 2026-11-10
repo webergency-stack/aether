@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-use webergency_stack_core::config::ToJson;
+use webergency_stack_core::codec::ToJson;
 use aether_common::system::System;
 use crate::web::routing::{get, post};
 use crate::web::{middleware, Any, CorsLayer, Router, ServeDir};
@@ -39,12 +39,13 @@ use crate::routes::system::{
     handle_audit_logs, handle_configure_runtime, handle_daemon_logs_stream,
     handle_dashboard_index, handle_delete_organization, handle_delete_registry,
     handle_events_sse, handle_get_daemon_config_raw, handle_install_container_tool,
-    handle_npm_view, handle_post_daemon_config_raw, handle_save_config,
+    handle_metrics, handle_npm_view, handle_post_daemon_config_raw, handle_save_config,
     handle_save_organization, handle_save_registry, handle_service_restart,
     handle_service_start, handle_service_stop, handle_state, handle_system_prune,
 };
 use crate::routes::users::{
-    handle_create_user, handle_remove_user, handle_set_role, handle_sign_in, handle_sign_out,
+    handle_create_api_key, handle_create_user, handle_list_api_keys, handle_list_users,
+    handle_remove_user, handle_revoke_api_key, handle_set_role, handle_sign_in, handle_sign_out,
 };
 use crate::state::{DaemonState, SignInRateLimiter};
 
@@ -53,6 +54,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("aether-daemon {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    if std::env::args().any(|a| a == "-h" || a == "--help" || a == "help") {
+        println!("aether-daemon {} - Container Micro-PaaS & Pod Manager Daemon", env!("CARGO_PKG_VERSION"));
+        println!("Usage: aether-daemon [--version] [--help]");
+        return Ok(());
+    }
+
+    let _ = webergency_stack_core::sys::raise_fd_limit(65_536);
 
     let runtime = webergency_stack_core::rt::Builder::new_multi_thread()
         .worker_threads(4)
@@ -66,19 +74,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn async_main() {
-    let config_dir = std::path::Path::new("/etc/aether");
+    let config_file = system::get_config_path();
+    let config_dir = config_file
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("/etc/aether"));
     if !config_dir.exists() {
         let _ = std::fs::create_dir_all(config_dir);
     }
 
-    let config_file = std::path::Path::new("/etc/aether/aether.yml");
     if !config_file.exists() {
         let _ = system::save_daemon_config(&system::AetherConfig::default());
     }
 
-    let example_file = std::path::Path::new("/etc/aether/aether.example.yml");
+    let example_file = config_dir.join("aether.example.yml");
     if !example_file.exists() {
-        let _ = std::fs::write(example_file, include_str!("../../../aether.example.yml"));
+        let _ = std::fs::write(&example_file, include_str!("../../../aether.example.yml"));
     }
 
     let daemon_config = system::load_daemon_config();
@@ -121,15 +131,15 @@ async fn async_main() {
     let mut init_snapshot = std::collections::BTreeMap::new();
     init_snapshot.insert(
         "hostname".into(),
-        webergency_stack_core::config::ConfigValue::String(hostname.clone()),
+        webergency_stack_core::codec::ConfigValue::String(hostname.clone()),
     );
-    init_snapshot.insert("osName".into(), webergency_stack_core::config::ConfigValue::String(os_name.clone()));
+    init_snapshot.insert("osName".into(), webergency_stack_core::codec::ConfigValue::String(os_name.clone()));
     init_snapshot.insert(
         "osVersion".into(),
-        webergency_stack_core::config::ConfigValue::String(os_version.clone()),
+        webergency_stack_core::codec::ConfigValue::String(os_version.clone()),
     );
-    init_snapshot.insert("hasPodman".into(), webergency_stack_core::config::ConfigValue::Bool(has_podman));
-    init_snapshot.insert("hasDocker".into(), webergency_stack_core::config::ConfigValue::Bool(has_docker));
+    init_snapshot.insert("hasPodman".into(), webergency_stack_core::codec::ConfigValue::Bool(has_podman));
+    init_snapshot.insert("hasDocker".into(), webergency_stack_core::codec::ConfigValue::Bool(has_docker));
     init_snapshot.insert(
         "configuredRuntime".into(),
         daemon_config.runtime.to_json(),
@@ -154,7 +164,7 @@ async fn async_main() {
         "npm".into(),
         daemon_config.npm.to_json(),
     );
-    init_snapshot.insert("cpuPercentages".into(), webergency_stack_core::config::ConfigValue::Array(vec![]));
+    init_snapshot.insert("cpuPercentages".into(), webergency_stack_core::codec::ConfigValue::Array(vec![]));
     init_snapshot.insert(
         "memoryStats".into(),
         system::MemoryStats {
@@ -167,23 +177,23 @@ async fn async_main() {
         }
         .to_json(),
     );
-    init_snapshot.insert("processes".into(), webergency_stack_core::config::ConfigValue::Array(vec![]));
-    init_snapshot.insert("instances".into(), webergency_stack_core::config::ConfigValue::Array(vec![]));
-    init_snapshot.insert("services".into(), webergency_stack_core::config::ConfigValue::Array(vec![]));
-    init_snapshot.insert("disks".into(), webergency_stack_core::config::ConfigValue::Array(vec![]));
-    init_snapshot.insert("loadAverage".into(), webergency_stack_core::config::ConfigValue::Array(vec![]));
-    init_snapshot.insert("startedAt".into(), webergency_stack_core::config::ConfigValue::Null);
-    init_snapshot.insert("packages".into(), webergency_stack_core::config::ConfigValue::Array(vec![]));
+    init_snapshot.insert("processes".into(), webergency_stack_core::codec::ConfigValue::Array(vec![]));
+    init_snapshot.insert("instances".into(), webergency_stack_core::codec::ConfigValue::Array(vec![]));
+    init_snapshot.insert("services".into(), webergency_stack_core::codec::ConfigValue::Array(vec![]));
+    init_snapshot.insert("disks".into(), webergency_stack_core::codec::ConfigValue::Array(vec![]));
+    init_snapshot.insert("loadAverage".into(), webergency_stack_core::codec::ConfigValue::Array(vec![]));
+    init_snapshot.insert("startedAt".into(), webergency_stack_core::codec::ConfigValue::Null);
+    init_snapshot.insert("packages".into(), webergency_stack_core::codec::ConfigValue::Array(vec![]));
     init_snapshot.insert(
         "selectedConnections".into(),
-        webergency_stack_core::config::ConfigValue::Array(vec![]),
+        webergency_stack_core::codec::ConfigValue::Array(vec![]),
     );
-    init_snapshot.insert("instanceLogLines".into(), webergency_stack_core::config::ConfigValue::Array(vec![]));
-    init_snapshot.insert("aetherLogLines".into(), webergency_stack_core::config::ConfigValue::Array(vec![]));
-    init_snapshot.insert("instanceHistory".into(), webergency_stack_core::config::ConfigValue::Array(vec![]));
+    init_snapshot.insert("instanceLogLines".into(), webergency_stack_core::codec::ConfigValue::Array(vec![]));
+    init_snapshot.insert("aetherLogLines".into(), webergency_stack_core::codec::ConfigValue::Array(vec![]));
+    init_snapshot.insert("instanceHistory".into(), webergency_stack_core::codec::ConfigValue::Array(vec![]));
     init_snapshot.insert(
         "instanceNetworkHistory".into(),
-        webergency_stack_core::config::ConfigValue::Array(vec![]),
+        webergency_stack_core::codec::ConfigValue::Array(vec![]),
     );
 
     let (event_tx, _) = webergency_stack_core::rt::sync::broadcast::channel(1024);
@@ -244,7 +254,7 @@ async fn async_main() {
     let app = build_app(state);
 
     let daemon_config = system::load_daemon_config();
-    let listener = webergency_stack_core::rt::net::TcpListener::bind(&daemon_config.api_bind)
+    let listener = webergency_stack_core::net::TcpListener::bind(&daemon_config.api_bind)
         .unwrap();
     println!(
         "Aether Daemon (Rust) running at http://{}",
@@ -349,9 +359,16 @@ pub fn build_app(state: Arc<RwLock<DaemonState>>) -> Router {
         .route("/api/daemon/logs/stream", get(handle_daemon_logs_stream))
         .route("/api/audit/logs", get(handle_audit_logs))
         .route("/api/session/sign-out", post(handle_sign_out))
-        .route("/api/users", post(handle_create_user))
+        .route("/metrics", get(handle_metrics))
+        .route("/api/metrics", get(handle_metrics))
+        .route("/api/users", get(handle_list_users).post(handle_create_user))
         .route("/api/users/role", post(handle_set_role))
         .route("/api/users/remove", post(handle_remove_user))
+        .route(
+            "/api/apikeys",
+            get(handle_list_api_keys).post(handle_create_api_key),
+        )
+        .route("/api/apikeys/revoke", post(handle_revoke_api_key))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -392,7 +409,7 @@ mod tests {
             uptime: None,
         };
 
-        let json = webergency_stack_core::config::json::to_string(&event);
+        let json = webergency_stack_core::codec::json::to_string(&event);
         assert!(json.contains("\"type\":\"InstanceStatusChanged\""));
         assert!(json.contains("\"id\":\"app-test\""));
         assert!(json.contains("\"status\":\"RUNNING\""));
@@ -400,7 +417,7 @@ mod tests {
         assert!(json.contains("\"startedAt\":\"2026-09-04T11:25:11Z\""));
         assert!(!json.contains("\"uptime\""));
 
-        let deserialized: DaemonEvent = webergency_stack_core::config::json::from_str(&json).expect("deserialize event");
+        let deserialized: DaemonEvent = webergency_stack_core::codec::json::from_str(&json).expect("deserialize event");
         match deserialized {
             DaemonEvent::InstanceStatusChanged {
                 id,
@@ -1107,5 +1124,275 @@ mod tests {
         unmark_instance_updating(&state, "app-b");
         assert!(is_instance_updating(&state, "app-a"));
         assert!(!is_instance_updating(&state, "app-b"));
+    }
+
+    #[test]
+    fn test_multi_tenant_api_keys_and_super_user_permissions() {
+        webergency_stack_core::rt::block_on(async {
+            let state = access_state(Some("root-token"));
+            {
+                let mut guard = state.write().unwrap();
+                let mut snap = (*guard.cached_snapshot).clone();
+                snap.insert(
+                    "instances".into(),
+                    webergency_stack_core::json!([
+                        { "id": "pod-acme", "name": "acme-web", "status": "RUNNING" },
+                        { "id": "pod-globex", "name": "globex-api", "status": "RUNNING" }
+                    ]),
+                );
+                guard.cached_snapshot = Arc::new(snap);
+            }
+            system::set_instance_tenant("pod-acme", "acme");
+            system::set_instance_tenant("pod-globex", "globex");
+
+            let (metrics_key, pod_update_key, pod_delete_key, tenant_admin_key, super_read_key, super_admin_key) = {
+                let store = state.read().unwrap().identity.clone();
+                let (mk, _) = store
+                    .create_api_key(
+                        "acme-metrics",
+                        "acme",
+                        system::Role::MetricsViewer,
+                        vec![system::Capability::MetricsRead],
+                        "root",
+                        1000,
+                        None,
+                    )
+                    .unwrap();
+                let (uk, _) = store
+                    .create_api_key(
+                        "acme-updater",
+                        "acme",
+                        system::Role::PodOperator,
+                        vec![system::Capability::StateRead, system::Capability::PodUpdate],
+                        "root",
+                        1000,
+                        None,
+                    )
+                    .unwrap();
+                let (dk, _) = store
+                    .create_api_key(
+                        "acme-deleter",
+                        "acme",
+                        system::Role::PodDeleter,
+                        vec![system::Capability::StateRead, system::Capability::PodDelete],
+                        "root",
+                        1000,
+                        None,
+                    )
+                    .unwrap();
+                let (tak, _) = store
+                    .create_api_key(
+                        "acme-admin",
+                        "acme",
+                        system::Role::TenantAdmin,
+                        vec![],
+                        "root",
+                        1000,
+                        None,
+                    )
+                    .unwrap();
+                let (srk, _) = store
+                    .create_api_key(
+                        "global-reader",
+                        "*",
+                        system::Role::SuperReader,
+                        vec![],
+                        "root",
+                        1000,
+                        None,
+                    )
+                    .unwrap();
+                let (sak, _) = store
+                    .create_api_key(
+                        "global-admin",
+                        "*",
+                        system::Role::SuperAdmin,
+                        vec![],
+                        "root",
+                        1000,
+                        None,
+                    )
+                    .unwrap();
+                (mk, uk, dk, tak, srk, sak)
+            };
+
+            // 1. Metrics-only API key can read /metrics & /api/metrics, but cannot read /api/state or mutate pods
+            let m_resp = call(
+                build_app(state.clone()),
+                "GET",
+                "/api/metrics",
+                None,
+                false,
+                Some(&metrics_key),
+                None,
+            )
+            .await;
+            assert_eq!(m_resp.status(), crate::web::StatusCode::OK);
+
+            let m_state_resp = call(
+                build_app(state.clone()),
+                "GET",
+                "/api/state",
+                None,
+                false,
+                Some(&metrics_key),
+                None,
+            )
+            .await;
+            assert_eq!(m_state_resp.status(), crate::web::StatusCode::FORBIDDEN);
+
+            // 2. Pod-updater API key can read acme state (and only sees acme pods), can update acme pods,
+            //    cannot delete acme pods, and cannot touch globex pods
+            let u_state_resp = call(
+                build_app(state.clone()),
+                "GET",
+                "/api/state",
+                None,
+                false,
+                Some(&pod_update_key),
+                None,
+            )
+            .await;
+            assert_eq!(u_state_resp.status(), crate::web::StatusCode::OK);
+            let body_bytes = u_state_resp.into_body().into_bytes().await.unwrap();
+            let parsed: webergency_stack_core::codec::ConfigValue =
+                webergency_stack_core::codec::json::from_slice(&body_bytes).unwrap();
+            let insts = parsed["instances"].as_array().unwrap();
+            assert_eq!(insts.len(), 1);
+            assert_eq!(insts[0]["id"].as_str(), Some("pod-acme"));
+
+            let u_remove_resp = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/instance/remove",
+                None,
+                false,
+                Some(&pod_update_key),
+                Some(r#"{"id":"pod-acme"}"#),
+            )
+            .await;
+            assert_eq!(u_remove_resp.status(), crate::web::StatusCode::FORBIDDEN);
+
+            let u_cross_tenant = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/start",
+                None,
+                false,
+                Some(&pod_update_key),
+                Some(r#"{"id":"pod-globex"}"#),
+            )
+            .await;
+            assert_eq!(u_cross_tenant.status(), crate::web::StatusCode::FORBIDDEN);
+
+            // 3. Pod-deleter key can call remove on acme (passes auth guard -> 404 since not in disk registry),
+            //    but is forbidden on globex
+            let d_acme = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/instance/remove",
+                None,
+                false,
+                Some(&pod_delete_key),
+                Some(r#"{"id":"pod-acme"}"#),
+            )
+            .await;
+            assert_eq!(d_acme.status(), crate::web::StatusCode::NOT_FOUND);
+
+            let d_globex = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/instance/remove",
+                None,
+                false,
+                Some(&pod_delete_key),
+                Some(r#"{"id":"pod-globex"}"#),
+            )
+            .await;
+            assert_eq!(d_globex.status(), crate::web::StatusCode::FORBIDDEN);
+
+            // 4. Tenant admin can manage users/keys in own tenant ("acme"), blocked from other tenants ("globex")
+            //    and blocked from creating super_admin
+            let ta_create_own = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/apikeys",
+                None,
+                false,
+                Some(&tenant_admin_key),
+                Some(r#"{"name":"acme-sub-key","role":"metrics_viewer","tenantId":"acme"}"#),
+            )
+            .await;
+            assert_eq!(ta_create_own.status(), crate::web::StatusCode::OK);
+
+            let ta_create_other = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/apikeys",
+                None,
+                false,
+                Some(&tenant_admin_key),
+                Some(r#"{"name":"globex-sub-key","role":"metrics_viewer","tenantId":"globex"}"#),
+            )
+            .await;
+            assert_eq!(ta_create_other.status(), crate::web::StatusCode::FORBIDDEN);
+
+            let ta_escalate = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/apikeys",
+                None,
+                false,
+                Some(&tenant_admin_key),
+                Some(r#"{"name":"pwn-super","role":"super_admin"}"#),
+            )
+            .await;
+            assert_eq!(ta_escalate.status(), crate::web::StatusCode::FORBIDDEN);
+
+            // 5. Super reader can read all tenants' state and metrics, but cannot mutate pods or create users
+            let sr_state = call(
+                build_app(state.clone()),
+                "GET",
+                "/api/state",
+                None,
+                false,
+                Some(&super_read_key),
+                None,
+            )
+            .await;
+            assert_eq!(sr_state.status(), crate::web::StatusCode::OK);
+            let sr_bytes = sr_state.into_body().into_bytes().await.unwrap();
+            let sr_parsed: webergency_stack_core::codec::ConfigValue =
+                webergency_stack_core::codec::json::from_slice(&sr_bytes).unwrap();
+            assert_eq!(sr_parsed["instances"].as_array().unwrap().len(), 2);
+
+            let sr_mutate = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/start",
+                None,
+                false,
+                Some(&super_read_key),
+                Some(r#"{"id":"pod-acme"}"#),
+            )
+            .await;
+            assert_eq!(sr_mutate.status(), crate::web::StatusCode::FORBIDDEN);
+
+            // 6. Super admin can manage keys across any tenant and create global users
+            let sa_create_globex = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/apikeys",
+                None,
+                false,
+                Some(&super_admin_key),
+                Some(r#"{"name":"globex-op","role":"pod_operator","tenantId":"globex"}"#),
+            )
+            .await;
+            assert_eq!(sa_create_globex.status(), crate::web::StatusCode::OK);
+
+            system::remove_instance_tenant("pod-acme");
+            system::remove_instance_tenant("pod-globex");
+        });
     }
 }

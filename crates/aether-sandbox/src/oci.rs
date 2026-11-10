@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use aether_common::system;
 
+#[allow(clippy::too_many_arguments)]
 pub fn get_podman_args(
     sandbox_id: u32,
     image: &str,
@@ -109,20 +110,20 @@ pub fn run_cmd_args( program: &str, args: &[&str], is_dry_run: bool ) -> String
     }
 }
 
-pub fn parse_yaml( content: &str ) -> Option<webergency_stack_core::config::ConfigValue>
+pub fn parse_yaml( content: &str ) -> Option<webergency_stack_core::codec::ConfigValue>
 {
-    webergency_stack_core::config::parse_yaml( content ).ok()
+    webergency_stack_core::codec::parse_yaml( content ).ok()
 }
 
 pub fn get_current_timestamp() -> String {
-    webergency_stack_core::time::UtcDateTime::now().format("%Y-%m-%d %H:%M:%S")
+    webergency_stack_core::rt::time::UtcDateTime::now().format("%Y-%m-%d %H:%M:%S")
 }
 
 pub fn write_log_marker(log_path: &Path, event: &str) {
     use std::io::Write;
     if let Ok(mut file) = fs::OpenOptions::new()
         .create(true)
-        .write(true)
+        
         .append(true)
         .open(log_path)
     {
@@ -134,6 +135,7 @@ pub fn write_log_marker(log_path: &Path, event: &str) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn write_egress_event(
     log_path: &Path,
     event_type: &str,
@@ -161,7 +163,7 @@ pub fn write_egress_event(
 
     if let Ok(mut file) = fs::OpenOptions::new()
         .create(true)
-        .write(true)
+        
         .append(true)
         .open(log_path)
     {
@@ -180,7 +182,7 @@ pub fn spawn_log_forwarders(
 
     let file = fs::OpenOptions::new()
         .create(true)
-        .write(true)
+        
         .append(true)
         .open(&log_path);
 

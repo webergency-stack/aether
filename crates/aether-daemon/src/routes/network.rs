@@ -7,8 +7,8 @@ use webergency_stack_core::rt::sync::mpsc;
 use webergency_stack_core::rt::time::{interval, MissedTickBehavior};
 use webergency_stack_core::rt::select;
 use aether_common::system;
-use webergency_stack_core::config::{ConfigValue, FromJson, ToJson};
-use webergency_stack_core::config::json as json_engine;
+use webergency_stack_core::codec::{ConfigValue, FromJson, ToJson};
+use webergency_stack_core::codec::json as json_engine;
 use webergency_stack_core::json;
 use crate::web::{IntoResponse, Json, Path as AxumPath, Query, Response, StatusCode};
 
@@ -20,7 +20,7 @@ pub struct UpdateAllowlistPayload {
 }
 
 impl FromJson for UpdateAllowlistPayload {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(UpdateAllowlistPayload {
             id: val.get_as("id")?,
             allow: val.get_as_opt("allow")?,
@@ -74,9 +74,9 @@ pub async fn handle_get_allowlist(
         let mut allowed_domains = Vec::new();
         let mut allowed_ips = Vec::new();
 
-        if config_path.exists() {
-            if let Ok(content) = std::fs::read_to_string(&config_path) {
-                if let Ok(val) = json_engine::from_str::<ConfigValue>(&content) {
+        if config_path.exists()
+            && let Ok(content) = std::fs::read_to_string(&config_path)
+                && let Ok(val) = json_engine::from_str::<ConfigValue>(&content) {
                     if let Some(doms) = val
                         .get("allowedDomains")
                         .or_else(|| val.get("domains"))
@@ -98,17 +98,14 @@ pub async fn handle_get_allowlist(
                             .collect();
                     }
                 }
-            }
-        }
 
         if allowed_domains.is_empty() && allowed_ips.is_empty() {
             let registry = system::load_instance_registry();
-            if let Some(entry) = registry.get(&id) {
-                if let Some(ref sb) = entry.sandbox {
+            if let Some(entry) = registry.get(&id)
+                && let Some(ref sb) = entry.sandbox {
                     allowed_domains = sb.allowed_domains.clone();
                     allowed_ips = sb.allowed_ips.clone();
                 }
-            }
         }
 
         AllowlistResponse {
@@ -291,17 +288,15 @@ pub async fn handle_update_allowlist(
         if is_running {
             let registry = system::load_instance_registry();
             let mut target_ids = vec![id.clone()];
-            if let Some(entry) = registry.get(&id) {
-                if let Some(ref sb) = entry.sandbox {
-                    if let Some(ref reps) = sb.replica_sandboxes {
+            if let Some(entry) = registry.get(&id)
+                && let Some(ref sb) = entry.sandbox
+                    && let Some(ref reps) = sb.replica_sandboxes {
                         for rid in reps {
                             if *rid != sb.id {
                                 target_ids.push(format!("{}_{}", id, rid));
                             }
                         }
                     }
-                }
-            }
 
             for target_id in &target_ids {
                 for ip in &added_ips {
@@ -362,7 +357,7 @@ pub struct EgressQuery
 
 impl FromJson for EgressQuery
 {
-    fn from_json( value: &ConfigValue ) -> Result<Self, String>
+    fn from_json( value: &ConfigValue ) -> Result<Self, webergency_stack_core::error::CodecError>
     {
         Ok( Self {
             limit: value.get_as_opt( "limit" )?,
@@ -396,7 +391,7 @@ pub struct EgressStreamQuery {
 }
 
 impl FromJson for EgressStreamQuery {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(EgressStreamQuery {
             filter: val.get_as_opt("filter")?,
         })
@@ -599,11 +594,10 @@ async fn create_egress_stream_filtered(
         let mut current_file: Option<std::fs::File> = std::fs::File::open( &log_path ).ok();
 
         if let Some( ref mut file ) = current_file
-        {
-            if let Ok( metadata ) = file.metadata()
+            && let Ok( metadata ) = file.metadata()
             {
                 let file_len = metadata.len();
-                let seek_start = if( file_len > 16384 ){ file_len - 16384 } else { 0 };
+                let seek_start = file_len.saturating_sub(16384);
                 let _ = file.seek( SeekFrom::Start( seek_start ) );
                 let mut buf = vec![0u8; ( file_len - seek_start ) as usize];
 
@@ -629,7 +623,6 @@ async fn create_egress_stream_filtered(
 
                 last_offset = file_len;
             }
-        }
 
         let mut poll_interval = interval( Duration::from_millis( 250 ) );
         poll_interval.set_missed_tick_behavior( MissedTickBehavior::Skip );
@@ -670,8 +663,7 @@ async fn create_egress_stream_filtered(
                                 let mut buf = vec![0u8; to_read];
 
                                 if let Ok( read_bytes ) = file.read( &mut buf )
-                                {
-                                    if( read_bytes > 0 )
+                                    &&( read_bytes > 0 )
                                     {
                                         last_offset += read_bytes as u64;
                                         let text = String::from_utf8_lossy( &buf[..read_bytes] );
@@ -694,7 +686,6 @@ async fn create_egress_stream_filtered(
                                             }
                                         }
                                     }
-                                }
                             }
                         }
                         else

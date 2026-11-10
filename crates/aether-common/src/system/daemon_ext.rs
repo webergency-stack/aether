@@ -1,8 +1,27 @@
-use webergency_stack_core::config::{ConfigValue, ToJson, FromJson};
+use webergency_stack_core::codec::{ConfigValue, ToJson, FromJson};
 use crate::system::registry::{load_instance_registry, save_instance_registry, InstanceEvents};
 use crate::system::config::{get_instances_path, VpnSandboxConfig};
 use crate::system::metrics::{ProcessInfo, ConnectionInfo, get_process_connections, get_pod_resource_usage};
 use crate::system::container::{sanitize_image_name, start_pod};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplicaHealthStatus {
+    Healthy,
+    Unhealthy,
+    Starting,
+    Unknown,
+}
+
+impl ReplicaHealthStatus {
+    pub fn from_status_str(status: Option<&str>) -> Self {
+        match status.map(|s| s.trim().to_ascii_uppercase()).as_deref() {
+            Some("HEALTHY") => Self::Healthy,
+            Some("UNHEALTHY") => Self::Unhealthy,
+            Some("STARTING") => Self::Starting,
+            _ => Self::Unknown,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReplicaInfo {
@@ -17,6 +36,32 @@ pub struct ReplicaInfo {
     pub cpu: f64,
     pub rss: u64,
     pub health_status: Option<String>,
+}
+
+impl ReplicaInfo {
+    pub fn parsed_health_status(&self) -> ReplicaHealthStatus {
+        ReplicaHealthStatus::from_status_str(self.health_status.as_deref())
+    }
+}
+
+/// Filters to `ReplicaHealthStatus::Healthy` replicas when at least one replica is healthy,
+/// falling back to all running replica ports (`port > 0`) during initial startup before probes complete.
+pub fn select_ready_replica_ports(replicas: &[ReplicaInfo]) -> Vec<u16> {
+    let healthy_ports: Vec<u16> = replicas
+        .iter()
+        .filter(|r| r.port > 0 && r.parsed_health_status() == ReplicaHealthStatus::Healthy)
+        .map(|r| r.port)
+        .collect();
+
+    if !healthy_ports.is_empty() {
+        return healthy_ports;
+    }
+
+    replicas
+        .iter()
+        .filter(|r| r.port > 0 && !r.status.eq_ignore_ascii_case("STOPPED"))
+        .map(|r| r.port)
+        .collect()
 }
 
 impl ToJson for ReplicaInfo {
@@ -38,7 +83,7 @@ impl ToJson for ReplicaInfo {
 }
 
 impl FromJson for ReplicaInfo {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             index: val.get_as("index")?,
             mode: val.get_as("mode")?,
@@ -86,6 +131,8 @@ pub struct InstanceInfo {
     pub replicas: Option<crate::system::manifest::ReplicasConfig>,
     pub replica_sandboxes: Option<Vec<u32>>,
     pub replica_details: Option<Vec<ReplicaInfo>>,
+    pub last_exit_code: Option<i32>,
+    pub crash_diagnosis: Option<String>,
 }
 
 impl ToJson for InstanceInfo {
@@ -120,12 +167,14 @@ impl ToJson for InstanceInfo {
         if let Some(ref v) = self.replicas { map.insert("replicas".to_string(), v.to_json()); }
         if let Some(ref v) = self.replica_sandboxes { map.insert("replicaSandboxes".to_string(), v.to_json()); }
         if let Some(ref v) = self.replica_details { map.insert("replicaDetails".to_string(), v.to_json()); }
+        if let Some(ref v) = self.last_exit_code { map.insert("lastExitCode".to_string(), v.to_json()); }
+        if let Some(ref v) = self.crash_diagnosis { map.insert("crashDiagnosis".to_string(), v.to_json()); }
         ConfigValue::Object(map)
     }
 }
 
 impl FromJson for InstanceInfo {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             id: val.get_as("id")?,
             name: val.get_as_opt("name")?,
@@ -156,6 +205,8 @@ impl FromJson for InstanceInfo {
             replicas: val.get_as_opt("replicas")?,
             replica_sandboxes: val.get_as_opt("replicaSandboxes")?.or_else(|| val.get_as_opt("replica_sandboxes").ok().flatten()),
             replica_details: val.get_as_opt("replicaDetails")?.or_else(|| val.get_as_opt("replica_details").ok().flatten()),
+            last_exit_code: val.get_as_opt("lastExitCode")?.or_else(|| val.get_as_opt("last_exit_code").ok().flatten()),
+            crash_diagnosis: val.get_as_opt("crashDiagnosis")?.or_else(|| val.get_as_opt("crash_diagnosis").ok().flatten()),
         })
     }
 }
@@ -369,6 +420,19 @@ pub async fn list_instances(processes: &[ProcessInfo]) -> Vec<InstanceInfo> {
             None
         };
 
+        let mut last_exit_code = entry.last_exit_code;
+        let mut crash_diagnosis = entry.crash_diagnosis.clone();
+        if status != "RUNNING" && crash_diagnosis.is_none()
+            && let Some(diag) = crate::system::container::inspect_container_exit_diagnosis(&id)
+        {
+            last_exit_code = Some(diag.exit_code);
+            crash_diagnosis = Some(diag.summary);
+        } else if crash_diagnosis.is_none()
+            && let Some(code) = last_exit_code
+        {
+            crash_diagnosis = Some(crate::system::utils::diagnose_exit_code(code, false).summary);
+        }
+
         instances.push(InstanceInfo {
             id: id.clone(),
             name,
@@ -399,6 +463,8 @@ pub async fn list_instances(processes: &[ProcessInfo]) -> Vec<InstanceInfo> {
             replicas,
             replica_sandboxes,
             replica_details,
+            last_exit_code,
+            crash_diagnosis,
         });
     }
     // Sort by instance name for stable, deterministic ordering
@@ -460,12 +526,10 @@ pub fn startup_cleanup() {
         let text = String::from_utf8_lossy(&output.stdout);
         for line in text.lines() {
             let ns_name = line.split_whitespace().next().unwrap_or("");
-            if ns_name.starts_with("aether_ns_") {
-                let id = &ns_name["aether_ns_".len()..];
-                if !active_ids.iter().any(|active_id| active_id == id) {
+            if let Some(id) = ns_name.strip_prefix("aether_ns_")
+                && !active_ids.iter().any(|active_id| active_id == id) {
                     let _ = std::process::Command::new("ip").args(["netns", "delete", ns_name]).status();
                 }
-            }
         }
     }
 
@@ -473,8 +537,8 @@ pub fn startup_cleanup() {
     if let Ok(output) = std::process::Command::new("ip").args(["link", "show"]).output() {
         let text = String::from_utf8_lossy(&output.stdout);
         for line in text.lines() {
-            if line.contains("veth_h") {
-                if let Some(pos) = line.find("veth_h") {
+            if line.contains("veth_h")
+                && let Some(pos) = line.find("veth_h") {
                     let rest = &line[pos..];
                     let veth_name = rest.split([':', '@', ' ']).next().unwrap_or("");
                     if !veth_name.is_empty() {
@@ -484,18 +548,16 @@ pub fn startup_cleanup() {
                         }
                     }
                 }
-            }
         }
     }
 
     // Clean up orphaned nftables tables
     if let Ok( tables ) = crate::system::nftables::list_aether_nft_tables() {
         for table in tables {
-            if let Some( id ) = table.strip_prefix( "aether_pod_" ) {
-                if !active_ids.iter().any( |active_id| active_id == id ) {
+            if let Some( id ) = table.strip_prefix( "aether_pod_" )
+                && !active_ids.iter().any( |active_id| active_id == id ) {
                     let _ = crate::system::nftables::teardown_nftables_pod( id );
                 }
-            }
         }
     }
 }
@@ -514,15 +576,14 @@ pub fn setup_system_logrotate() {
 "#;
 
     let target = std::path::Path::new("/etc/logrotate.d/aether");
-    if let Some(parent) = target.parent() {
-        if parent.exists() {
+    if let Some(parent) = target.parent()
+        && parent.exists() {
             if let Err(e) = std::fs::write(target, logrotate_conf) {
                 eprintln!("Warning: Failed to write /etc/logrotate.d/aether: {}", e);
             } else {
                 println!("Host logrotate configured at /etc/logrotate.d/aether");
             }
         }
-    }
 }
 
 /// True once `elapsed_secs` has reached the 12-hour certificate renewal interval.
@@ -568,7 +629,7 @@ pub fn renew_certificates_and_reload() -> Result<bool, String> {
 
 pub async fn get_pod_connections(pid: u32, processes: &[ProcessInfo]) -> Vec<ConnectionInfo> {
     // Sandbox pid connections + children connections
-    let _pids = vec![pid];
+    let _pids = [pid];
     for _p in processes {
         // We lack ppid in ProcessInfo, but `get_process_connections` will pull what we need natively 
         // if we just check the main pid, or we can just fetch all and filter by sandbox pid later.
@@ -595,7 +656,7 @@ impl ToJson for CertificateInfo {
 }
 
 impl FromJson for CertificateInfo {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             name: val.get_as("name")?,
             expiration: val.get_as("expiration")?,
@@ -604,9 +665,12 @@ impl FromJson for CertificateInfo {
     }
 }
 
-static CERT_PARSE_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (std::time::SystemTime, String, Vec<String>)>>> = std::sync::OnceLock::new();
+type CertCacheEntry = ( std::time::SystemTime, String, Vec<String> );
+type CertCacheMap = std::collections::HashMap<String, CertCacheEntry>;
 
-fn get_cert_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, (std::time::SystemTime, String, Vec<String>)>> {
+static CERT_PARSE_CACHE: std::sync::OnceLock<std::sync::Mutex<CertCacheMap>> = std::sync::OnceLock::new();
+
+fn get_cert_cache() -> &'static std::sync::Mutex<CertCacheMap> {
     CERT_PARSE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -619,9 +683,9 @@ pub fn list_certificates() -> Vec<CertificateInfo> {
     let live_dir = std::path::Path::new("/etc/letsencrypt/live");
     if let Ok(entries) = std::fs::read_dir(live_dir) {
         for entry in entries.flatten() {
-            if let Ok(file_type) = entry.file_type() {
-                if file_type.is_dir() {
-                    if let Some(dir_name) = entry.file_name().to_str() {
+            if let Ok(file_type) = entry.file_type()
+                && file_type.is_dir()
+                    && let Some(dir_name) = entry.file_name().to_str() {
                         if dir_name == "README" {
                             continue;
                         }
@@ -656,8 +720,6 @@ pub fn list_certificates() -> Vec<CertificateInfo> {
                             });
                         }
                     }
-                }
-            }
         }
     }
     certs
@@ -680,14 +742,13 @@ fn parse_cert_info(cert_path: &str) -> Option<(String, Vec<String>)> {
                 if let Some(pos) = line_trimmed.find("Not After :") {
                     expiration = line_trimmed[pos + 11..].trim().to_string();
                 }
-            } else if line_trimmed.contains("Not After:") {
-                if let Some(pos) = line_trimmed.find("Not After:") {
+            } else if line_trimmed.contains("Not After:")
+                && let Some(pos) = line_trimmed.find("Not After:") {
                     expiration = line_trimmed[pos + 10..].trim().to_string();
                 }
-            }
             
-            if line_trimmed.contains("X509v3 Subject Alternative Name") {
-                if let Some(next_line) = lines.next() {
+            if line_trimmed.contains("X509v3 Subject Alternative Name")
+                && let Some(next_line) = lines.next() {
                     let nl_trimmed = next_line.trim();
                     for part in nl_trimmed.split(',') {
                         let p = part.trim();
@@ -696,7 +757,6 @@ fn parse_cert_info(cert_path: &str) -> Option<(String, Vec<String>)> {
                         }
                     }
                 }
-            }
         }
         
         if domains.is_empty() {
@@ -725,7 +785,7 @@ fn parse_cert_info(cert_path: &str) -> Option<(String, Vec<String>)> {
                 cleaned_date = cleaned_date.replace("  ", " ");
             }
             let raw = cleaned_date.replace("GMT", "").replace("UTC", "");
-            if let Some(dt) = webergency_stack_core::time::UtcDateTime::parse_any_date(raw.trim()) {
+            if let Some(dt) = webergency_stack_core::rt::time::UtcDateTime::parse_any_date(raw.trim()) {
                 format!("{:04}-{:02}-{:02} {:02}:{:02}", dt.year, dt.month, dt.day, dt.hour, dt.minute)
             } else {
                 expiration
@@ -834,15 +894,19 @@ mod tests {
             replicas: None,
             replica_sandboxes: None,
             replica_details: None,
+            last_exit_code: Some(137),
+            crash_diagnosis: Some("OOM Killed (SIGKILL / Exit 137)".to_string()),
         };
 
-        let json = webergency_stack_core::config::json::to_string(&info);
+        let json = webergency_stack_core::codec::json::to_string(&info);
         assert!(json.contains("\"startedAt\":\"2026-09-04T11:25:11Z\""));
         assert!(!json.contains("\"uptime\""));
         assert!(json.contains("\"restartPolicy\":\"on-failure\""));
         assert!(json.contains("\"healthStatus\":\"HEALTHY\""));
         assert!(json.contains("\"consecutiveFailures\":1"));
         assert!(json.contains("\"backoffUntil\":1700000060"));
+        assert!(json.contains("\"lastExitCode\":137"));
+        assert!(json.contains("\"crashDiagnosis\":\"OOM Killed (SIGKILL / Exit 137)\""));
     }
 
     #[test]
@@ -866,6 +930,8 @@ mod tests {
             backoff_until: None,
             health_status: None,
             replica_health: None,
+            last_exit_code: None,
+            crash_diagnosis: None,
         };
 
         if !entry.enabled && entry.events.started.is_some() && entry.events.stopped.is_none() {
@@ -873,6 +939,97 @@ mod tests {
         }
 
         assert!(entry.enabled);
+    }
+
+    #[test]
+    fn test_select_ready_replica_ports() {
+        // When at least one replica is HEALTHY, only healthy replica ports are returned
+        let mixed = vec![
+            ReplicaInfo {
+                index: 0,
+                mode: "process".to_string(),
+                slot: Some(1),
+                ip: "10.200.1.2".to_string(),
+                port: 3000,
+                container_name: "aether-app-0".to_string(),
+                status: "RUNNING".to_string(),
+                pid: Some(100),
+                cpu: 0.5,
+                rss: 1024,
+                health_status: Some("HEALTHY".to_string()),
+            },
+            ReplicaInfo {
+                index: 1,
+                mode: "process".to_string(),
+                slot: Some(1),
+                ip: "10.200.1.2".to_string(),
+                port: 3001,
+                container_name: "aether-app-1".to_string(),
+                status: "RUNNING".to_string(),
+                pid: Some(101),
+                cpu: 0.5,
+                rss: 1024,
+                health_status: Some("UNHEALTHY".to_string()),
+            },
+            ReplicaInfo {
+                index: 2,
+                mode: "process".to_string(),
+                slot: Some(1),
+                ip: "10.200.1.2".to_string(),
+                port: 3002,
+                container_name: "aether-app-2".to_string(),
+                status: "STARTING".to_string(),
+                pid: Some(102),
+                cpu: 0.1,
+                rss: 512,
+                health_status: Some("STARTING".to_string()),
+            },
+        ];
+        assert_eq!(select_ready_replica_ports(&mixed), vec![3000]);
+
+        // During initial startup before probes complete (no replica is HEALTHY yet), fall back to all running ports > 0
+        let booting = vec![
+            ReplicaInfo {
+                index: 0,
+                mode: "process".to_string(),
+                slot: Some(1),
+                ip: "10.200.1.2".to_string(),
+                port: 8080,
+                container_name: "aether-app-0".to_string(),
+                status: "RUNNING".to_string(),
+                pid: Some(200),
+                cpu: 0.0,
+                rss: 0,
+                health_status: Some("STARTING".to_string()),
+            },
+            ReplicaInfo {
+                index: 1,
+                mode: "process".to_string(),
+                slot: Some(1),
+                ip: "10.200.1.2".to_string(),
+                port: 8081,
+                container_name: "aether-app-1".to_string(),
+                status: "RUNNING".to_string(),
+                pid: Some(201),
+                cpu: 0.0,
+                rss: 0,
+                health_status: None,
+            },
+            ReplicaInfo {
+                index: 2,
+                mode: "process".to_string(),
+                slot: Some(1),
+                ip: "10.200.1.2".to_string(),
+                port: 0,
+                container_name: "aether-app-2".to_string(),
+                status: "RUNNING".to_string(),
+                pid: None,
+                cpu: 0.0,
+                rss: 0,
+                health_status: None,
+            },
+        ];
+        assert_eq!(select_ready_replica_ports(&booting), vec![8080, 8081]);
     }
 
     #[test]
@@ -890,7 +1047,7 @@ mod tests {
             rss: 1048576,
             health_status: Some("HEALTHY".to_string()),
         };
-        let json = webergency_stack_core::config::json::to_string(&rep);
+        let json = webergency_stack_core::codec::json::to_string(&rep);
         assert!(json.contains("\"healthStatus\":\"HEALTHY\""));
         assert!(json.contains("\"containerName\":\"aether-test-0\""));
     }

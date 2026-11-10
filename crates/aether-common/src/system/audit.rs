@@ -1,8 +1,8 @@
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use webergency_stack_core::time::UtcDateTime;
-use webergency_stack_core::config::{ConfigValue, ToJson, FromJson};
+use webergency_stack_core::rt::time::UtcDateTime;
+use webergency_stack_core::codec::{ConfigValue, ToJson, FromJson};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuditEntry {
@@ -30,7 +30,7 @@ impl ToJson for AuditEntry {
 }
 
 impl FromJson for AuditEntry {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             timestamp: val.get_as("timestamp")?,
             event: val.get_as("event")?,
@@ -50,11 +50,10 @@ fn get_audit_log_path() -> PathBuf {
     }
 
     let inst_path = crate::system::get_instances_path();
-    if let Some(parent) = inst_path.parent() {
-        if parent.exists() || std::fs::create_dir_all(parent).is_ok() {
+    if let Some(parent) = inst_path.parent()
+        && (parent.exists() || std::fs::create_dir_all(parent).is_ok()) {
             return parent.join("audit.log");
         }
-    }
 
     let fallback_dir = std::env::temp_dir().join("aether");
     let _ = std::fs::create_dir_all(&fallback_dir);
@@ -79,7 +78,7 @@ pub fn log_audit(
         details,
     };
 
-    let line = webergency_stack_core::config::json::to_string(&entry);
+    let line = webergency_stack_core::codec::json::to_string(&entry);
     let path = get_audit_log_path();
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(file, "{}", line);
@@ -92,8 +91,8 @@ pub fn read_audit_logs(limit: usize) -> Vec<AuditEntry> {
 
     if let Ok(file) = std::fs::File::open(path) {
         let reader = BufReader::new(file);
-        for line in reader.lines().flatten() {
-            if let Ok(entry) = webergency_stack_core::config::json::from_str::<AuditEntry>(&line) {
+        for line in reader.lines().map_while(Result::ok) {
+            if let Ok(entry) = webergency_stack_core::codec::json::from_str::<AuditEntry>(&line) {
                 entries.push(entry);
             }
         }
@@ -123,11 +122,11 @@ mod tests {
             details: Some(webergency_stack_core::json!({"image": "aether-node:latest"})),
         };
 
-        let json = webergency_stack_core::config::json::to_string(&entry);
+        let json = webergency_stack_core::codec::json::to_string(&entry);
         assert!(json.contains("\"event\":\"INSTANCE_START\""));
         assert!(json.contains("\"target\":\"sbkfkv\""));
 
-        let deserialized: AuditEntry = webergency_stack_core::config::json::from_str(&json).unwrap();
+        let deserialized: AuditEntry = webergency_stack_core::codec::json::from_str(&json).unwrap();
         assert_eq!(deserialized.event, "INSTANCE_START");
         assert_eq!(deserialized.target.as_deref(), Some("sbkfkv"));
     }

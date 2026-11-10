@@ -1,6 +1,6 @@
 #![allow(unused_parens)]
 
-use webergency_stack_core::config::{ConfigValue, FromJson};
+use webergency_stack_core::codec::{ConfigValue, FromJson};
 use webergency_stack_core::rt::task::spawn_blocking;
 use aether_common::system;
 use crate::state::ActionResponse;
@@ -14,7 +14,7 @@ pub struct CertInstancePayload
 
 impl FromJson for CertInstancePayload
 {
-    fn from_json( val: &ConfigValue ) -> Result<Self, String>
+    fn from_json( val: &ConfigValue ) -> Result<Self, webergency_stack_core::error::CodecError>
     {
         Ok( CertInstancePayload {
             id: val.get_as( "id" )?,
@@ -30,7 +30,7 @@ pub struct ClearCertPayload
 
 impl FromJson for ClearCertPayload
 {
-    fn from_json( val: &ConfigValue ) -> Result<Self, String>
+    fn from_json( val: &ConfigValue ) -> Result<Self, webergency_stack_core::error::CodecError>
     {
         Ok( ClearCertPayload {
             name: val.get_as( "name" )?,

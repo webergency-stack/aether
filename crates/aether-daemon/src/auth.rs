@@ -20,6 +20,77 @@ impl Caller
     {
         matches!( self, Caller::User( p ) if !p.may_see_secrets() )
     }
+
+    pub fn tenant_id( &self ) -> &str
+    {
+        match self
+        {
+            Caller::Root => "*",
+            Caller::User( p ) => &p.tenant_id,
+        }
+    }
+
+    pub fn is_global_scope( &self ) -> bool
+    {
+        match self
+        {
+            Caller::Root => true,
+            Caller::User( p ) => p.is_global_scope(),
+        }
+    }
+
+    pub fn can_access_tenant( &self, tenant_id: &str ) -> bool
+    {
+        match self
+        {
+            Caller::Root => true,
+            Caller::User( p ) => p.can_access_tenant( tenant_id ),
+        }
+    }
+
+    pub fn has_capability( &self, cap: system::Capability ) -> bool
+    {
+        match self
+        {
+            Caller::Root => true,
+            Caller::User( p ) => p.has_capability( cap ),
+        }
+    }
+
+    pub fn has_capability_for_tenant( &self, cap: system::Capability, tenant_id: &str ) -> bool
+    {
+        match self
+        {
+            Caller::Root => true,
+            Caller::User( p ) => p.has_capability_for_tenant( cap, tenant_id ),
+        }
+    }
+
+    pub fn can_manage_identity(
+        &self,
+        target_tenant: &str,
+        target_role: system::Role,
+        target_perms: &[system::Capability],
+    ) -> bool
+    {
+        match self
+        {
+            Caller::Root => true,
+            Caller::User( p ) => p.can_manage_identity( target_tenant, target_role.as_str(), target_perms ),
+        }
+    }
+}
+
+impl<S: Sync> crate::web::FromRequest<S> for Caller
+{
+    async fn from_request( req: &mut Request, _state: &S ) -> Result<Self, Response>
+    {
+        Ok( req
+            .extensions()
+            .get::<Caller>()
+            .cloned()
+            .unwrap_or( Caller::Root ) )
+    }
 }
 
 pub fn presented_token( req: &Request ) -> Option<String>
@@ -81,7 +152,7 @@ pub fn verify_origin_matches_host( origin_or_referer: &str, host_header: &str ) 
     };
 
     let authority_end = after_scheme
-        .find( |c| c == '/' || c == '?' || c == '#' )
+        .find( ['/', '?', '#'] )
         .unwrap_or( after_scheme.len() );
     let authority = &after_scheme[..authority_end];
 
@@ -125,19 +196,13 @@ pub fn csrf_ok( req: &Request ) -> bool
 pub fn is_tls_request( headers: &HeaderMap ) -> bool
 {
     if let Some( proto ) = headers.get( "x-forwarded-proto" ).and_then( |h| h.to_str().ok() )
-    {
-        if( proto.trim().eq_ignore_ascii_case( "https" ) ){ return true; }
-    }
+        &&( proto.trim().eq_ignore_ascii_case( "https" ) ){ return true; }
 
     if let Some( origin ) = headers.get( header::ORIGIN ).and_then( |h| h.to_str().ok() )
-    {
-        if( origin.trim().starts_with( "https://" ) ){ return true; }
-    }
+        &&( origin.trim().starts_with( "https://" ) ){ return true; }
 
     if let Some( referer ) = headers.get( header::REFERER ).and_then( |h| h.to_str().ok() )
-    {
-        if( referer.trim().starts_with( "https://" ) ){ return true; }
-    }
+        &&( referer.trim().starts_with( "https://" ) ){ return true; }
 
     false
 }
@@ -157,8 +222,7 @@ pub fn session_cookie_header( id: &str, clear: bool, secure: bool ) -> String
 pub fn extract_client_ip( headers: &HeaderMap ) -> String
 {
     if let Some( xff ) = headers.get( "x-forwarded-for" ).and_then( |h| h.to_str().ok() )
-    {
-        if let Some( first ) = xff.split( ',' ).next()
+        && let Some( first ) = xff.split( ',' ).next()
         {
             let trimmed = first.trim();
 
@@ -167,7 +231,6 @@ pub fn extract_client_ip( headers: &HeaderMap ) -> String
                 return trimmed.to_string();
             }
         }
-    }
 
     if let Some( real_ip ) = headers.get( "x-real-ip" ).and_then( |h| h.to_str().ok() )
     {
@@ -199,7 +262,52 @@ pub fn is_log_or_event_stream( path: &str ) -> bool
 
 pub fn is_user_admin( path: &str ) -> bool
 {
-    path.starts_with( "/api/users" )
+    path.starts_with( "/api/users" ) || path.starts_with( "/api/apikeys" )
+}
+
+fn extract_target_instance_id( path: &str, body: &[u8] ) -> Option<String>
+{
+    if let Some( rest ) = path.strip_prefix( "/api/config/instance/" )
+    {
+        let seg = rest.split( '/' ).next().unwrap_or( "" ).trim();
+        if !seg.is_empty()
+        {
+            return Some( seg.to_string() );
+        }
+    }
+
+    if let Some( rest ) = path.strip_prefix( "/api/instance/" )
+    {
+        let mut parts = rest.split( '/' );
+        if let ( Some( first ), Some( _second ) ) = ( parts.next(), parts.next() )
+        {
+            let seg = first.trim();
+            if !seg.is_empty() && seg != "update"
+            {
+                return Some( seg.to_string() );
+            }
+        }
+    }
+
+    if path != "/api/instance/create"
+        && !is_user_admin( path )
+        && !body.is_empty()
+        && let Ok( val ) = webergency_stack_core::codec::json::from_slice::<webergency_stack_core::codec::ConfigValue>( body )
+        && let Some( id ) = val
+            .get_flexible( "instanceId" )
+            .or_else( || val.get_flexible( "instance_id" ) )
+            .or_else( || val.get_flexible( "id" ) )
+            .or_else( || val.get_flexible( "name" ) )
+            .and_then( |v| v.as_str() )
+    {
+        let trimmed = id.trim();
+        if !trimmed.is_empty()
+        {
+            return Some( trimmed.to_string() );
+        }
+    }
+
+    None
 }
 
 pub fn unauthorized() -> Response
@@ -274,19 +382,149 @@ pub async fn auth_middleware(
 
     if let Caller::User( ref principal ) = caller
     {
-        if( !principal.may_change_state() && mutating && path != "/api/session/sign-out" )
+        if path == "/api/session/sign-out"
         {
-            return forbidden();
+            req.extensions_mut().insert( caller );
+            return next.run( req ).await;
         }
 
-        if( !principal.may_see_secrets() && ( is_secret_read( &path ) || is_log_or_event_stream( &path ) ) )
+        if path == "/metrics" || path == "/api/metrics"
         {
-            return forbidden();
+            if !principal.may_read_metrics()
+            {
+                return forbidden();
+            }
+            req.extensions_mut().insert( caller );
+            return next.run( req ).await;
         }
 
-        if( is_user_admin( &path ) && !principal.may_manage_users() )
+        if is_user_admin( &path )
         {
-            return forbidden();
+            if !principal.may_manage_users()
+            {
+                return forbidden();
+            }
+        }
+        else if !mutating
+        {
+            if ( path == "/api/state" || path == "/api/backups" || path.ends_with( "/allowlist" ) )
+                && !principal.may_read_state()
+            {
+                return forbidden();
+            }
+
+            if is_secret_read( &path ) && !principal.may_see_secrets()
+            {
+                return forbidden();
+            }
+
+            if is_log_or_event_stream( &path )
+                && !principal.has_capability( system::Capability::LogsRead )
+                && !principal.may_see_secrets()
+            {
+                return forbidden();
+            }
+        }
+        else
+        {
+            if !principal.may_change_state()
+            {
+                return forbidden();
+            }
+
+            if path == "/api/instance/create"
+            {
+                if !principal.may_create_pod()
+                {
+                    return forbidden();
+                }
+
+                if !req.body.is_empty()
+                    && let Ok( val ) = webergency_stack_core::codec::json::from_slice::<webergency_stack_core::codec::ConfigValue>( &req.body )
+                    && let Some( req_tenant ) = val
+                        .get_flexible( "tenantId" )
+                        .or_else( || val.get_flexible( "tenant_id" ) )
+                        .or_else( || val.get_flexible( "tenant" ) )
+                        .and_then( |v| v.as_str() )
+                {
+                    let trimmed = req_tenant.trim();
+                    if !trimmed.is_empty() && !principal.can_access_tenant( trimmed )
+                    {
+                        return forbidden();
+                    }
+                }
+            }
+            else if path == "/api/instance/remove"
+            {
+                if !principal.may_delete_pod()
+                {
+                    return forbidden();
+                }
+            }
+            else if path == "/api/system/prune"
+            {
+                if !principal.may_delete_pod() || !principal.is_global_scope()
+                {
+                    return forbidden();
+                }
+            }
+            else if path == "/api/instance/backup" || path == "/api/instance/restore"
+            {
+                if !principal.may_manage_backups()
+                {
+                    return forbidden();
+                }
+            }
+            else if path == "/api/instance/logs"
+            {
+                if !principal.has_capability( system::Capability::LogsRead ) && !principal.may_see_secrets()
+                {
+                    return forbidden();
+                }
+            }
+            else if path == "/api/npm/view"
+                || path == "/api/instance/resolve-version"
+                || path == "/api/instance/update/preview"
+            {
+                if !principal.may_update_pod() && !principal.may_create_pod()
+                {
+                    return forbidden();
+                }
+            }
+            else if path == "/api/config"
+                || path == "/api/config/daemon/raw"
+                || path == "/api/install-container-tool"
+                || path == "/api/configure-runtime"
+                || path.starts_with( "/api/npm/" )
+                || path.starts_with( "/api/service/" )
+                || path == "/api/certificates/clear"
+            {
+                if !principal.has_capability( system::Capability::TenantAdmin )
+                {
+                    return forbidden();
+                }
+            }
+            else if path.starts_with( "/api/config/instance/" )
+            {
+                if !principal.may_update_pod() || !principal.may_see_secrets()
+                {
+                    return forbidden();
+                }
+            }
+            else if !principal.may_update_pod()
+            {
+                return forbidden();
+            }
+        }
+
+        if let Some( target_id ) = extract_target_instance_id( &path, &req.body )
+        {
+            let resolved = system::resolve_instance_id( &target_id ).unwrap_or( target_id );
+            let inst_tenant = system::get_instance_tenant( &resolved );
+            if !principal.can_access_tenant( &inst_tenant )
+            {
+                return forbidden();
+            }
         }
     }
 

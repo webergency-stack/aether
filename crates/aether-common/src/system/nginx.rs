@@ -55,9 +55,9 @@ pub fn format_hash_directive( hash: Option<&str> ) -> Option<String>
         }
     }
 
-    if( hash_raw.starts_with( '$' ) )
+    if let Some( stripped ) = hash_raw.strip_prefix( '$' )
     {
-        let var_clean: String = hash_raw[1..].chars().filter( |c| c.is_ascii_alphanumeric() || *c == '_' ).collect();
+        let var_clean: String = stripped.chars().filter( |c| c.is_ascii_alphanumeric() || *c == '_' ).collect();
 
         return Some( format!( "    hash ${} consistent;\n", var_clean ) );
     }
@@ -411,8 +411,8 @@ pub fn generate_nginx_config_with_health(
                     \x20       proxy_pass http://{};\n\
                     \x20       proxy_connect_timeout 1s;\n\
                     \x20       proxy_next_upstream error timeout invalid_header http_502 http_503 http_504;\n\
-                    \x20       proxy_next_upstream_timeout 12s;\n\
-                    \x20       proxy_next_upstream_tries 20;\n\
+                    \x20       proxy_next_upstream_tries 2;\n\
+                    \x20       proxy_next_upstream_timeout 500ms;\n\
                     {}\
                     \x20       proxy_set_header Host $host;\n\
                     \x20       proxy_set_header X-Real-IP $remote_addr;\n\
@@ -456,8 +456,8 @@ pub fn generate_nginx_config_with_health(
                     \x20       proxy_pass http://{};\n\
                     \x20       proxy_connect_timeout 1s;\n\
                     \x20       proxy_next_upstream error timeout invalid_header http_502 http_503 http_504;\n\
-                    \x20       proxy_next_upstream_timeout 12s;\n\
-                    \x20       proxy_next_upstream_tries 20;\n\
+                    \x20       proxy_next_upstream_tries 2;\n\
+                    \x20       proxy_next_upstream_timeout 500ms;\n\
                     {}\
                     \x20       proxy_set_header Host $host;\n\
                     \x20       proxy_set_header X-Real-IP $remote_addr;\n\
@@ -501,8 +501,8 @@ pub fn generate_nginx_config_with_health(
                 \x20       proxy_pass http://{};\n\
                 \x20       proxy_connect_timeout 1s;\n\
                 \x20       proxy_next_upstream error timeout invalid_header http_502 http_503 http_504;\n\
-                \x20       proxy_next_upstream_timeout 12s;\n\
-                \x20       proxy_next_upstream_tries 20;\n\
+                \x20       proxy_next_upstream_tries 2;\n\
+                \x20       proxy_next_upstream_timeout 500ms;\n\
                 {}\
                 \x20       proxy_set_header Host $host;\n\
                 \x20       proxy_set_header X-Real-IP $remote_addr;\n\
@@ -576,12 +576,12 @@ pub fn setup_nginx_proxy(instance_id: &str, config_content: &str) -> bool {
 
     if is_valid {
         let _ = fs::remove_file(&backup_path);
-        let _ = Command::new("nginx").args(&["-s", "reload"]).output();
+        let _ = Command::new("nginx").args(["-s", "reload"]).output();
         true
     } else {
         if had_previous && std::path::Path::new(&backup_path).exists() {
             let _ = fs::rename(&backup_path, &available_path);
-            let _ = Command::new("nginx").args(&["-s", "reload"]).output();
+            let _ = Command::new("nginx").args(["-s", "reload"]).output();
         } else {
             let _ = fs::remove_file(&enabled_path);
             let _ = fs::remove_file(&available_path);
@@ -605,6 +605,9 @@ mod tests {
         assert!(conf.contains("server 10.200.2.2:3000;"));
         assert!(conf.contains("server_name app.example.com;"));
         assert!(conf.contains("proxy_pass http://aether_up_mytest_3000;"));
+        assert!(conf.contains("proxy_next_upstream error timeout invalid_header http_502 http_503 http_504;"));
+        assert!(conf.contains("proxy_next_upstream_tries 2;"));
+        assert!(conf.contains("proxy_next_upstream_timeout 500ms;"));
     }
 
     #[test]

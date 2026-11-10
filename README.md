@@ -1,24 +1,23 @@
 # Aether
 
-High-performance, lightweight container sandboxing and orchestration engine written in Rust.
+High-performance, zero-external-dependency container sandboxing and orchestration engine written in Rust on top of `webergency-stack-core`.
 
-Aether provides zero-downtime deployments, kernel-level network isolation, strict egress DNS filtering, dynamic multi-replica scaling, and transparent reverse-proxy failover for modern web services.
+Aether provides zero-downtime blue-green deployments, kernel-level network isolation, strict egress DNS filtering with atomic `nftables` transactions, dynamic multi-replica scaling, readiness probe traffic gating, crash root-cause diagnostics, and instant Nginx reverse-proxy failover.
 
 ---
 
 ## Key Features
 
-- **Zero-Downtime Blue-Green Deployments**: Atomic cutovers with candidate health verification; old containers are only terminated once the new generation responds healthy.
-- **Multi-Replica Scaling**: Run up to 32 worker processes or container pods per instance with automatic port assignment and load balancing.
-- **Dual Replica Modes**:
-  - **Process Mode (`mode: process`)**: Super lightweight; runs multiple worker processes inside a single hardened namespace sharing memory and network boundaries.
-  - **Pod Mode (`mode: pod`)**: Strict isolation; runs independent container pods per replica with dedicated namespace sandboxes.
-- **Consistent Hash Routing**: Balance traffic with Nginx using `ip_hash`, consistent hashing on custom HTTP headers (`header:<Name>`), cookies (`cookie:<Name>`), request URIs (`uri`), or standard round-robin.
-- **Two-Tier Failover & Upstream Retries**: In-flight requests automatically retry alternate healthy replicas upon network timeout, 502, 503, or 504 errors within milliseconds.
-- **Per-Replica Health Monitoring**: Background health engine probes every replica endpoint individually, tracking composite health states: `HEALTHY`, `DEGRADED (M/N)`, and `UNHEALTHY`.
-- **Per-Replica Log Isolation**: Filter live streaming and historical container logs by worker or replica index (`--replica <N>`).
-- **Strict Egress DNS Sandboxing**: Custom local DNS proxy filters queries against wildcard domain whitelists (e.g. `*.ramp.global`) and updates kernel `nftables` sets dynamically; non-whitelisted egress is blocked.
-- **Interactive TUI & Full CLI Suite**: Inspect live process trees, real-time metrics, per-replica status badges, and logs via a responsive terminal UI (`aether`) or scriptable CLI.
+- **Zero External `crates.io` Dependencies**: All 5 workspace crates (`aether-common`, `aether-daemon`, `aether-sandbox`, `aether-bundler`, `aether-cli`) are built 100% on `webergency-stack-core` (`HttpServer`, `HttpClient`, `cli::CliApp`, `cli::tui`, `security`, `storage`, `sys`).
+- **Zero-Downtime Blue-Green Deployments**: Atomic cutovers with candidate readiness verification; old containers are only terminated once the new generation passes health checks.
+- **Multi-Replica Scaling**: Run up to 32 worker processes (`mode: process`) or isolated container pods (`mode: pod`) per instance with automatic port assignment and load balancing.
+- **Nginx Instant Upstream Failover & Readiness Gating**:
+  - Only replicas passing readiness checks (`select_ready_replica_ports`) are admitted into the active Nginx upstream pool (with automatic fallback to all configured ports if no replica is ready yet).
+  - In-flight requests automatically retry alternate healthy replicas within milliseconds via `proxy_next_upstream error timeout invalid_header http_502 http_503 http_504;`, `proxy_next_upstream_tries 2;`, and `proxy_next_upstream_timeout 500ms;`.
+- **Crash Root-Cause Diagnostics (`diagnose_exit_code`)**: Automatically translates raw container/worker exit codes into actionable root-cause classifications (`137` OOM Killed / `SIGKILL`, `139` Segmentation Fault / `SIGSEGV`, `134` Abort / `SIGABRT`, `143` Graceful `SIGTERM`, `126` Permission Denied, `127` Command Not Found, `1` Unhandled Application Exception, `0` Clean Exit) surfaced in `aether ps`, `aether replicas`, and the TUI `Instances` inspector.
+- **Atomic `nftables` & Batched Netlink Networking**: Replaces shell-by-shell firewall invocations with single-transaction `nft -f -` atomic table replacement, batched DNS IP set updates, and batched `ip -batch` veth/namespace setup.
+- **Strict Egress DNS Sandboxing**: Custom local DNS proxy filters queries against wildcard domain whitelists (e.g. `*.ramp.global`) and port ranges, dynamically updating kernel `nftables` sets while logging every allowed/blocked attempt to `egress.log`.
+- **Interactive 60fps TUI & Declarative CLI**: Built on `webergency_stack_core::cli::tui` with a Fuzzy Command Palette (`Ctrl+P` / `:`), Help Modal (`?`), Hierarchical Process Tree (`t` via `TreeView`), and Live Regex Log Filtering (`/` in TUI and `aether logs --grep <REGEX>`).
 
 ---
 
@@ -32,7 +31,8 @@ Aether provides zero-downtime deployments, kernel-level network isolation, stric
                                         ▼
                         ┌───────────────────────────────┐
                         │      Nginx Reverse Proxy      │
-                        │   (Hash Routing & 2-Tier)     │
+                        │ (Readiness-Gated & 500ms Retry│
+                        │  tries=2 on 502/503/504/err)  │
                         └───────┬───────────────┬───────┘
             Replica 0           │               │           Replica 1
      (10.200.X.2:8080)          │               │    (10.200.X.2:8081)
@@ -42,7 +42,7 @@ Aether provides zero-downtime deployments, kernel-level network isolation, stric
                   │   ┌───────────────────────────────────┐   │
                   │   │      aether-sandbox Runner        │   │
                   │   │   - Local DNS Whitelist Proxy     │   │
-                  │   │   - nftables Packet Filter        │   │
+                  │   │   - Atomic nftables (`nft -f -`)  │   │
                   │   │   - Process / Worker Supervisor   │   │
                   │   └───────────────┬───────────────────┘   │
                   │                   │                       │
@@ -53,14 +53,15 @@ Aether provides zero-downtime deployments, kernel-level network isolation, stric
                   └───────────────────────────────────────────┘
 ```
 
-The Aether platform consists of four primary components:
+The Aether platform consists of five zero-dependency Rust crates:
 
-| Component | Language | Description |
-| :--- | :--- | :--- |
-| **`aether-daemon`** | Rust | Systemd backend service that manages network namespaces, veth interfaces, nftables rules, dynamic Nginx upstreams, background health checks, and the HTTP REST API (`127.0.0.1:8585`). |
-| **`aether-sandbox`** | Rust | Namespace wrapper that boots user workloads, runs the egress DNS proxy, enforces kernel packet filters, and manages worker processes. |
-| **`aether-cli`** | Rust | Terminal User Interface (TUI) and comprehensive CLI tool for managing instances, viewing metrics, tailing logs, and dynamically scaling replicas. |
-| **`aether-bundler`** | Rust | Packaging CLI that detects Node.js/Bun/Deno runtimes, generates Dockerfiles and `pod.json` manifests, and compiles container images. |
+| Component | Binary | Built On (`webergency-stack-core`) | Description |
+| :--- | :--- | :--- | :--- |
+| **`aether-common`** | *(lib)* | `codec`, `obs`, `security` | Shared manifest schemas, replica descriptors, and `diagnose_exit_code` crash analyzer. |
+| **`aether-daemon`** | `aether-daemon` | `net::http::HttpServer`, `rt`, `sys`, `storage`, `security` | Systemd backend daemon managing namespaces, batched veth/nftables rules, readiness-gated Nginx upstreams, health checks, and the REST/SSE API (`127.0.0.1:8585`). |
+| **`aether-sandbox`** | `aether-sandbox` | `net`, `rt`, `sys`, `codec` | In-namespace supervisor running the intercepting DNS whitelist proxy, atomic `nft -f -` packet filter, and multi-worker process supervisor. |
+| **`aether-cli`** | `aether` | `cli::CliApp`, `cli::tui`, `net::http::HttpClient` | Interactive 60fps POSIX `termios` TUI (`UiCanvas`, `CommandPalette`, `TreeView`, `LogViewer`) and scriptable CLI. |
+| **`aether-bundler`** | `aether-bundler` | `cli::CliApp`, `codec`, `storage` | Packaging CLI that detects Node.js/Bun/Deno runtimes, generates Dockerfiles and `pod.json` manifests, and builds container images. |
 
 ---
 
@@ -100,282 +101,142 @@ restart_policy:
   max_retries: 5
 ```
 
-Host-wide CPU and memory caps live in `/etc/aether/aether.yml`. When those keys are omitted, instances get 1 CPU and 512m. Set `cpu_limit: null` or `memory_limit: null` to leave that dimension uncapped. A limit on the instance overrides the host default.
-
 ### Replica Modes
 
 | Mode | Key | Resource Usage | Isolation | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| **Process Mode** | `process` | Very Low | Process-level | Runs $N$ worker processes inside a single container and namespace. Workers listen on `port + (worker_idx * port_step)`. |
-| **Pod Mode** | `pod` | Standard | Kernel-level | Spawns $N$ independent container instances with isolated filesystems and namespaces. |
+| **Process Mode** | `process` | Very Low | Process-level | Runs `N` worker processes inside a single container and namespace. Workers listen on `port + (worker_idx * port_step)`. |
+| **Pod Mode** | `pod` | Standard | Kernel-level | Spawns `N` independent container instances with isolated filesystems and namespaces. |
 
-### Load Balancing & Hash Routing
+### Readiness Probe Gating & Instant Nginx Upstream Failover
 
-Aether configures Nginx upstream blocks with the chosen load balancing strategy:
-
-- **`round-robin`** *(default)*: Distributes incoming requests sequentially across healthy replicas.
-- **`ip` / `hash: ip`**: Uses Nginx `ip_hash;` to route requests consistently based on the client's IP address.
-- **`header:<Name>`**: Uses `hash $http_<name> consistent;` (e.g., `header:X-User-ID`, `header:Authorization`) for consistent ketama ring distribution.
-- **`cookie:<Name>`**: Uses `hash $cookie_<name> consistent;` (e.g., `cookie:session_id`) to bind clients to specific replicas based on cookies.
-- **`uri`**: Uses `hash $request_uri consistent;` to route identical request paths to the same replica for cache locality.
-
-### Two-Tier Upstream Retry Architecture
-
-All multi-replica upstreams are guarded with Nginx upstream failover directives:
+Aether de-couples container startup from Nginx traffic admission using `select_ready_replica_ports`:
+- Only replicas whose health check reports `HEALTHY` are written into the active Nginx `upstream` block (falling back to all configured replica ports only during initial bootstrap before the first replica reports ready).
+- Multi-replica upstreams are configured for sub-second failover:
 
 ```nginx
 upstream aether_inst_1 {
     ip_hash;
-    server 10.200.1.2:8080 max_fails=3 fail_timeout=10s;
-    server 10.200.1.2:8081 max_fails=3 fail_timeout=10s;
-    server 10.200.1.2:8082 max_fails=3 fail_timeout=10s;
+    server 10.200.1.2:8080 max_fails=2 fail_timeout=5s;
+    server 10.200.1.2:8081 max_fails=2 fail_timeout=5s;
+    server 10.200.1.2:8082 max_fails=2 fail_timeout=5s;
 }
 
 location / {
     proxy_pass http://aether_inst_1;
     proxy_next_upstream error timeout invalid_header http_502 http_503 http_504;
-    proxy_next_upstream_tries 3;
-    proxy_next_upstream_timeout 5s;
+    proxy_next_upstream_tries 2;
+    proxy_next_upstream_timeout 500ms;
 }
 ```
 
-If a replica crashes or fails to respond within the timeout, Nginx seamlessly re-dispatches the client's request to another healthy replica in the pool before an error is returned.
+If a replica terminates mid-request or returns `502`/`503`/`504`, Nginx immediately retries a healthy peer within `500ms` (`tries=2`), ensuring zero client-perceived dropped requests.
 
 ---
 
-## CLI Reference
+## Crash Root-Cause Diagnostics (`diagnose_exit_code`)
 
-Aether provides both an interactive TUI and scriptable CLI subcommands.
+When a container or replica exits, Aether automatically inspects the exit status using `diagnose_exit_code` and displays both the numeric code and its root-cause summary in `aether ps`, `aether replicas`, and the TUI `Instances` detail pane:
 
-### Interactive Terminal Interface
+| Exit Code | Signal / Category | Diagnostic Summary |
+| :---: | :--- | :--- |
+| `0` | Clean Exit | Clean exit (`EXITED (0)`) |
+| `1` | Application Error | Unhandled application exception or general error (`EXIT 1`) |
+| `126` | Execution Error | Command invoked cannot execute (permission denied or not executable) |
+| `127` | Execution Error | Command or binary not found in container `$PATH` |
+| `134` | `SIGABRT` (Signal 6) | Process aborted (`SIGABRT` — native assertion failure or panic) |
+| `137` | `SIGKILL` (Signal 9) | Killed by kernel **OOM Killer** (exceeded `memory.max` cgroup limit) or forced `SIGKILL` |
+| `139` | `SIGSEGV` (Signal 11) | **Segmentation Fault** (`SIGSEGV` — invalid memory access in native addon/runtime) |
+| `143` | `SIGTERM` (Signal 15) | Graceful termination via `SIGTERM` |
 
-Launch the interactive dashboard to inspect live CPU/memory metrics, active sockets, logs, and replicas:
+---
+
+## CLI & Interactive TUI Reference
+
+### Interactive Terminal Interface (`aether`)
+
+Launch the interactive 60fps dashboard built on `webergency_stack_core::cli::tui`:
 
 ```bash
 aether
 ```
 
-### Instance Lifecycle
+#### Interactive TUI Keybindings & Features
+- **Fuzzy Command Palette (`Ctrl+P` or `:`)**: Search and execute any instance or system command (start, stop, restart, scale, prune, toggle views) with live fuzzy filtering.
+- **Context-Aware Help Modal (`?`)**: Opens a categorized keyboard shortcut reference modal (`HelpModalSpec`).
+- **Hierarchical Process Tree (`t`)**: Toggles an interactive `TreeView` displaying the container namespace root and all child worker PIDs, ports, and memory usage.
+- **Live Regex Log Filtering (`/`)**: Filters streaming container logs in real time using `LogViewer` and `RegexMatcher` with match highlighting.
+- **Instance Inspector**: Displays per-replica health badges, uptime, CPU/memory gauges, and `diagnose_exit_code` crash explanations for stopped/failed instances.
+
+### Instance Lifecycle & Crash Inspection
 
 ```bash
-# List all registered instances with status, uptime, health, and replica counts
+# List all instances with status, health, replica counts, and exit-code diagnostics
 aether ps
 
-# Start an instance (spawns replicas according to manifest)
+# Start, stop, restart (zero-downtime blue-green), or remove an instance
 aether start <id_or_name>
-
-# Stop an instance cleanly
 aether stop <id_or_name>
-
-# Restart an instance (automatically performs zero-downtime blue-green rollout if running)
 aether restart <id_or_name>
-
-# Remove an instance and clean up associated resources
 aether remove <id_or_name>
 ```
 
-### Dynamic Scaling
-
-Scale replica counts on the fly without stopping your application:
+### Dynamic Scaling & Replica Inspection
 
 ```bash
-# Scale to 4 replicas (executes zero-downtime blue-green rollout if running)
+# Scale to 4 replicas via zero-downtime blue-green rollout
 aether scale <id_or_name> 4
 
 # Scale and switch to pod isolation mode
 aether scale <id_or_name> 3 --mode pod
 
-# Scale down to a single instance
-aether scale <id_or_name> 1
-```
-
-- **Running Instance**: Executes a blue-green rollout: boots the candidate sandbox with the new replica count, verifies all replica health endpoints, updates the Nginx upstream atomically, and terminates the old sandbox.
-- **Stopped Instance**: Updates `config.json` and registry in-place so the next `aether start` launches with the updated count.
-
-### Inspecting Replicas
-
-Inspect individual replica endpoints, assigned ports, PIDs, and live health statuses:
-
-```bash
+# Inspect individual replica endpoints, ports, PIDs, and health
 aether replicas <id_or_name>
 ```
 
-Output:
-```
-Replicas for instance sbkfkv (3 replicas, mode: process, hash: ip):
-INDEX   PORT    STATUS    HEALTH       PROCESS PID   CONTAINER ID
-0       8080    RUNNING   ● HEALTHY    32810         aether-sbkfkv-candidate
-1       8081    RUNNING   ● HEALTHY    32811         aether-sbkfkv-candidate
-2       8082    RUNNING   ● HEALTHY    32812         aether-sbkfkv-candidate
-```
-
-### Per-Replica Logs
-
-View logs from all replicas or isolate output to a single worker:
+### Per-Replica & Regex-Filtered Logs
 
 ```bash
 # View last 50 lines from all replicas
 aether logs <id_or_name> -n 50
 
-# Stream logs live in real time
+# Stream live logs in real time via SSE
 aether logs <id_or_name> -f
 
-# Filter logs exclusively for worker / replica 0
+# Filter logs for a specific replica index
 aether logs <id_or_name> --replica 0 -n 100
 
-# Stream real-time logs for replica 2
-aether logs <id_or_name> -r 2 -f
+# Filter historical or live streaming logs with a regular expression
+aether logs <id_or_name> --grep "ERROR|WARN|timeout"
+aether logs <id_or_name> -f --grep "status=5[0-9]{2}"
 ```
 
-### Egress Network Allowlisting
-
-Manage strict outbound network access policies for instances dynamically without service interruptions:
+### Egress Network Allowlisting & Activity Tracking
 
 ```bash
-# View current allowlist (domains and IP/CIDR subnets)
-aether allowlist <id_or_name>
-# Or shorthand:
+# View current allowlist
 aether allow <id_or_name>
 
-# Allow one or more domains and/or IP/CIDR subnets (with optional ports/ranges)
-aether allow <id_or_name> google.com *.ramp.global:443 123.232.22.21:8000-8080 api.example.com:80,443,8000-8080 10.0.0.0/8:5432
+# Dynamically allow domains (with optional wildcards) and IP/CIDRs (with optional port ranges)
+aether allow <id_or_name> google.com *.ramp.global:443 10.0.0.0/8:5432
 
-# Disallow one or more domains or IP/CIDR subnets (alias: aether deny)
-aether disallow <id_or_name> google.com 123.232.22.21:8000-8080
-
-# Disallow with immediate zero-downtime blue-green restart (cleanses transient learned IPs and severs keep-alive TCP pools)
+# Disallow domains or subnets (add --restart for immediate blue-green connection flush)
 aether disallow <id_or_name> google.com --restart
+
+# Inspect or stream allowed/blocked outbound DNS & IP telemetry
+aether egress <id_or_name> -f --blocked
 ```
 
-#### How Allowlisting Works:
-- **Unified Classification**: Aether automatically differentiates domains (`google.com`, `*.ramp.global`) from IP/CIDRs (`1.2.3.4`, `10.0.0.0/8`) using `is_ip_or_cidr()`. There is no need for separate flags.
-- **Port Numbers & Ranges**: Both domains and IP/CIDRs support optional port specifications via `:port`, `:start-end`, or comma-separated combinations (e.g. `domain:80,443,8000-8080`, `1.1.1.1:443`, `10.0.0.0/8:5432,8000-8080`). When ports are specified, egress packets are restricted strictly to those destination ports via kernel `nftables` sets; omitting the port permits all ports (`1–65535`).
-- **Dynamic Hot-Reloading**: When a domain or IP is added via `aether allow`, the embedded DNS proxy in `aether-sandbox` detects the update on the fly on the very next DNS lookup. Newly matched domains resolve upstream, and their IP addresses are dynamically added to the running container's `nftables` sets with **zero restart and zero downtime**.
-- **Strict Domain Matching**: Bare domain entries like `google.com` match that exact domain only. To authorize all subdomains, explicitly specify wildcard notation such as `*.google.com`.
-- **Why `--restart` in `aether disallow`**:
-  - Disallowing an **IP/CIDR** immediately deletes it from the kernel `nftables` set on the fly.
-  - Disallowing a **Domain** immediately refuses all future DNS resolutions at the DNS layer. However, transient IP addresses previously learned from DNS remain in the kernel table, and existing open TCP keep-alive sockets (e.g. Node.js `fetch` agent pools, WebSockets) remain established until closed.
-  - Adding `--restart` triggers an instant zero-downtime blue-green rollout, booting a fresh container with an empty firewall table and terminating all stale TCP connections.
-
-### Egress Network Activity Tracking (`aether egress`)
-
-Aether logs every outbound domain lookup and direct IP connection attempt with exact timestamps, target addresses, protocols, and allow/block decisions into a dedicated, rotated `/var/lib/aether/instances/<id>/egress.log`:
-
-```bash
-# View recent egress activity (default: last 50 lines)
-aether egress <id_or_name>
-
-# Stream live network activity in real time
-aether egress <id_or_name> -f
-
-# Filter to show only BLOCKED attempts (useful to see what your app is trying to reach)
-aether egress <id_or_name> --blocked
-
-# Filter to show only ALLOWED attempts
-aether egress <id_or_name> --allowed
-
-# Filter by protocol / event type
-aether egress <id_or_name> --dns
-aether egress <id_or_name> --ip
-
-# Display raw log lines without column formatting
-aether egress <id_or_name> --raw
-```
-
-**Sample Output:**
-```text
-[2026-09-10 14:30:15] [DNS] ALLOWED   domain="google.com"            ips="142.250.180.206"               client="10.200.1.2:53412"
-[2026-09-10 14:30:18] [DNS] BLOCKED   domain="evil.com"              reason="not in allowlist"           client="10.200.1.2:53414"
-[2026-09-10 14:30:20] [IP ] ALLOWED   dst="142.250.180.206:443"      proto="TCP"                         client="10.200.1.2:48120"
-[2026-09-10 14:31:00] [IP ] BLOCKED   dst="1.1.1.1:80"               proto="TCP" reason="firewall drop"  client="10.200.1.2:48122"
-```
-
-### System Maintenance
+### System Maintenance & Encrypted Backups
 
 ```bash
 # Clean up obsolete build caches, untagged images, and orphaned namespaces
 aether prune
 
-# Back up one instance. Without --passphrase, secrets are left out.
-aether backup <id_or_name>
-
-# Include environment variables in a passphrase-encrypted payload that restores on another host
+# Create and restore AES-256-GCM passphrase-encrypted instance backups
 aether backup <id_or_name> --passphrase "your-passphrase"
-
-# Restore an archive. Pass the same passphrase when the backup includes secrets.
 aether restore /var/lib/aether/backups/<id>_backup.tar.gz --passphrase "your-passphrase"
 ```
-
----
-
-## Health Monitoring & Degradation Tracking
-
-The daemon runs an asynchronous health check loop for all running instances:
-
-1. **Endpoint Probing**: Queries `http://10.200.X.Y:PORT<health_path>` every `interval_secs` (default: 5s) for each replica.
-2. **Status Determination**:
-   - `HEALTHY`: 100% of replicas returned HTTP 2xx or 3xx.
-   - `DEGRADED (M/N)`: At least one replica is healthy, but $M$ of $N$ replicas failed or timed out.
-   - `UNHEALTHY`: All replicas failed health checks or are unreachable.
-3. **Visibility**:
-   - In `aether ps`: Displayed in the `HEALTH` column (`HEALTHY`, `DEGRADED (2/3)`, `UNHEALTHY`).
-   - In `aether replicas`: Visual bullet indicators per replica (`● HEALTHY`, `■ UNHEALTHY`).
-   - In TUI: Status badge in the instance header and replica cards.
-
----
-
-## Installation & Deployment
-
-### Quick Install (Self-Extracting Bundle)
-
-To install or upgrade Aether on a host system:
-
-```bash
-sudo ./aether-installer.sh
-```
-
-The installer will:
-1. Detect system package managers (`apt`, `dnf`, `yum`) and install required packages (`podman`, `nftables`, `iproute2`, `nginx`, `certbot`, `openssl`, `logrotate`).
-2. Deploy binaries (`aether-daemon`, `aether-sandbox`, `aether-cli`, `aether-bundler`) to `/usr/local/lib/aether/`.
-3. Symlink `/usr/local/bin/aether` to the CLI binary.
-4. Initialize the 256-bit AES-GCM master encryption key in `/etc/aether/master.key`.
-5. Register and start the `aether-daemon.service` systemd service.
-
-### Building from Source
-
-Prerequisites: Rust 1.75+, `cargo-zigbuild` (for cross-compilation), Podman or Docker.
-
-```bash
-# Compile native binaries
-./dev/build-binaries.sh --native
-
-# Cross-compile Linux amd64 binaries
-./dev/build-binaries.sh --arch amd64
-
-# Package the self-extracting installer
-./dev/package-installer.sh
-```
-
-### Development Scripts (`dev/`)
-
-| Script | Purpose |
-| :--- | :--- |
-| `dev/build-binaries.sh` | Compiles binaries across crates for native or `--arch amd64`. |
-| `dev/package-installer.sh` | Packages compiled release binaries into `aether-installer.sh`. |
-| `dev/upload-and-install.sh` | Deploys `aether-installer.sh` to remote staging server via SSH. |
-| `dev/run-remote.sh "<cmd>"` | Runs arbitrary commands on the staging server. |
-| `dev/bump-version.sh` | Increments crate versions across the workspace in lockstep. |
-
----
-
-## Security Model
-
-Aether is designed for zero-trust sandbox execution:
-
-1. **Network Isolation**: Each instance operates inside an isolated network namespace (`aether_ns_<id>`) connected via a dedicated veth pair (`10.200.<id>.1/30`).
-2. **Strict Egress Filtering**: Outbound traffic is blocked by default. Only domain names matching the manifest's `allowedDomains` whitelist are resolved by the embedded DNS proxy and dynamically added to the `nftables` whitelist set.
-3. **Encrypted Secrets**: Environment variables and sensitive instance state are encrypted at rest using AES-256-GCM keyed against the host master key.
-4. **No Public Socket Exposure**: Container applications bind inside their network namespace; only Nginx terminates external TLS/HTTP traffic.
 
 ---
 

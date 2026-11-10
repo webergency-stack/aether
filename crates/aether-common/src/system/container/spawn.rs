@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use webergency_stack_core::service::System;
+use webergency_stack_core::obs::host::System;
 use crate::system::config::{get_instances_path, load_daemon_config};
 use crate::system::registry::{load_instance_registry, save_instance_registry};
 use crate::system::metrics::{get_process_list, is_process_alive};
@@ -17,11 +17,10 @@ fn tracked_pids_set() -> &'static std::sync::Mutex<std::collections::HashSet<u32
 }
 
 pub fn register_tracked_sandbox_pid(pid: u32) {
-    if pid > 0 {
-        if let Ok(mut set) = tracked_pids_set().lock() {
+    if pid > 0
+        && let Ok(mut set) = tracked_pids_set().lock() {
             set.insert(pid);
         }
-    }
 }
 
 pub fn unregister_tracked_sandbox_pid(pid: u32) {
@@ -86,25 +85,14 @@ pub fn extract_instance_suffix( command_line: &str, instance_id: &str ) -> Optio
         {
             Some( val )
         }
-        else if let Some( val ) = token.strip_prefix( "-n=" )
-        {
-            Some( val )
-        }
-        else
-        {
-            None
-        };
+        else { token.strip_prefix( "-n=" ) };
 
         if let Some( cname ) = container_val
-        {
-            if let Some(( parsed_id, parsed_sfx )) = extract_instance_id_from_container_name( cname )
-            {
-                if parsed_id == instance_id
+            && let Some(( parsed_id, parsed_sfx )) = extract_instance_id_from_container_name( cname )
+                && parsed_id == instance_id
                 {
                     return parsed_sfx;
                 }
-            }
-        }
     }
 
     // 2. Check aether-sandbox CLI arguments (--id <id> --suffix <suffix>)
@@ -160,15 +148,11 @@ pub fn matches_instance_process(command_line: &str, instance_id: &str, suffix: O
             Some(tokens[idx + 1])
         } else if let Some(val) = token.strip_prefix("--name=") {
             Some(val)
-        } else if let Some(val) = token.strip_prefix("-n=") {
-            Some(val)
-        } else {
-            None
-        };
+        } else { token.strip_prefix("-n=") };
 
-        if let Some(cname) = container_val {
-            if let Some((parsed_id, parsed_sfx)) = extract_instance_id_from_container_name(cname) {
-                if parsed_id == instance_id {
+        if let Some(cname) = container_val
+            && let Some((parsed_id, parsed_sfx)) = extract_instance_id_from_container_name(cname)
+                && parsed_id == instance_id {
                     let matches_sfx = match suffix {
                         None => true,
                         Some("main") => parsed_sfx.is_none() || parsed_sfx.as_deref().map(|s| s.parse::<usize>().is_ok()).unwrap_or(false),
@@ -179,8 +163,6 @@ pub fn matches_instance_process(command_line: &str, instance_id: &str, suffix: O
                         return true;
                     }
                 }
-            }
-        }
     }
 
     if !command_line.contains("aether-sandbox") && !command_line.contains("sandbox.js") && !command_line.contains("sandbox.ts") {
@@ -237,14 +219,13 @@ pub fn is_container_running(instance_id: &str) -> bool {
             .args(["inspect", "-f", "{{.State.Running}}", candidate])
             .output();
 
-        if let Ok(out) = output {
-            if out.status.success() {
+        if let Ok(out) = output
+            && out.status.success() {
                 let s = String::from_utf8_lossy(&out.stdout);
                 if s.trim() == "true" {
                     return true;
                 }
             }
-        }
     }
     false
 }
@@ -259,14 +240,66 @@ pub fn get_container_pid(instance_id: &str) -> Option<u32> {
             .args(["inspect", "-f", "{{.State.Pid}}", candidate])
             .output();
 
-        if let Ok(out) = output {
-            if out.status.success() {
+        if let Ok(out) = output
+            && out.status.success() {
                 let s = String::from_utf8_lossy(&out.stdout);
-                if let Ok(p) = s.trim().parse::<u32>() {
-                    if p > 0 {
+                if let Ok(p) = s.trim().parse::<u32>()
+                    && p > 0 {
                         return Some(p);
                     }
-                }
+            }
+    }
+    None
+}
+
+pub fn parse_inspect_exit_output(raw: &str) -> Option<crate::system::utils::CrashDiagnosis> {
+    let line = raw.lines().next()?.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let (code_str, oom_str) = line.split_once(':')?;
+    let exit_code = code_str.trim().parse::<i32>().ok()?;
+    let oom_killed = oom_str.trim().eq_ignore_ascii_case("true");
+    Some(crate::system::utils::diagnose_exit_code(exit_code, oom_killed))
+}
+
+pub fn inspect_container_exit_diagnosis(
+    container_name: &str,
+) -> Option<crate::system::utils::CrashDiagnosis> {
+    let trimmed = container_name.trim().trim_start_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let config = load_daemon_config();
+    let runtime = if config.runtime == "docker" { "docker" } else { "podman" };
+
+    let mut candidates = Vec::new();
+    if trimmed.starts_with("aether-") {
+        candidates.push(trimmed.to_string());
+    } else {
+        let clean_id = trimmed.strip_suffix("_next").unwrap_or(trimmed);
+        candidates.push(format!("aether-{}", clean_id));
+        candidates.push(format!("aether-{}_next", clean_id));
+        candidates.push(format!("aether-{}-0", clean_id));
+        candidates.push(format!("aether-{}_0", clean_id));
+    }
+
+    for candidate in &candidates {
+        let output = std::process::Command::new(runtime)
+            .args([
+                "inspect",
+                "--format",
+                "{{.State.ExitCode}}:{{.State.OOMKilled}}",
+                candidate,
+            ])
+            .output();
+
+        if let Ok(out) = output
+            && out.status.success()
+        {
+            let s = String::from_utf8_lossy(&out.stdout);
+            if let Some(diag) = parse_inspect_exit_output(&s) {
+                return Some(diag);
             }
         }
     }
@@ -315,7 +348,7 @@ pub fn spawn_pod_custom(
     let aether_log_path = log_path.with_file_name("aether.log");
 
     let out_file = match fs::OpenOptions::new()
-        .write( true )
+        
         .create( true )
         .append( true )
         .open( &aether_log_path ) 
@@ -409,8 +442,8 @@ pub fn start_pod( instance_id: &str, image: &str, command: &[String] ) -> bool
         if rep.count > 1 && rep.mode == "pod" {
             let mut assigned_ids = std::collections::HashSet::new();
             for ( other_id, other ) in &registry {
-                if other_id != instance_id {
-                    if let Some( ref other_sb ) = other.sandbox {
+                if other_id != instance_id
+                    && let Some( ref other_sb ) = other.sandbox {
                         assigned_ids.insert( other_sb.id );
                         if let Some( ref other_replicas ) = other_sb.replica_sandboxes {
                             for rid in other_replicas {
@@ -418,7 +451,6 @@ pub fn start_pod( instance_id: &str, image: &str, command: &[String] ) -> bool
                             }
                         }
                     }
-                }
             }
 
             let primary_id = sb_opt.map( |s| s.id ).unwrap_or( 1 );
@@ -456,10 +488,10 @@ pub fn start_pod( instance_id: &str, image: &str, command: &[String] ) -> bool
                 }
             }
 
-            if !hold_nginx {
-                if let Some( ref sb ) = sb_opt {
-                    if !sb.ports.is_empty() {
-                        if let Some( conf ) = generate_nginx_config(
+            if !hold_nginx
+                && let Some( sb ) = sb_opt
+                    && !sb.ports.is_empty()
+                        && let Some( conf ) = generate_nginx_config(
                             instance_id,
                             primary_id,
                             &sb.ports,
@@ -469,9 +501,6 @@ pub fn start_pod( instance_id: &str, image: &str, command: &[String] ) -> bool
                         ) {
                             setup_nginx_proxy( instance_id, &conf );
                         }
-                    }
-                }
-            }
 
             all_ok
         } else {
@@ -520,9 +549,20 @@ pub fn restart_pod_on_crash(
     restart_count: u32,
     backoff_secs: u64,
 ) -> bool {
+    let exit_diag = inspect_container_exit_diagnosis(instance_id);
     let ok = start_pod(instance_id, image, command);
     if ok {
-        log_aether_event(instance_id, &format!("Pod instance crash-restarted (restart #{}, failures: {}).", restart_count, consecutive_failures));
+        let diag_suffix = exit_diag
+            .as_ref()
+            .map(|d| format!(" [reason: {}]", d.summary))
+            .unwrap_or_default();
+        log_aether_event(
+            instance_id,
+            &format!(
+                "Pod instance crash-restarted (restart #{}, failures: {}){}.",
+                restart_count, consecutive_failures, diag_suffix
+            ),
+        );
         let mut registry = load_instance_registry();
         if let Some(entry) = registry.get_mut(instance_id) {
             let now_secs = std::time::SystemTime::now()
@@ -536,6 +576,10 @@ pub fn restart_pod_on_crash(
             entry.consecutive_failures = Some(consecutive_failures);
             entry.last_restart_secs = Some(now_secs);
             entry.backoff_until = Some(now_secs + backoff_secs);
+            if let Some(diag) = exit_diag {
+                entry.last_exit_code = Some(diag.exit_code);
+                entry.crash_diagnosis = Some(diag.summary);
+            }
             if entry.sandbox.as_ref().and_then(|s| s.health_check.as_ref()).is_some() {
                 entry.health_status = Some("STARTING".to_string());
             } else {
@@ -624,12 +668,11 @@ pub fn stop_pod( pid: u32, instance_id: &str ) -> bool
     let mut sb_id = 1;
     let mut replica_sbxs = None;
     let registry = load_instance_registry();
-    if let Some(entry) = registry.get(instance_id) {
-        if let Some(ref sb) = entry.sandbox {
+    if let Some(entry) = registry.get(instance_id)
+        && let Some(ref sb) = entry.sandbox {
             sb_id = sb.id;
             replica_sbxs = sb.replica_sandboxes.clone();
         }
-    }
 
     let stopped = if !instance_id.is_empty()
     {
@@ -669,7 +712,7 @@ pub fn stop_pod( pid: u32, instance_id: &str ) -> bool
                 let container_name = format!("aether-{}", eff_id);
                 let config = load_daemon_config();
                 let container_tool = if config.runtime == "docker" { "docker" } else { "podman" };
-                let _ = Command::new(container_tool).args(&["rm", "-f", &container_name]).status();
+                let _ = Command::new(container_tool).args(["rm", "-f", &container_name]).status();
                 let _ = crate::system::nftables::teardown_nftables_pod(&eff_id);
                 let _ = crate::system::netlink::teardown_sandbox_network(&eff_id, sb_id);
             }
@@ -801,7 +844,7 @@ pub fn log_aether_event(instance_id: &str, message: &str) {
     let timestamp = get_current_iso_time();
     let log_line = format!("[{}] {}\n", timestamp, message);
 
-    if let Ok(mut file) = fs::OpenOptions::new().write(true).create(true).append(true).open(&log_path) {
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&log_path) {
         use std::io::Write;
         let _ = file.write_all(log_line.as_bytes());
     }

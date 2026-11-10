@@ -1,5 +1,5 @@
 use std::process::Command;
-use webergency_stack_core::service::System;
+use webergency_stack_core::obs::host::System;
 use crate::system::config::load_daemon_config;
 use crate::system::registry::{load_instance_registry, save_instance_registry};
 use crate::system::metrics::{get_process_list, is_process_alive};
@@ -73,10 +73,42 @@ pub fn sync_nginx_upstream_health(instance_id: &str) {
     if sb.health_check.is_none() {
         return;
     }
+    let endpoints = probe_endpoints(sb);
     let health = entry.replica_health.clone().unwrap_or_default();
-    let results: Vec<(usize, bool)> = health.iter().filter_map(|(idx, status)| {
-        idx.parse::<usize>().ok().map(|index| (index, status == "HEALTHY"))
-    }).collect();
+    let mode = sb
+        .replicas
+        .as_ref()
+        .map(|r| r.mode.clone())
+        .unwrap_or_else(|| "pod".to_string());
+    let replica_infos: Vec<crate::system::daemon_ext::ReplicaInfo> = endpoints
+        .iter()
+        .enumerate()
+        .map(|(idx, (ip, port))| crate::system::daemon_ext::ReplicaInfo {
+            index: idx,
+            mode: mode.clone(),
+            slot: Some(sb.id),
+            ip: ip.clone(),
+            port: *port,
+            container_name: format!("aether-{}-{}", instance_id, idx),
+            status: "RUNNING".to_string(),
+            pid: None,
+            cpu: 0.0,
+            rss: 0,
+            health_status: health.get(&idx.to_string()).cloned(),
+        })
+        .collect();
+    let ready_ports = crate::system::daemon_ext::select_ready_replica_ports(&replica_infos);
+    let results: Vec<(usize, bool)> = endpoints
+        .iter()
+        .enumerate()
+        .map(|(idx, (_, port))| {
+            let is_ready = health
+                .get(&idx.to_string())
+                .map(|status| status == "HEALTHY")
+                .unwrap_or_else(|| ready_ports.contains(port));
+            (idx, is_ready)
+        })
+        .collect();
     let down = down_indexes_from_probe(&results);
     write_nginx_for_entry(instance_id, sb, &down);
 }
@@ -98,7 +130,7 @@ pub fn publish_nginx_after_health_gate(instance_id: &str) {
         results.clear();
         for (idx, (ip, port)) in endpoints.iter().enumerate() {
             let url = format!("http://{}:{}{}", ip, port, hc.path);
-            let ok = webergency_stack_core::http::HttpClient::new()
+            let ok = webergency_stack_core::net::http::HttpClient::new()
                 .timeout(timeout)
                 .get(&url)
                 .map(|resp| resp.status() == hc.expected_status)
@@ -142,7 +174,7 @@ pub fn publish_nginx_after_health_gate(instance_id: &str) {
 pub fn rollout_pod_blue_green(
     instance_id: &str,
     image_name: &str,
-    progress: Option<&(dyn Fn(&str, &str, Option<u8>) + Send + Sync)>,
+    progress: Option<crate::system::container::lifecycle::ProgressCallback<'_>>,
 ) -> Result<(), String>
 {
     let report = |stage: &str, msg: &str, pct: Option<u8>| {
@@ -184,8 +216,8 @@ pub fn rollout_pod_blue_green(
     // Allocate a new unique sandbox ID for candidate Green pod (avoiding old_sandbox_id and all other instances)
     let mut assigned_ids = std::collections::HashSet::new();
     for ( other_id, other ) in &registry_cur {
-        if other_id != instance_id {
-            if let Some( ref other_sb ) = other.sandbox {
+        if other_id != instance_id
+            && let Some( ref other_sb ) = other.sandbox {
                 assigned_ids.insert( other_sb.id );
                 if let Some( ref other_replicas ) = other_sb.replica_sandboxes {
                     for rid in other_replicas {
@@ -193,7 +225,6 @@ pub fn rollout_pod_blue_green(
                     }
                 }
             }
-        }
     }
     assigned_ids.insert( old_sandbox_id );
     if let Some( ref old_replicas ) = sb.replica_sandboxes {
@@ -325,13 +356,12 @@ pub fn rollout_pod_blue_green(
         std::thread::sleep( std::time::Duration::from_millis( 500 ));
 
         // Verify candidate process is still alive
-        if let Some( cpid ) = cand_pid {
-            if !is_process_alive( cpid ) {
+        if let Some( cpid ) = cand_pid
+            && !is_process_alive( cpid ) {
                 report( "Failed", "[Blue-Green] Candidate pod exited prematurely during boot.", None );
                 healthy = false;
                 break;
             }
-        }
 
         if let Some( ref hc ) = health_check_config {
             let mut all_ok = true;
@@ -339,7 +369,7 @@ pub fn rollout_pod_blue_green(
                 let url = format!( "http://{}:{}{}", cand_ip, cand_port, hc.path );
                 let timeout_dur = std::time::Duration::from_secs( std::cmp::max( hc.timeout_seconds, 1 ) as u64 );
 
-                let res = webergency_stack_core::http::HttpClient::new()
+                let res = webergency_stack_core::net::http::HttpClient::new()
                     .timeout( timeout_dur )
                     .get( &url );
                 match res {
@@ -402,8 +432,8 @@ pub fn rollout_pod_blue_green(
         let ports = sb.ports.clone();
         let ingress = sb.ingress.as_ref();
         let replicas = sb.replicas.as_ref();
-        if !ports.is_empty() {
-            if let Some( nginx_config ) = generate_nginx_config(
+        if !ports.is_empty()
+            && let Some( nginx_config ) = generate_nginx_config(
                 instance_id,
                 candidate_sandbox_id,
                 &ports,
@@ -418,7 +448,6 @@ pub fn rollout_pod_blue_green(
                     log_aether_event( instance_id, "Warning: Nginx reload failed during blue-green cutover." );
                 }
             }
-        }
 
         // 3. Graceful Draining: wait drain_timeout_seconds before stopping old Blue container
         let drain_secs = sb.ingress.as_ref().and_then( |i| i.drain_timeout_seconds ).unwrap_or( 5 );
@@ -497,11 +526,10 @@ pub fn rollout_pod_blue_green(
             instance_id.to_string()
         };
 
-        if let Some(cpid) = cand_pid {
-            if is_process_alive(cpid) {
+        if let Some(cpid) = cand_pid
+            && is_process_alive(cpid) {
                 let _ = Command::new("kill").arg("-9").arg(cpid.to_string()).status();
             }
-        }
 
         let mut rm_names = vec![format!("aether-{}", cand_effective_id)];
         for w in 0..32 {

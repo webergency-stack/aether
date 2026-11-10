@@ -1,94 +1,117 @@
-use crate::terminal::{TerminalManager, TouchRegion, ClickAction};
-use crate::terminal::utils::StringExt;
+use crate::terminal::table;
+use crate::terminal::{ClickAction, TerminalManager};
+use webergency_stack_core::cli::tui::{
+    DataTableRow, DataTableSpec, InteractiveHeader, InteractiveLine, PaginatorStyle, UiNode,
+    update_scroll_offset,
+};
 
-pub fn draw_left_pane(
+pub fn build_left_header(left_width: usize) -> InteractiveHeader<ClickAction> {
+    let cols = table::certificates_columns();
+    let layout = table::compute_layout(&cols, left_width.saturating_sub(1));
+    InteractiveHeader::plain(format!(" {}", layout.build_header(&cols)))
+}
+
+pub fn build_left_pane(
     mgr: &mut TerminalManager,
     left_width: usize,
     view_height: usize,
-    regions: &mut Vec<TouchRegion>,
-    header_y: usize,
-) -> Vec<String> {
-    crate::terminal::utils::calculate_scroll_offset(
+) -> UiNode<ClickAction> {
+    update_scroll_offset(
         mgr.selected_certificate_index,
         &mut mgr.scroll_certificate_offset,
         view_height,
         mgr.certificates.len(),
     );
     let scroll_offset = mgr.scroll_certificate_offset;
+    let total_items = mgr.certificates.len();
 
-    let name_width = left_width.saturating_sub(25).max(15);
-    let exp_width = 24;
+    let cols = table::certificates_columns();
+    let layout = table::compute_layout(&cols, left_width.saturating_sub(1));
 
-    let mut lines = Vec::new();
+    let mut rows = Vec::with_capacity(view_height);
     for i in 0..view_height {
         let idx = scroll_offset + i;
-        let line = if let Some(indicator) = mgr.check_paginator(i, scroll_offset, view_height, mgr.certificates.len(), left_width) {
-            indicator
-        } else if idx < mgr.certificates.len() {
-            regions.push(TouchRegion {
-                bounds_x: 0..left_width,
-                bounds_y: (header_y + 1 + i)..(header_y + 2 + i),
-                z_index: 0,
-                action: ClickAction::SelectCertificateRow(idx),
-            });
+        if idx < total_items {
             let cert = &mgr.certificates[idx];
             let is_selected = idx == mgr.selected_certificate_index;
 
+            let name_width = layout.width(0).max(2);
+            let exp_width = layout.width(1).max(1);
             let prefix = if is_selected { "·" } else { " " };
             let display_name = format!("{}{}", prefix, cert.name);
-            let name_val = display_name.chars().take(name_width).collect::<String>().pad_end(name_width);
-            let exp_val = cert.expiration.chars().take(exp_width).collect::<String>().pad_start(exp_width);
-            
-            let display_line = format!("{} {}", name_val, exp_val);
-            mgr.finalize_row_line(is_selected, &display_line, left_width)
-        } else {
-            " ".repeat(left_width)
-        };
-        lines.push(line);
+            let name_val: String = display_name.chars().take(name_width).collect();
+            let exp_val: String = cert.expiration.chars().take(exp_width).collect();
+
+            let values = vec![name_val, exp_val];
+            let display_line = layout.build_row(&cols, &values);
+            let line = mgr.finalize_row_line(is_selected, &display_line, left_width);
+            rows.push(DataTableRow::new(
+                line,
+                Some(ClickAction::SelectCertificateRow(idx)),
+            ));
+        }
     }
-    lines
+
+    UiNode::DataTable(DataTableSpec {
+        rows,
+        scroll_offset,
+        total_items,
+        paginator_style: PaginatorStyle::MoreAboveBelow,
+        empty_lines: Vec::new(),
+        z_index: 0,
+    })
 }
 
-pub fn draw_right_pane(
+pub fn build_right_pane(
     mgr: &mut TerminalManager,
-    right_width: usize,
-    view_height: usize,
-    _regions: &mut Vec<TouchRegion>,
-    _header_y: usize,
-) -> Vec<String> {
+    _right_width: usize,
+    _view_height: usize,
+) -> UiNode<ClickAction> {
     let mut lines = Vec::new();
 
     if let Some(cert) = mgr.certificates.get(mgr.selected_certificate_index) {
-        lines.push(format!(" \x1b[1;36mCERTIFICATE INFORMATION\x1b[0m"));
-        lines.push(String::new());
-        lines.push(format!("   \x1b[1mCertificate Name:\x1b[0m   {}", cert.name));
-        lines.push(format!("   \x1b[1mExpiration Date:\x1b[0m    {}", cert.expiration));
-        lines.push(String::new());
-        lines.push(format!(" \x1b[1;33mCOVERED DOMAINS\x1b[0m"));
-        lines.push(String::new());
+        lines.push(InteractiveLine::plain(
+            " \x1b[1;36mCERTIFICATE INFORMATION\x1b[0m",
+        ));
+        lines.push(InteractiveLine::plain(String::new()));
+        lines.push(InteractiveLine::plain(format!(
+            "   \x1b[1mCertificate Name:\x1b[0m   {}",
+            cert.name
+        )));
+        lines.push(InteractiveLine::plain(format!(
+            "   \x1b[1mExpiration Date:\x1b[0m    {}",
+            cert.expiration
+        )));
+        lines.push(InteractiveLine::plain(String::new()));
+        lines.push(InteractiveLine::plain(
+            " \x1b[1;33mCOVERED DOMAINS\x1b[0m",
+        ));
+        lines.push(InteractiveLine::plain(String::new()));
 
         for domain in &cert.domains {
-            lines.push(format!("   • {}", domain));
+            lines.push(InteractiveLine::plain(format!("   • {}", domain)));
         }
 
-        lines.push(String::new());
-        lines.push(format!(" \x1b[1;35mAVAILABLE ACTIONS\x1b[0m"));
-        lines.push(String::new());
-        lines.push(format!("   \x1b[1m[x] Clear/Delete Certificate\x1b[0m"));
-        lines.push(format!("       Removes this certificate from LetsEncrypt storage using certbot."));
-        lines.push(format!("       Any enabled instances using these domains will prevent this."));
+        lines.push(InteractiveLine::plain(String::new()));
+        lines.push(InteractiveLine::plain(
+            " \x1b[1;35mAVAILABLE ACTIONS\x1b[0m",
+        ));
+        lines.push(InteractiveLine::plain(String::new()));
+        lines.push(
+            InteractiveLine::plain("   \x1b[1m[x] Clear/Delete Certificate\x1b[0m")
+                .with_span(3..31, 0, ClickAction::TriggerKey('x')),
+        );
+        lines.push(InteractiveLine::plain(
+            "       Removes this certificate from LetsEncrypt storage using certbot.",
+        ));
+        lines.push(InteractiveLine::plain(
+            "       Any enabled instances using these domains will prevent this.",
+        ));
     } else {
-        lines.push(format!(" \x1b[1;90mNo certificate selected\x1b[0m"));
+        lines.push(InteractiveLine::plain(
+            " \x1b[1;90mNo certificate selected\x1b[0m",
+        ));
     }
 
-    let mut output = Vec::new();
-    for i in 0..view_height {
-        let line = if i < lines.len() {
-            mgr.truncate_ansi(&lines[i], right_width).pad_end(right_width)
-        } else {
-            " ".repeat(right_width)
-        };
-        output.push(line);
-    }
-    output
+    UiNode::InteractiveLines(lines)
 }

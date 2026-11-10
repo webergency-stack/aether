@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::collections::HashMap;
-use webergency_stack_core::config::{ConfigValue, ToJson, FromJson};
+use webergency_stack_core::codec::{ConfigValue, ToJson, FromJson};
 use webergency_stack_core::storage::s3::S3Client;
 
 #[derive(Debug, Clone, Default)]
@@ -31,7 +31,7 @@ impl ToJson for PackageJson {
 }
 
 impl FromJson for PackageJson {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             name: val.get_as_opt("name")?,
             version: val.get_as_opt("version")?,
@@ -61,7 +61,7 @@ impl ToJson for VpnConfig {
 }
 
 impl FromJson for VpnConfig {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         let allowed_ips = val.get_as_opt("allowedIPs")?.or_else(|| val.get_as_opt("allowedIps").ok().flatten());
         Ok(Self {
             interface: val.get_as_opt("interface")?,
@@ -88,7 +88,7 @@ impl ToJson for VpnSandboxConfig {
 }
 
 impl FromJson for VpnSandboxConfig {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             interface: val.get_as("interface")?,
             allowed_ips: val.get_as_or("allowedIPs", val.get_as_or("allowed_ips", Vec::new())),
@@ -131,7 +131,7 @@ impl ToJson for ContainerConfig {
 }
 
 impl FromJson for ContainerConfig {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         let allowed_ips = val.get_as_opt("allowedIPs")?.or_else(|| val.get_as_opt("allowedIps").ok().flatten());
         let allowed_domains = val.get_as_opt("allowedDomains")?.or_else(|| val.get_as_opt("allowed_domains").ok().flatten());
         let web_build_dir = val.get_as_opt("webBuildDir")?.or_else(|| val.get_as_opt("web_build_dir").ok().flatten());
@@ -231,7 +231,7 @@ struct NpmRegistryConfig
 }
 
 impl FromJson for NpmRegistryConfig {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             url: val.get_as("url")?,
             token: val.get_as_opt("token")?,
@@ -247,7 +247,7 @@ struct NpmConfig
 }
 
 impl FromJson for NpmConfig {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             registries: val.get_as_opt("registries")?,
             organizations: val.get_as_opt("organizations")?,
@@ -266,7 +266,7 @@ struct S3Config
 }
 
 impl FromJson for S3Config {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             endpoint: val.get_as("endpoint")?,
             bucket: val.get_as("bucket")?,
@@ -288,7 +288,7 @@ struct SftpConfig
 }
 
 impl FromJson for SftpConfig {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             host: val.get_as("host")?,
             port: val.get_as_opt("port")?,
@@ -308,7 +308,7 @@ struct HttpConfig
 }
 
 impl FromJson for HttpConfig {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             url: val.get_as("url")?,
             method: val.get_as_opt("method")?,
@@ -326,13 +326,13 @@ enum StorageTarget
 }
 
 impl FromJson for StorageTarget {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         let t = val.get_as_or("type", String::new()).to_lowercase();
         match t.as_str() {
             "s3" => S3Config::from_json(val).map(StorageTarget::S3),
             "sftp" => SftpConfig::from_json(val).map(StorageTarget::Sftp),
             "http" => HttpConfig::from_json(val).map(StorageTarget::Http),
-            other => Err(format!("Unknown storage target type: {}", other)),
+            other => Err(format!("Unknown storage target type: {}", other).into()),
         }
     }
 }
@@ -345,7 +345,7 @@ struct AetherConfig
 }
 
 impl FromJson for AetherConfig {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             npm: val.get_as_opt("npm")?,
             storage: val.get_as_opt("storage")?,
@@ -353,28 +353,95 @@ impl FromJson for AetherConfig {
     }
 }
 
+fn build_cli_app() -> webergency_stack_core::cli::CliApp
+{
+    use webergency_stack_core::cli::{ArgSpec, CliApp, CommandSpec, FlagSpec};
+
+    CliApp::new(
+        "aether-bundler",
+        "Aether Bundler",
+        env!( "CARGO_PKG_VERSION" ),
+        "Package Aether Pod Applications & Build Container Images",
+    )
+    .with_global_flag( FlagSpec::value(
+        None,
+        "name",
+        "name",
+        "Name of the pod instance folder and config (mandatory)",
+    ) )
+    .with_global_flag( FlagSpec::value(
+        None,
+        "id",
+        "id",
+        "Explicit instance ID (auto-generated if omitted)",
+    ) )
+    .with_global_flag( FlagSpec::value(
+        None,
+        "instances-path",
+        "path",
+        "Override the default destination folder for the instance",
+    ) )
+    .with_global_flag( FlagSpec::value(
+        None,
+        "image-name",
+        "name",
+        "Override the tag of the built container image",
+    ) )
+    .with_global_flag( FlagSpec::value(
+        None,
+        "upload",
+        "target",
+        "Upload the bundled pod package to the specified storage target",
+    ) )
+    .with_global_flag( FlagSpec::boolean(
+        None,
+        "overwrite",
+        "Overwrite existing Dockerfile if it exists (never overwrites aether.docker)",
+    ) )
+    .with_global_flag( FlagSpec::boolean(
+        None,
+        "export-image",
+        "Export and include the container image tarball in the upload bundle",
+    ) )
+    .with_global_flag( FlagSpec::boolean(
+        None,
+        "no-build",
+        "Skip compiling the container image locally",
+    ) )
+    .with_global_flag( FlagSpec::boolean(
+        None,
+        "keep-tmp",
+        "Keep temporary build directory on exit (for debugging remote sources)",
+    ) )
+    .with_command(
+        CommandSpec::new(
+            "bundle",
+            "Bundle a project directory, git URL, archive, or npm package into an Aether instance",
+        )
+        .with_category( "Packaging" )
+        .with_description(
+            "Reads aether.yaml / package.json container config, auto-detects the JavaScript runtime (Node.js, Bun, or Deno), generates or uses aether.docker / Dockerfile, builds the container image, and writes the instance config.",
+        )
+        .with_arg( ArgSpec::optional(
+            "source",
+            "Project directory, git URL, archive URL, or npm package spec (defaults to '.')",
+        ) )
+        .with_example( "aether-bundler . --name my-service" )
+        .with_example( "aether-bundler @scope/pkg@1.2.0 --name my-service --instances-path /var/lib/aether/instances" ),
+    )
+    .with_command(
+        CommandSpec::new(
+            "completions",
+            "Generate shell completion script (bash, zsh, fish)",
+        )
+        .with_category( "Utilities" )
+        .with_arg( ArgSpec::required( "shell", "Target shell (bash, zsh, fish)" ) ),
+    )
+}
+
 fn show_help()
 {
-    println!(
-        "\x1b[1m\x1b[36mAether Bundler - Package Aether Pod Applications (Rust Version)\x1b[0m\n\n\
-        Usage:\n  \
-          aether-bundler [project-dir/source-url/npm-package] [options]\n\n\
-        Options:\n  \
-          -h, --help        Show this help message\n  \
-          --overwrite       Overwrite existing Dockerfile if it exists (never overwrites aether.docker)\n  \
-          --keep-tmp        Keep temporary build directory on exit (for debugging remote sources)\n  \
-          --upload <target> Upload the bundled pod package to the specified storage target\n  \
-          --instances-path <path> Override the default destination folder for the instance\n  \
-          --instance-name <name>  Override the default name of the instance folder and config\n  \
-          --image-name <name>     Override the tag of the built container image\n  \
-          --export-image    Export and include the container image tarball in the upload bundle\n  \
-          --no-build        Skip compiling the container image locally (useful for packaging/uploading configs only)\n\n\
-        Description:\n  \
-          Reads aether.yaml / package.json container config, auto-detects the JavaScript\n  \
-          runtime (Node.js, Bun, or Deno), and builds a container image. Prefers a custom\n  \
-          aether.docker in the package folder when present; otherwise uses or generates\n  \
-          a standard Dockerfile, then compiles the image and optionally uploads it.\n"
-    );
+    print!( "{}", build_cli_app().render_general_help() );
 }
 
 /// Prefer package-authored `aether.docker`, then `Dockerfile`.
@@ -404,12 +471,10 @@ fn find_package_json_dir( root: &Path ) -> Option<PathBuf>
             let path = entry.path();
 
             if path.is_dir()
-            {
-                if path.join( "aether.yaml" ).exists() || path.join( "aether.yml" ).exists() || path.join( "package.json" ).exists()
+                && (path.join( "aether.yaml" ).exists() || path.join( "aether.yml" ).exists() || path.join( "package.json" ).exists())
                 {
                     return Some( path );
                 }
-            }
         }
     }
 
@@ -438,15 +503,11 @@ fn load_aether_config() -> Option<AetherConfig>
 {
     let system_path = PathBuf::from( "/etc/aether/aether.yml" );
     if( system_path.exists() )
-    {
-        if let Ok( content ) = fs::read_to_string( &system_path )
-        {
-            if let Ok( config ) = aether_common::system::yaml::from_yaml_str( &content )
+        && let Ok( content ) = fs::read_to_string( &system_path )
+            && let Ok( config ) = aether_common::system::yaml::from_yaml_str( &content )
             {
                 return Some( config );
             }
-        }
-    }
 
     if let Ok( current ) = env::current_dir()
     {
@@ -457,15 +518,11 @@ fn load_aether_config() -> Option<AetherConfig>
             let config_path = path.join( ".aether" );
 
             if( config_path.exists() )
-            {
-                if let Ok( content ) = fs::read_to_string( &config_path )
-                {
-                    if let Ok( config ) = aether_common::system::yaml::from_yaml_str( &content )
+                && let Ok( content ) = fs::read_to_string( &config_path )
+                    && let Ok( config ) = aether_common::system::yaml::from_yaml_str( &content )
                     {
                         return Some( config );
                     }
-                }
-            }
 
             if( !path.pop() )
             {
@@ -479,15 +536,11 @@ fn load_aether_config() -> Option<AetherConfig>
         let path = PathBuf::from( home ).join( ".aether" );
 
         if( path.exists() )
-        {
-            if let Ok( content ) = fs::read_to_string( &path )
-            {
-                if let Ok( config ) = aether_common::system::yaml::from_yaml_str( &content )
+            && let Ok( content ) = fs::read_to_string( &path )
+                && let Ok( config ) = aether_common::system::yaml::from_yaml_str( &content )
                 {
                     return Some( config );
                 }
-            }
-        }
     }
 
     None
@@ -526,120 +579,60 @@ fn generate_npmrc_content( scope: &str, reg: &NpmRegistryConfig ) -> String
 
 fn run_bundler( args: &[String], temp_dir_to_clean: &mut Option<PathBuf> ) -> Result<(), String>
 {
-    let overwrite = args.iter().any( |a| a == "--overwrite" );
-    let export_image = args.iter().any( |a| a == "--export-image" );
-    let no_build = args.iter().any( |a| a == "--no-build" );
-    
-    let mut upload_target = None;
-    let mut instances_path_override = None;
+    let parsed = webergency_stack_core::cli::CliArgs::parse_from_index(
+        args,
+        1,
+        &["overwrite", "export-image", "no-build", "keep-tmp"],
+    );
 
-    if let Some( idx ) = args.iter().position( |a| a == "--upload" )
+    let overwrite = parsed.has_flag( "overwrite" );
+    let export_image = parsed.has_flag( "export-image" );
+    let no_build = parsed.has_flag( "no-build" );
+
+    if parsed.has_flag( "upload" ) && parsed.flag( "upload" ).is_none()
     {
-        if( idx + 1 < args.len() )
-        {
-            upload_target = Some( args[idx + 1].clone() );
-        }
-        else
-        {
-            return Err( "Missing value for --upload flag".to_string() );
-        }
+        return Err( "Missing value for --upload flag".to_string() );
     }
+    let upload_target = parsed.flag( "upload" ).map( |s| s.to_string() );
 
-    if let Some( idx ) = args.iter().position( |a| a == "--instances-path" )
+    if parsed.has_flag( "instances-path" ) && parsed.flag( "instances-path" ).is_none()
     {
-        if( idx + 1 < args.len() )
-        {
-            instances_path_override = Some( PathBuf::from( &args[idx + 1] ) );
-        }
-        else
-        {
-            return Err( "Missing value for --instances-path flag".to_string() );
-        }
+        return Err( "Missing value for --instances-path flag".to_string() );
     }
+    let instances_path_override = parsed.flag( "instances-path" ).map( PathBuf::from );
 
-    let mut name_override = None;
-    let mut id_override = None;
-    let mut image_name_override = None;
-
-    if let Some( idx ) = args.iter().position( |a| a == "--name" )
+    if parsed.has_flag( "name" ) && parsed.flag( "name" ).is_none()
     {
-        if( idx + 1 < args.len() )
-        {
-            name_override = Some( args[idx + 1].clone() );
-        }
-        else
-        {
-            return Err( "Missing value for --name flag".to_string() );
-        }
+        return Err( "Missing value for --name flag".to_string() );
     }
+    let name_override = parsed
+        .flag( "name" )
+        .or_else( || parsed.flag( "instance-name" ) )
+        .map( |s| s.to_string() );
 
-    if name_override.is_none() {
+    if name_override.is_none()
+    {
         return Err( "Error: --name is a mandatory argument. Please specify a name for this pod instance.".to_string() );
     }
 
-    if let Some( idx ) = args.iter().position( |a| a == "--id" )
+    if parsed.has_flag( "id" ) && parsed.flag( "id" ).is_none()
     {
-        if( idx + 1 < args.len() )
-        {
-            id_override = Some( args[idx + 1].clone() );
-        }
-        else
-        {
-            return Err( "Missing value for --id flag".to_string() );
-        }
+        return Err( "Missing value for --id flag".to_string() );
     }
+    let id_override = parsed.flag( "id" ).map( |s| s.to_string() );
 
-    if let Some( idx ) = args.iter().position( |a| a == "--image-name" )
+    if parsed.has_flag( "image-name" ) && parsed.flag( "image-name" ).is_none()
     {
-        if( idx + 1 < args.len() )
-        {
-            image_name_override = Some( args[idx + 1].clone() );
-        }
-        else
-        {
-            return Err( "Missing value for --image-name flag".to_string() );
-        }
+        return Err( "Missing value for --image-name flag".to_string() );
     }
+    let image_name_override = parsed.flag( "image-name" ).map( |s| s.to_string() );
 
     let aether_config = load_aether_config();
 
-    let mut filtered_args = Vec::new();
-    let mut skip_next = false;
-
-    for ( i, arg ) in args.iter().enumerate()
-    {
-        if( skip_next )
-        {
-            skip_next = false;
-
-            continue;
-        }
-
-        if( arg == "--upload" || arg == "--instances-path" || arg == "--id" || arg == "--name" || arg == "--image-name" )
-        {
-            skip_next = true;
-
-            continue;
-        }
-
-        if( arg == "--overwrite" || arg == "--keep-tmp" || arg == "--export-image" || arg == "--no-build" || arg == "-h" || arg == "--help" )
-        {
-            continue;
-        }
-
-        if( i > 0 && !arg.starts_with( '-' ))
-        {
-            filtered_args.push( arg );
-        }
-    }
-
-    let source = if( !filtered_args.is_empty() )
-    {
-        filtered_args[0].as_str()
-    }
-    else
-    {
-        "."
+    let source = match parsed.positional( 0 ) {
+        Some( "bundle" ) => parsed.positional( 1 ).unwrap_or( "." ),
+        Some( s ) => s,
+        None => ".",
     };
 
     let target_dir;
@@ -744,18 +737,14 @@ fn run_bundler( args: &[String], temp_dir_to_clean: &mut Option<PathBuf> ) -> Re
             let mut npm_scope = "default".to_string();
 
             if let Some( ref config ) = aether_config
-            {
-                if let Some( ref npm_config ) = config.npm
-                {
-                    if let (Some(registries), Some(orgs)) = (&npm_config.registries, &npm_config.organizations)
+                && let Some( ref npm_config ) = config.npm
+                    && let (Some(registries), Some(orgs)) = (&npm_config.registries, &npm_config.organizations)
                     {
                         if( source.starts_with( '@' ))
-                        {
-                            if let Some( slash ) = source.find( '/' )
+                            && let Some( slash ) = source.find( '/' )
                             {
                                 npm_scope = source[..slash].to_string();
                             }
-                        }
 
                         let lookup_key = npm_scope.strip_prefix('@').unwrap_or( &npm_scope );
                         let registry_name = orgs.get( lookup_key ).or_else( || orgs.get( "default" ));
@@ -764,8 +753,6 @@ fn run_bundler( args: &[String], temp_dir_to_clean: &mut Option<PathBuf> ) -> Re
                             npm_target_registry = registries.get( reg_name ).cloned();
                         }
                     }
-                }
-            }
 
             if let Some( ref reg ) = npm_target_registry
             {
@@ -858,7 +845,7 @@ fn run_bundler( args: &[String], temp_dir_to_clean: &mut Option<PathBuf> ) -> Re
         let cfg = parse_container_config_from_manifest( &parsed, &ypath.display().to_string() )?;
 
         let pkg = if pkg_path.exists() {
-            fs::read_to_string(&pkg_path).ok().and_then(|c| webergency_stack_core::config::json::from_str::<PackageJson>(&c).ok())
+            fs::read_to_string(&pkg_path).ok().and_then(|c| webergency_stack_core::codec::json::from_str::<PackageJson>(&c).ok())
         } else {
             None
         };
@@ -867,7 +854,7 @@ fn run_bundler( args: &[String], temp_dir_to_clean: &mut Option<PathBuf> ) -> Re
     } else if pkg_path.exists() {
         println!( "\x1b[34mReading configuration from: {}...\x1b[0m", pkg_path.display() );
         let content = fs::read_to_string( &pkg_path ).map_err( |e| format!( "Error reading package.json: {}", e ) )?;
-        let pkg: PackageJson = webergency_stack_core::config::json::from_str( &content ).map_err( |e| format!( "Error parsing package.json: {}", e ) )?;
+        let pkg: PackageJson = webergency_stack_core::codec::json::from_str( &content ).map_err( |e| format!( "Error parsing package.json: {}", e ) )?;
         let dir_name = target_dir.file_name().map( |n| n.to_string_lossy().to_string() ).unwrap_or_else( || "unknown".to_string() );
         let name = pkg.name.clone().unwrap_or(dir_name);
         let version = pkg.version.clone().unwrap_or_else(|| "1.0.0".to_string());
@@ -877,9 +864,14 @@ fn run_bundler( args: &[String], temp_dir_to_clean: &mut Option<PathBuf> ) -> Re
         return Err( format!( "Neither aether.yaml nor package.json found in \"{}\"", target_dir.display() ));
     };
 
-    let mut runtime = container_cfg.as_ref().and_then( |c| c.runtime.clone() );
+    let runtime = container_cfg.as_ref().and_then( |c| c.runtime.clone() );
 
-    if( runtime.is_none() )
+    let runtime_str = if let Some( rt ) = runtime
+    {
+        println!( "\x1b[33mRuntime specified:\x1b[0m {}", rt.to_uppercase() );
+        rt
+    }
+    else
     {
         let detected = if( target_dir.join( "bun.lockb" ).exists() || target_dir.join( "bun.lock" ).exists() )
         {
@@ -895,14 +887,8 @@ fn run_bundler( args: &[String], temp_dir_to_clean: &mut Option<PathBuf> ) -> Re
         };
 
         println!( "\x1b[33mAuto-detected runtime:\x1b[0m {}", detected.to_uppercase() );
-        runtime = Some( detected );
-    }
-    else
-    {
-        println!( "\x1b[33mRuntime specified:\x1b[0m {}", runtime.as_ref().unwrap().to_uppercase() );
-    }
-
-    let runtime_str = runtime.unwrap();
+        detected
+    };
     let main_file = pkg_opt.as_ref().and_then( |p| p.main.clone() ).unwrap_or_else( || "index.js".to_string() );
 
     let pkg_name = project_name.clone();
@@ -974,7 +960,7 @@ fn run_bundler( args: &[String], temp_dir_to_clean: &mut Option<PathBuf> ) -> Re
     let mut instance_name = name_override.unwrap_or_else( || project_name.clone() );
     instance_name = instance_name.replace("/", "-");
 
-    let instance_id = id_override.unwrap_or_else( || aether_common::system::generate_instance_id() );
+    let instance_id = id_override.unwrap_or_else( aether_common::system::generate_instance_id );
     aether_common::system::validate_safe_identifier( &instance_id )?;
 
     let instances_dir = if let Some(ref path) = instances_path_override {
@@ -1098,7 +1084,7 @@ fn run_bundler( args: &[String], temp_dir_to_clean: &mut Option<PathBuf> ) -> Re
 
     let mut registry: ConfigValue = if registry_path.exists() {
         match fs::read_to_string(&registry_path) {
-            Ok(content) => webergency_stack_core::config::json::from_str(&content).unwrap_or_else(|_| webergency_stack_core::json!({})),
+            Ok(content) => webergency_stack_core::codec::json::from_str(&content).unwrap_or_else(|_| webergency_stack_core::json!({})),
             Err(_) => webergency_stack_core::json!({}),
         }
     } else {
@@ -1135,15 +1121,15 @@ fn run_bundler( args: &[String], temp_dir_to_clean: &mut Option<PathBuf> ) -> Re
             "version": "latest",
             "enabled": true,
             "events": {
-                "created": webergency_stack_core::time::UtcDateTime::now().to_rfc3339(),
-                "updated": webergency_stack_core::time::UtcDateTime::now().to_rfc3339(),
+                "created": webergency_stack_core::rt::time::UtcDateTime::now().to_rfc3339(),
+                "updated": webergency_stack_core::rt::time::UtcDateTime::now().to_rfc3339(),
             },
             "sandbox": sandbox_json,
         });
         registry.as_object_mut().unwrap().insert(instance_id.clone(), new_entry);
     }
 
-    let registry_content = webergency_stack_core::config::json::to_string_pretty(&registry);
+    let registry_content = webergency_stack_core::codec::json::to_string_pretty(&registry);
     let _ = fs::write(&registry_path, registry_content);
 
     println!( "\x1b[34mBuilding container image: {}...\x1b[0m", image );
@@ -1428,10 +1414,29 @@ fn main()
         return;
     }
 
-    if( args.iter().any( |a| a == "-h" || a == "--help" ))
+    if( args.iter().any( |a| a == "-h" || a == "--help" ) || args.get( 1 ).map( |s| s.as_str() ) == Some( "help" ))
     {
+        let app = build_cli_app();
+        if let Some( cmd ) = args.get( 2 ).filter( |_| args.get( 1 ).map( |s| s.as_str() ) == Some( "help" ) )
+            && let Some( sub_help ) = app.render_subcommand_help( cmd )
+        {
+            print!( "{}", sub_help );
+            return;
+        }
         show_help();
 
+        return;
+    }
+
+    if args.get( 1 ).map( |s| s.as_str() ) == Some( "completions" )
+    {
+        let app = build_cli_app();
+        let parsed = app.parse_args( args.iter().skip( 1 ) );
+        if let Err( e ) = app.try_handle_standard_command( &parsed )
+        {
+            eprintln!( "Error: {}", e );
+            std::process::exit( 1 );
+        }
         return;
     }
 
@@ -1461,13 +1466,11 @@ fn main()
     }
 
     if( !keep_tmp )
-    {
-        if let Some( ref path ) = temp_dir_to_clean
+        && let Some( ref path ) = temp_dir_to_clean
         {
             println!( "Cleaning up temporary build folder: {}...", path.display() );
             let _ = fs::remove_dir_all( path );
         }
-    }
 }
 
 fn validate_dockerfile_relative_path( value: &str, field: &str ) -> Result<(), String>
@@ -1569,7 +1572,7 @@ fn build_dockerfile_and_default_command(
     else if runtime_str == "bun"
     {
         default_command = vec![ "bun".to_string(), "run".to_string(), main_file.to_string() ];
-        let cmd_json = webergency_stack_core::config::json::to_string( &default_command );
+        let cmd_json = webergency_stack_core::codec::json::to_string( &default_command );
         dockerfile_content = format!(
             "FROM oven/bun:alpine\n\
             WORKDIR /app\n\
@@ -1588,7 +1591,7 @@ fn build_dockerfile_and_default_command(
             "--allow-net".to_string(),
             main_file.to_string(),
         ];
-        let cmd_json = webergency_stack_core::config::json::to_string( &default_command );
+        let cmd_json = webergency_stack_core::codec::json::to_string( &default_command );
         dockerfile_content = format!(
             "FROM denoland/deno:alpine\n\
             WORKDIR /app\n\

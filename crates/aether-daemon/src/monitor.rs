@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use webergency_stack_core::config::ToJson;
+use webergency_stack_core::codec::ToJson;
 use webergency_stack_core::rt::task::{spawn, spawn_blocking};
 use webergency_stack_core::rt::time::sleep;
 use aether_common::system::{self, System, Pid};
@@ -27,11 +27,10 @@ pub async fn handle_fast_crash_event(inst_id: &str, state: &Arc<RwLock<DaemonSta
             return;
         }
         let now = std::time::Instant::now();
-        if let Some(last) = s.last_crash_restart.get(inst_id) {
-            if *last > now || now.duration_since(*last) < Duration::from_millis(2000) {
+        if let Some(last) = s.last_crash_restart.get(inst_id)
+            && (*last > now || now.duration_since(*last) < Duration::from_millis(2000)) {
                 return;
             }
-        }
         s.last_crash_restart.insert(inst_id.to_string(), now);
     }
 
@@ -88,15 +87,24 @@ pub async fn handle_fast_crash_event(inst_id: &str, state: &Arc<RwLock<DaemonSta
 
     let consecutive = entry.consecutive_failures.unwrap_or(0) + 1;
     let restart_count = entry.restart_count.unwrap_or(0) + 1;
+    let exit_diag = system::inspect_container_exit_diagnosis(inst_id);
+    if let Some(ref diag) = exit_diag {
+        entry.last_exit_code = Some(diag.exit_code);
+        entry.crash_diagnosis = Some(diag.summary.clone());
+    }
 
     let backoff_secs = if consecutive >= 5 {
         entry.health_status = Some("CRASH_LOOP_BACKOFF".to_string());
+        let msg = match exit_diag.as_ref() {
+            Some(diag) => format!("Reached 5 rapid failures ({})", diag.summary),
+            None => "Reached 5 rapid failures".to_string(),
+        };
         broadcast_event(
             state,
             DaemonEvent::InstanceHealthChanged {
                 id: inst_id.to_string(),
                 health_status: "CRASH_LOOP_BACKOFF".to_string(),
-                message: Some("Reached 5 rapid failures".to_string()),
+                message: Some(msg),
             },
         );
         println!(
@@ -222,7 +230,7 @@ pub fn start_container_event_monitor(state: Arc<RwLock<DaemonState>>) {
                         continue;
                     }
 
-                    if let Ok(val) = webergency_stack_core::config::json::from_str::<webergency_stack_core::config::ConfigValue>(trimmed) {
+                    if let Ok(val) = webergency_stack_core::codec::json::from_str::<webergency_stack_core::codec::ConfigValue>(trimmed) {
                         let name = val
                             .get("Name")
                             .and_then(|n| n.as_str())
@@ -233,8 +241,8 @@ pub fn start_container_event_monitor(state: Arc<RwLock<DaemonState>>) {
                                     .and_then(|n| n.as_str())
                             });
 
-                        if let Some(raw_name) = name {
-                            if let Some((inst_id, _suffix)) =
+                        if let Some(raw_name) = name
+                            && let Some((inst_id, _suffix)) =
                                 system::container::extract_instance_id_from_container_name(raw_name)
                             {
                                 let status = val
@@ -250,7 +258,6 @@ pub fn start_container_event_monitor(state: Arc<RwLock<DaemonState>>) {
                                     });
                                 }
                             }
-                        }
                     }
                 }
 
@@ -295,7 +302,7 @@ pub fn start_kmsg_egress_listener(instances_path: std::path::PathBuf) {
                     continue;
                 }
                 let inst_egress_log = instances_path.join(&ev.instance_id).join("egress.log");
-                let ts = webergency_stack_core::time::UtcDateTime::now().format("%Y-%m-%d %H:%M:%S");
+                let ts = webergency_stack_core::rt::time::UtcDateTime::now().format("%Y-%m-%d %H:%M:%S");
                 let entry_line = ev.to_egress_log_line(&ts);
 
                 if let Ok(mut out_f) = std::fs::OpenOptions::new()
@@ -388,8 +395,8 @@ pub fn start_background_monitor(
                 let mut procs = Vec::with_capacity(fast_procs.len());
                 for mut p in fast_procs {
                     let pid_val = Pid::from_u32(p.pid);
-                    if sys.refresh_process(pid_val) {
-                        if let Some(sp) = sys.process(pid_val) {
+                    if sys.refresh_process(pid_val)
+                        && let Some(sp) = sys.process(pid_val) {
                             p.cpu = sp.cpu_usage() as f64 / cpu_divisor;
                             p.mem = if total_mem > 0 {
                                 (sp.memory() as f64 / total_mem as f64) * 100.0
@@ -398,10 +405,9 @@ pub fn start_background_monitor(
                             };
                             p.rss = sp.memory() / 1024;
                             p.started_at =
-                                Some(webergency_stack_core::time::UtcDateTime::from_unix_secs(sp.start_time()).to_rfc3339());
+                                Some(webergency_stack_core::rt::time::UtcDateTime::from_unix_secs(sp.start_time()).to_rfc3339());
                             p.uptime = None;
                         }
-                    }
                     procs.push(p);
                 }
                 Arc::new(procs)
@@ -414,8 +420,8 @@ pub fn start_background_monitor(
 
             for inst in &instances {
                 let current = (inst.status.clone(), inst.pid);
-                if let Some(prev) = previous_instance_statuses.get(&inst.id) {
-                    if *prev != current {
+                if let Some(prev) = previous_instance_statuses.get(&inst.id)
+                    && *prev != current {
                         broadcast_event(
                             &state_clone,
                             DaemonEvent::InstanceStatusChanged {
@@ -427,7 +433,6 @@ pub fn start_background_monitor(
                             },
                         );
                     }
-                }
                 previous_instance_statuses.insert(inst.id.clone(), current);
             }
             previous_instance_statuses.retain(|id, _| instances.iter().any(|i| i.id == *id));
@@ -481,13 +486,12 @@ pub fn start_background_monitor(
             if conn_tick >= 3 {
                 conn_tick = 0;
                 for instance in &instances {
-                    if let Some(instance_pid) = instance.pid {
-                        if instance.status == "RUNNING" {
+                    if let Some(instance_pid) = instance.pid
+                        && instance.status == "RUNNING" {
                             let current_conns =
                                 system::get_pod_connections(instance_pid, &last_processes).await;
                             all_instance_conns.insert(instance.id.clone(), current_conns);
                         }
-                    }
                 }
             }
 
@@ -516,6 +520,13 @@ pub fn start_background_monitor(
                     {
                         let policy = entry.restart_policy.as_deref().unwrap_or("on-failure");
                         if policy == "no" || policy == "never" {
+                            if entry.crash_diagnosis.is_none()
+                                && let Some(diag) = system::inspect_container_exit_diagnosis(inst_id)
+                            {
+                                entry.last_exit_code = Some(diag.exit_code);
+                                entry.crash_diagnosis = Some(diag.summary);
+                                reg_changed = true;
+                            }
                             continue;
                         }
                         let is_running = instances
@@ -645,9 +656,8 @@ pub fn start_background_monitor(
 
                 for (inst_id, entry) in reg.iter_mut() {
                     if entry.enabled && entry.events.started.is_some() && entry.events.stopped.is_none()
-                    {
-                        if let Some(ref sb) = entry.sandbox {
-                            if let Some(ref hc) = sb.health_check {
+                        && let Some(ref sb) = entry.sandbox
+                            && let Some(ref hc) = sb.health_check {
                                 let base_port = hc
                                     .port
                                     .or_else(|| {
@@ -709,7 +719,7 @@ pub fn start_background_monitor(
 
                                 let probe_results: Vec<(usize, bool)> =
                                     spawn_blocking(move || {
-                                        let probe_client = webergency_stack_core::http::HttpClient::new()
+                                        let probe_client = webergency_stack_core::net::http::HttpClient::new()
                                             .timeout(Duration::from_secs(timeout));
                                         replica_targets
                                             .into_iter()
@@ -771,8 +781,6 @@ pub fn start_background_monitor(
                                     reg_changed = true;
                                 }
                             }
-                        }
-                    }
                 }
 
                 if reg_changed {
@@ -969,18 +977,18 @@ pub fn start_background_monitor(
                 let mut snapshot = std::collections::BTreeMap::new();
                 snapshot.insert(
                     "hostname".into(),
-                    webergency_stack_core::config::ConfigValue::String(hostname_for_loop.clone()),
+                    webergency_stack_core::codec::ConfigValue::String(hostname_for_loop.clone()),
                 );
                 snapshot.insert(
                     "osName".into(),
-                    webergency_stack_core::config::ConfigValue::String(os_name_for_loop.clone()),
+                    webergency_stack_core::codec::ConfigValue::String(os_name_for_loop.clone()),
                 );
                 snapshot.insert(
                     "osVersion".into(),
-                    webergency_stack_core::config::ConfigValue::String(os_version_for_loop.clone()),
+                    webergency_stack_core::codec::ConfigValue::String(os_version_for_loop.clone()),
                 );
-                snapshot.insert("hasPodman".into(), webergency_stack_core::config::ConfigValue::Bool(has_podman));
-                snapshot.insert("hasDocker".into(), webergency_stack_core::config::ConfigValue::Bool(has_docker));
+                snapshot.insert("hasPodman".into(), webergency_stack_core::codec::ConfigValue::Bool(has_podman));
+                snapshot.insert("hasDocker".into(), webergency_stack_core::codec::ConfigValue::Bool(has_docker));
                 snapshot.insert(
                     "configuredRuntime".into(),
                     config_for_loop.runtime.to_json(),
@@ -1039,7 +1047,7 @@ pub fn start_background_monitor(
                     load_average.to_json(),
                 );
                 let host_boot_time =
-                    webergency_stack_core::time::UtcDateTime::now() - std::time::Duration::from_secs(uptime);
+                    webergency_stack_core::rt::time::UtcDateTime::now() - std::time::Duration::from_secs(uptime);
                 let host_started_at = host_boot_time.to_rfc3339();
                 snapshot.insert(
                     "startedAt".into(),
@@ -1055,14 +1063,14 @@ pub fn start_background_monitor(
                 );
                 snapshot.insert(
                     "selectedConnections".into(),
-                    webergency_stack_core::config::ConfigValue::Array(vec![]),
+                    webergency_stack_core::codec::ConfigValue::Array(vec![]),
                 );
-                snapshot.insert("instanceLogLines".into(), webergency_stack_core::config::ConfigValue::Array(vec![]));
-                snapshot.insert("aetherLogLines".into(), webergency_stack_core::config::ConfigValue::Array(vec![]));
-                snapshot.insert("instanceHistory".into(), webergency_stack_core::config::ConfigValue::Array(vec![]));
+                snapshot.insert("instanceLogLines".into(), webergency_stack_core::codec::ConfigValue::Array(vec![]));
+                snapshot.insert("aetherLogLines".into(), webergency_stack_core::codec::ConfigValue::Array(vec![]));
+                snapshot.insert("instanceHistory".into(), webergency_stack_core::codec::ConfigValue::Array(vec![]));
                 snapshot.insert(
                     "instanceNetworkHistory".into(),
-                    webergency_stack_core::config::ConfigValue::Array(vec![]),
+                    webergency_stack_core::codec::ConfigValue::Array(vec![]),
                 );
 
                 state_write.instances = Arc::new(instances);

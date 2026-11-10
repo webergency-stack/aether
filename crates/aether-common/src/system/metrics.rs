@@ -1,5 +1,5 @@
-use webergency_stack_core::config::{ConfigValue, ToJson, FromJson};
-pub use webergency_stack_core::service::{System, Disks, Pid, Process, Cpu, LoadAverage, ProcessStatus};
+use webergency_stack_core::codec::{ConfigValue, ToJson, FromJson};
+pub use webergency_stack_core::obs::host::{System, Disks, Pid, Process, Cpu, LoadAverage, ProcessStatus};
 use std::process::Command;
 use std::collections::HashSet;
 
@@ -33,7 +33,7 @@ impl ToJson for ServiceInfo
 
 impl FromJson for ServiceInfo
 {
-    fn from_json(val: &ConfigValue) -> Result<Self, String>
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError>
     {
         Ok(Self {
             name: val.get_as("name")?,
@@ -75,7 +75,7 @@ impl ToJson for MemoryStats
 
 impl FromJson for MemoryStats
 {
-    fn from_json(val: &ConfigValue) -> Result<Self, String>
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError>
     {
         Ok(Self {
             total: val.get_or_default("total"),
@@ -124,7 +124,7 @@ impl ToJson for ProcessInfo
 
 impl FromJson for ProcessInfo
 {
-    fn from_json(val: &ConfigValue) -> Result<Self, String>
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError>
     {
         Ok(Self {
             pid: val.get_or_default("pid"),
@@ -167,7 +167,7 @@ impl ToJson for ConnectionInfo
 
 impl FromJson for ConnectionInfo
 {
-    fn from_json(val: &ConfigValue) -> Result<Self, String>
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError>
     {
         Ok(Self {
             protocol: val.get_as_or("protocol", String::new()),
@@ -207,7 +207,7 @@ impl ToJson for DiskInfo
 
 impl FromJson for DiskInfo
 {
-    fn from_json(val: &ConfigValue) -> Result<Self, String>
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError>
     {
         Ok(Self {
             name: val.get_as_or("name", String::new()),
@@ -222,6 +222,12 @@ impl FromJson for DiskInfo
 
 pub struct CpuTracker
 {
+}
+
+impl Default for CpuTracker {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CpuTracker
@@ -336,7 +342,7 @@ pub fn get_process_list( sys: &mut System ) -> Vec<ProcessInfo>
             0.0
         };
 
-        let started_at = Some( webergency_stack_core::time::UtcDateTime::from_unix_secs( proc.start_time() ).to_rfc3339() );
+        let started_at = Some( webergency_stack_core::rt::time::UtcDateTime::from_unix_secs( proc.start_time() ).to_rfc3339() );
 
         list.push( ProcessInfo
         {
@@ -404,8 +410,8 @@ pub fn find_instance_processes_fast() -> Vec<ProcessInfo> {
         let mut state = "RUN".to_string();
 
         let stat_path = entry.path().join("stat");
-        if let Ok(stat_str) = std::fs::read_to_string(&stat_path) {
-            if let Some(rparen) = stat_str.rfind(')') {
+        if let Ok(stat_str) = std::fs::read_to_string(&stat_path)
+            && let Some(rparen) = stat_str.rfind(')') {
                 let rest = &stat_str[rparen + 2..];
                 let fields: Vec<&str> = rest.split_whitespace().collect();
                 if fields.len() >= 2 {
@@ -420,7 +426,6 @@ pub fn find_instance_processes_fast() -> Vec<ProcessInfo> {
                     ppid = fields[1].parse().unwrap_or(0);
                 }
             }
-        }
 
         let mut rss_kb = 0u64;
         let statm_path = entry.path().join("statm");
@@ -436,7 +441,7 @@ pub fn find_instance_processes_fast() -> Vec<ProcessInfo> {
             .ok()
             .and_then(|m| m.modified().ok())
             .map(|systime| {
-                webergency_stack_core::time::UtcDateTime::from_system_time(systime).to_rfc3339()
+                webergency_stack_core::rt::time::UtcDateTime::from_system_time(systime).to_rfc3339()
             });
 
         list.push(ProcessInfo {
@@ -510,13 +515,11 @@ fn get_process_socket_inodes( pid: u32 ) -> HashSet<u64>
             {
                 let target_str = target.to_string_lossy();
 
-                if target_str.starts_with( "socket:[" ) && target_str.ends_with( ']' ) 
-                {
-                    if let Ok( inode ) = target_str[8..target_str.len() - 1].parse::<u64>()
+                if target_str.starts_with( "socket:[" ) && target_str.ends_with( ']' )
+                    && let Ok( inode ) = target_str[8..target_str.len() - 1].parse::<u64>()
                     {
                         inodes.insert( inode );
                     }
-                }
             }
         }
     }
@@ -732,7 +735,7 @@ pub fn get_systemctl_services( sys: &System ) -> Vec<ServiceInfo>
     
     let mut main_pids = std::collections::HashMap::new();
     let pid_output = Command::new( "systemctl" )
-        .args( &[ "show", "--type=service", "--property=Id,MainPID", "--all" ] )
+        .args( [ "show", "--type=service", "--property=Id,MainPID", "--all" ] )
         .output();
     if let Ok( out ) = pid_output
     {
@@ -741,28 +744,22 @@ pub fn get_systemctl_services( sys: &System ) -> Vec<ServiceInfo>
         for line in stdout_str.lines()
         {
             let trimmed = line.trim();
-            if trimmed.starts_with( "Id=" ) 
+            if let Some( stripped ) = trimmed.strip_prefix( "Id=" )
             {
-                current_id = trimmed[3..].to_string();
+                current_id = stripped.to_string();
             }
-            else if trimmed.starts_with( "MainPID=" ) 
-            {
-                if !current_id.is_empty() 
-                {
-                    if let Ok( pid ) = trimmed[8..].parse::<u32>()
-                    {
-                        if pid > 0 
+            else if trimmed.starts_with( "MainPID=" )
+                && !current_id.is_empty()
+                    && let Ok( pid ) = trimmed[8..].parse::<u32>()
+                        && pid > 0 
                         {
                             main_pids.insert( current_id.clone(), pid );
                         }
-                    }
-                }
-            }
         }
     }
     
     let output = Command::new( "systemctl" )
-        .args( &[ "list-units", "--type=service", "--all", "--no-legend", "--no-pager" ] )
+        .args( [ "list-units", "--type=service", "--all", "--no-legend", "--no-pager" ] )
         .output();
         
     match output 
@@ -787,7 +784,7 @@ pub fn get_systemctl_services( sys: &System ) -> Vec<ServiceInfo>
                     let started_at = if let Some( spid ) = service_pid
                     {
                         sys.process( Pid::from( spid as usize ))
-                            .map( |p| webergency_stack_core::time::UtcDateTime::from_unix_secs( p.start_time() ).to_rfc3339() )
+                            .map( |p| webergency_stack_core::rt::time::UtcDateTime::from_unix_secs( p.start_time() ).to_rfc3339() )
                     }
                     else
                     {
@@ -817,7 +814,7 @@ pub fn get_systemctl_services( sys: &System ) -> Vec<ServiceInfo>
 pub fn get_service_status( service_name: &str ) -> Vec<String>
 {
     let output = Command::new( "systemctl" )
-        .args( &[ "status", service_name ] )
+        .args( [ "status", service_name ] )
         .output();
         
     match output 

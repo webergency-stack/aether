@@ -4,10 +4,11 @@ use std::time::Duration;
 use webergency_stack_core::rt::task::{spawn, spawn_blocking};
 use webergency_stack_core::rt::sync::mpsc;
 use crate::web::{IntoResponse, Json, Path as AxumPath, Query, Response, State, StatusCode};
-use webergency_stack_core::config::{ConfigValue, FromJson, ToJson};
-use webergency_stack_core::config::json as json_engine;
+use webergency_stack_core::codec::{ConfigValue, FromJson, ToJson};
+use webergency_stack_core::codec::json as json_engine;
 use webergency_stack_core::json;
 use aether_common::system;
+use crate::auth::{Caller, forbidden};
 use crate::procfs::{collect_managed_pids, is_aether_managed_pid};
 use crate::routes::system::{
     GetRawConfigResponse, SaveRawConfigPayload, create_log_stream_filtered,
@@ -44,7 +45,7 @@ pub struct StartPayload {
 }
 
 impl FromJson for StartPayload {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(StartPayload {
             id: val.get_flexible("id").or_else(|| val.get_flexible("name")).and_then(|v| v.as_str().map(|s| s.to_string())).unwrap_or_default(),
             image: val.get_as_opt("image")?,
@@ -61,7 +62,7 @@ pub struct PidPayload {
 }
 
 impl FromJson for PidPayload {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(PidPayload {
             pid: val.get_or_default("pid"),
             instance_id: val.get_flexible("instanceId").or_else(|| val.get_flexible("instance_id")).and_then(|v| v.as_str().map(|s| s.to_string())),
@@ -844,15 +845,23 @@ pub struct CreateInstancePayload {
     pub id: String,
     pub version: Option<String>,
     pub start: Option<bool>,
+    pub tenant_id: Option<String>,
 }
 
 impl FromJson for CreateInstancePayload {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
+        let tenant_id = val
+            .get_flexible("tenantId")
+            .or_else(|| val.get_flexible("tenant_id"))
+            .or_else(|| val.get_flexible("tenant"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
         Ok(CreateInstancePayload {
             package: val.get_or_default("package"),
             id: val.get_or_default("id"),
             version: val.get_as_opt("version")?,
             start: val.get_as_opt("start")?,
+            tenant_id,
         })
     }
 }
@@ -876,6 +885,7 @@ impl ToJson for CreateInstanceResponse {
 
 pub async fn handle_create_instance(
     State(state): State<Arc<RwLock<DaemonState>>>,
+    caller: Caller,
     Json(payload): Json<CreateInstancePayload>,
 ) -> Response {
     if payload.package.is_empty() || payload.id.is_empty() {
@@ -902,16 +912,35 @@ pub async fn handle_create_instance(
             .into_response();
     }
 
+    let effective_tenant = payload
+        .tenant_id
+        .clone()
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| {
+            if caller.is_global_scope() {
+                "default".to_string()
+            } else {
+                caller.tenant_id().to_string()
+            }
+        });
+
+    if !caller.can_access_tenant(&effective_tenant) {
+        return forbidden();
+    }
+
     let package = payload.package.clone();
     let instance_id = payload.id.clone();
     let version = payload.version.clone();
     let start = payload.start.unwrap_or(true);
+    let tenant_for_task = effective_tenant.clone();
 
     let pkg_for_task = package.clone();
     let id_for_task = instance_id.clone();
     let ver_for_task = version.clone();
-    let res = spawn_blocking(move || {
-        system::create_instance(&pkg_for_task, &id_for_task, ver_for_task.as_deref(), start)
+    let res = spawn_blocking(move || -> Result<String, String> {
+        let created_id = system::create_instance(&pkg_for_task, &id_for_task, ver_for_task.as_deref(), start)?;
+        system::set_instance_tenant(&created_id, &tenant_for_task);
+        Ok(created_id)
     })
     .await;
 
@@ -986,7 +1015,7 @@ pub struct UpdatePreviewPayload {
 }
 
 impl FromJson for UpdatePreviewPayload {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(UpdatePreviewPayload {
             id: val.get_or_default("id"),
             version: val.get_or_default("version"),
@@ -1054,7 +1083,7 @@ pub struct ResolveVersionPayload {
 }
 
 impl FromJson for ResolveVersionPayload {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(ResolveVersionPayload {
             id: val.get_as_opt("id")?,
             package: val.get_as_opt("package")?,
@@ -1085,8 +1114,8 @@ impl ToJson for ResolveVersionResponse {
 pub async fn handle_resolve_version(
     Json(payload): Json<ResolveVersionPayload>,
 ) -> (StatusCode, Json<ResolveVersionResponse>) {
-    if let Some(ref raw_id) = payload.id {
-        if let Err(err) = system::validate_safe_identifier(raw_id) {
+    if let Some(ref raw_id) = payload.id
+        && let Err(err) = system::validate_safe_identifier(raw_id) {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(ResolveVersionResponse {
@@ -1097,7 +1126,6 @@ pub async fn handle_resolve_version(
                 }),
             );
         }
-    }
 
     let req_version = payload.version.unwrap_or_else(|| "latest".to_string());
     let res = spawn_blocking(move || {
@@ -1166,7 +1194,7 @@ pub struct UpdateInstancePayload {
 }
 
 impl FromJson for UpdateInstancePayload {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(UpdateInstancePayload {
             id: val.get_or_default("id"),
             version: val.get_or_default("version"),
@@ -1182,7 +1210,7 @@ pub struct UpdateQuery {
 }
 
 impl FromJson for UpdateQuery {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(UpdateQuery {
             stream: val.get_as_opt("stream")?,
         })
@@ -1550,7 +1578,7 @@ pub struct RemoveInstancePayload {
 }
 
 impl FromJson for RemoveInstancePayload {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(RemoveInstancePayload {
             id: val.get_as("id")?,
         })
@@ -1576,7 +1604,12 @@ pub async fn handle_remove_instance(
     };
 
     let id_for_task = id.clone();
-    let res = spawn_blocking(move || system::remove_instance(&id_for_task)).await;
+    let res = spawn_blocking(move || {
+        system::remove_instance(&id_for_task)?;
+        system::remove_instance_tenant(&id_for_task);
+        Ok::<(), String>(())
+    })
+    .await;
 
     match res {
         Ok(Ok(())) => {
@@ -1636,7 +1669,7 @@ pub struct InstanceActionPayload {
 }
 
 impl FromJson for InstanceActionPayload {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(InstanceActionPayload {
             id: val.get_as("id")?,
         })
@@ -1725,7 +1758,7 @@ pub struct RestartInstancePayload {
 }
 
 impl FromJson for RestartInstancePayload {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(RestartInstancePayload {
             id: val.get_as("id")?,
             mode: val.get_as_opt("mode")?,
@@ -1741,7 +1774,7 @@ pub struct RestartQuery {
 }
 
 impl FromJson for RestartQuery {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(RestartQuery {
             stream: val.get_as_opt("stream")?,
         })
@@ -2240,7 +2273,7 @@ pub struct ScaleInstancePayload {
 }
 
 impl FromJson for ScaleInstancePayload {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(ScaleInstancePayload {
             id: val.get_as("id")?,
             count: val.get_or_default("count"),
@@ -2255,7 +2288,7 @@ pub struct ScaleQuery {
 }
 
 impl FromJson for ScaleQuery {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(ScaleQuery {
             stream: val.get_as_opt("stream")?,
         })
@@ -2370,10 +2403,10 @@ pub async fn handle_scale_instance(
     let _ = spawn_blocking(move || {
         let instances_path = system::get_instances_path();
         let config_path = instances_path.join(&id_for_cfg).join("config.json");
-        if config_path.exists() {
-            if let Ok(content) = std::fs::read_to_string(&config_path) {
-                if let Ok(mut config_val) = json_engine::from_str::<ConfigValue>(&content) {
-                    if let ConfigValue::Object(ref mut obj) = config_val {
+        if config_path.exists()
+            && let Ok(content) = std::fs::read_to_string(&config_path)
+                && let Ok(mut config_val) = json_engine::from_str::<ConfigValue>(&content)
+                    && let ConfigValue::Object(ref mut obj) = config_val {
                         obj.remove("variables");
                         obj.insert(
                             "replicas".to_string(),
@@ -2388,9 +2421,6 @@ pub async fn handle_scale_instance(
                             json_engine::to_string_pretty(&config_val),
                         );
                     }
-                }
-            }
-        }
         system::save_instance_registry(&registry);
     })
     .await;
@@ -2730,7 +2760,7 @@ pub struct InstanceLogsPayload {
 }
 
 impl FromJson for InstanceLogsPayload {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(InstanceLogsPayload {
             id: val.get_as("id")?,
             limit: val.get_as_opt("limit")?,
@@ -2823,7 +2853,7 @@ pub struct LogsStreamQuery
 
 impl FromJson for LogsStreamQuery
 {
-    fn from_json( value: &ConfigValue ) -> Result<Self, String>
+    fn from_json( value: &ConfigValue ) -> Result<Self, webergency_stack_core::error::CodecError>
     {
         Ok( Self {
             replica: value.get_as_opt( "replica" )?,
@@ -2862,7 +2892,7 @@ pub struct BackupPayload {
 }
 
 impl FromJson for BackupPayload {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(BackupPayload {
             id: val.get_as("id")?,
             output_path: val.get_flexible("outputPath").or_else(|| val.get_flexible("output_path")).and_then(|v| v.as_str().map(|s| s.to_string())),
@@ -2893,9 +2923,9 @@ impl ToJson for BackupResponse {
 pub async fn handle_instance_backup(
     Json(payload): Json<BackupPayload>,
 ) -> Response {
-    if let Some(ref out_p) = payload.output_path {
-        if !out_p.trim().is_empty() {
-            if let Err(err) = system::resolve_managed_backup_path(Path::new(out_p)) {
+    if let Some(ref out_p) = payload.output_path
+        && !out_p.trim().is_empty()
+            && let Err(err) = system::resolve_managed_backup_path(Path::new(out_p)) {
                 system::log_audit(
                     "BACKUP_CREATE",
                     "client",
@@ -2915,8 +2945,6 @@ pub async fn handle_instance_backup(
                 )
                     .into_response();
             }
-        }
-    }
 
     let id = match resolve_valid_instance_id(&payload.id) {
         Ok(id) => id,
@@ -3005,7 +3033,7 @@ pub struct RestorePayload {
 }
 
 impl FromJson for RestorePayload {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(RestorePayload {
             backup_path: val.get_flexible("backupPath").or_else(|| val.get_flexible("backup_path")).and_then(|v| v.as_str().map(|s| s.to_string())).unwrap_or_default(),
             passphrase: val.get_as_opt("passphrase")?,

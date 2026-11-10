@@ -40,6 +40,19 @@ route add default via {gw_ip}
     )
 }
 
+/// Generates the Netlink batch teardown commands executed in the host network namespace.
+pub fn generate_teardown_batch( instance_id: &str, sandbox_id: u32 ) -> String
+{
+    let ns = get_netns_name( instance_id );
+    let ( veth_host, _ ) = get_veth_names( instance_id, sandbox_id );
+
+    format!(
+"netns delete {ns}
+link delete {veth_host}
+"
+    )
+}
+
 /// Sets up the virtual network namespace and veth pair for an Aether pod
 /// using batched Netlink operations, finishing in under 25ms without subshell forks.
 pub fn setup_sandbox_network( instance_id: &str, sandbox_id: u32 ) -> Result<(), String>
@@ -113,10 +126,8 @@ pub fn setup_sandbox_network( instance_id: &str, sandbox_id: u32 ) -> Result<(),
     }
 }
 
-/// Atomically removes the network namespace `aether_ns_{instance_id}`.
-///
-/// Under Linux, deleting a network namespace automatically reaps its peer veth
-/// interfaces inside the kernel. A safety check also removes any lingering host veth.
+/// Atomically removes the network namespace `aether_ns_{instance_id}` and host veth interface
+/// in a single `ip -force -batch -` Netlink transaction.
 pub fn teardown_sandbox_network( instance_id: &str, sandbox_id: u32 ) -> Result<(), String>
 {
     #[cfg(not(target_os = "linux"))]
@@ -127,39 +138,30 @@ pub fn teardown_sandbox_network( instance_id: &str, sandbox_id: u32 ) -> Result<
 
     #[cfg(target_os = "linux")]
     {
-        let ns = get_netns_name( instance_id );
-        let ( veth_host, _ ) = get_veth_names( instance_id, sandbox_id );
+        let batch_script = generate_teardown_batch( instance_id, sandbox_id );
+        let mut child = Command::new( "ip" )
+            .args( ["-force", "-batch", "-"] )
+            .stdin( Stdio::piped() )
+            .stdout( Stdio::piped() )
+            .stderr( Stdio::piped() )
+            .spawn()
+            .map_err( |e| format!( "Failed to spawn ip teardown batch process: {}", e ) )?;
 
-        // 1. Delete the network namespace
-        let ns_output = Command::new( "ip" )
-            .args( ["netns", "delete", &ns] )
-            .output();
-
-        if let Ok( output ) = ns_output
+        if let Some( mut stdin ) = child.stdin.take()
         {
-            if !output.status.success()
-            {
-                let stderr = String::from_utf8_lossy( &output.stderr );
-                if !stderr.contains( "No such file or directory" ) && !stderr.contains( "does not exist" )
-                {
-                    eprintln!( "Warning: netns delete {}: {}", ns, stderr.trim() );
-                }
-            }
+            let _ = stdin.write_all( batch_script.as_bytes() );
         }
 
-        // 2. Safety check: ensure host veth is cleaned up
-        let link_output = Command::new( "ip" )
-            .args( ["link", "delete", &veth_host] )
-            .output();
-
-        if let Ok( output ) = link_output
+        if let Ok( output ) = child.wait_with_output()
         {
             if !output.status.success()
             {
                 let stderr = String::from_utf8_lossy( &output.stderr );
-                if !stderr.contains( "Cannot find device" ) && !stderr.contains( "does not exist" )
+                if !stderr.contains( "No such file or directory" )
+                    && !stderr.contains( "does not exist" )
+                    && !stderr.contains( "Cannot find device" )
                 {
-                    // Clean, interface was already destroyed by kernel
+                    eprintln!( "Warning: netns teardown {}: {}", instance_id, stderr.trim() );
                 }
             }
         }
@@ -215,5 +217,15 @@ mod tests
         assert!( batch.contains( "link set veth_s1_testapp up" ) );
         assert!( batch.contains( "link set lo up" ) );
         assert!( batch.contains( "route add default via 10.200.1.1" ) );
+    }
+
+    #[test]
+    fn test_generate_teardown_batch()
+    {
+        let batch = generate_teardown_batch( "testapp", 1 );
+        assert_eq!(
+            batch,
+            "netns delete aether_ns_testapp\nlink delete veth_h1_testapp\n"
+        );
     }
 }

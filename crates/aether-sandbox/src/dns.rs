@@ -14,9 +14,7 @@ pub fn matches_domain_pattern( domain: &str, pattern: &str ) -> bool
 
     if p == "*" || p == d { return true }
 
-    if p.starts_with( "*." )
-    {
-        let suffix = &p[2..];
+    if let Some(suffix) = p.strip_prefix("*.") {
         if suffix.is_empty() { return false }
         // Match apex (example.com) or any subdomain (foo.example.com),
         // but not prefix collisions (evilexample.com).
@@ -250,11 +248,11 @@ pub fn reload_instance_allowlists_from_disk(
     let mut found_ips: Option<Vec<String>> = None;
 
     let cfg_path = std::path::Path::new(config_path_str);
-    if cfg_path.exists() {
-        if let Ok(content) = fs::read_to_string(cfg_path) {
-            if let Ok(val) = webergency_stack_core::config::json::from_str::<webergency_stack_core::config::ConfigValue>(&content) {
-                if let Some(entry) = val.get(instance_id) {
-                    if let Some(sb) = entry.get("sandbox") {
+    if cfg_path.exists()
+        && let Ok(content) = fs::read_to_string(cfg_path)
+            && let Ok(val) = webergency_stack_core::codec::json::from_str::<webergency_stack_core::codec::ConfigValue>(&content)
+                && let Some(entry) = val.get(instance_id)
+                    && let Some(sb) = entry.get("sandbox") {
                         if let Some(doms) = sb.get("allowedDomains").and_then(|v| v.as_array()) {
                             found_domains = Some(doms.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect());
                         }
@@ -262,10 +260,6 @@ pub fn reload_instance_allowlists_from_disk(
                             found_ips = Some(ips.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect());
                         }
                     }
-                }
-            }
-        }
-    }
 
     // Also check instances/<instance_id>/config.json
     let inst_config_path = if let Some(parent) = cfg_path.parent() {
@@ -274,9 +268,9 @@ pub fn reload_instance_allowlists_from_disk(
         std::path::PathBuf::from("/var/lib/aether/instances").join(instance_id).join("config.json")
     };
 
-    if inst_config_path.exists() {
-        if let Ok(content) = fs::read_to_string(&inst_config_path) {
-            if let Ok(val) = webergency_stack_core::config::json::from_str::<webergency_stack_core::config::ConfigValue>(&content) {
+    if inst_config_path.exists()
+        && let Ok(content) = fs::read_to_string(&inst_config_path)
+            && let Ok(val) = webergency_stack_core::codec::json::from_str::<webergency_stack_core::codec::ConfigValue>(&content) {
                 if let Some(doms) = val.get("allowedDomains").or_else(|| val.get("domains")).and_then(|v| v.as_array()) {
                     found_domains = Some(doms.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect());
                 }
@@ -284,8 +278,6 @@ pub fn reload_instance_allowlists_from_disk(
                     found_ips = Some(ips.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect());
                 }
             }
-        }
-    }
 
     if found_domains.is_none() && found_ips.is_none() {
         return None;
@@ -329,15 +321,17 @@ pub struct DnsProxyContext {
 pub async fn query_upstream_tcp( upstream_addr: std::net::SocketAddr, query: &[u8] ) -> Option<Vec<u8>> {
     let mut stream = webergency_stack_core::rt::time::timeout(
         Duration::from_secs( 3 ),
-        webergency_stack_core::rt::net::TcpStream::connect( upstream_addr ),
+        webergency_stack_core::net::TcpStream::connect( upstream_addr ),
     ).await.ok()?.ok()?;
-    let len_bytes = ( query.len() as u16 ).to_be_bytes();
-    webergency_stack_core::rt::time::timeout( Duration::from_secs( 3 ), stream.write_all( &len_bytes ) ).await.ok()?.ok()?;
-    webergency_stack_core::rt::time::timeout( Duration::from_secs( 3 ), stream.write_all( query ) ).await.ok()?.ok()?;
+    let mut frame = Vec::with_capacity( 2 + query.len() );
+    frame.extend_from_slice( &( query.len() as u16 ).to_be_bytes() );
+    frame.extend_from_slice( query );
+    webergency_stack_core::rt::time::timeout( Duration::from_secs( 3 ), stream.write_all( &frame ) ).await.ok()?.ok()?;
+    let _ = stream.flush().await;
     let mut resp_len_buf = [0u8; 2];
     webergency_stack_core::rt::time::timeout( Duration::from_secs( 3 ), stream.read_exact( &mut resp_len_buf ) ).await.ok()?.ok()?;
     let resp_len = u16::from_be_bytes( resp_len_buf ) as usize;
-    if resp_len < 12 || resp_len > 65535 {
+    if !(12..=65535).contains(&resp_len) {
         return None;
     }
     let mut resp_buf = vec![0u8; resp_len];
@@ -358,7 +352,7 @@ pub async fn query_upstream_udp_or_tcp(
         return query_upstream_tcp( upstream_addr, query ).await;
     }
     let bind_addr = if upstream_addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
-    let ephemeral = webergency_stack_core::rt::net::UdpSocket::bind( bind_addr ).await.ok()?;
+    let ephemeral = webergency_stack_core::net::UdpSocket::bind( bind_addr ).await.ok()?;
     ephemeral.send_to( query, upstream_addr ).await.ok()?;
     let mut resp_buf = vec![0u8; 4096];
     let deadline = std::time::Instant::now() + Duration::from_secs( 2 );
@@ -378,11 +372,10 @@ pub async fn query_upstream_udp_or_tcp(
             continue;
         }
         // If TC=1 (truncated), retry over TCP
-        if ( slice[2] & 0x02 ) != 0 {
-            if let Some( tcp_resp ) = query_upstream_tcp( upstream_addr, query ).await {
+        if ( slice[2] & 0x02 ) != 0
+            && let Some( tcp_resp ) = query_upstream_tcp( upstream_addr, query ).await {
                 return Some( tcp_resp );
             }
-        }
         return Some( slice.to_vec() );
     }
 }
@@ -420,16 +413,15 @@ pub async fn process_dns_query(
         };
 
         let (mut m, mut all_p, mut ports) = check_match( &rules.parsed_rules );
-        if !m && rules.last_mtime_check.map_or( true, |t| t.elapsed() >= Duration::from_secs( 1 ) ) {
+        if !m && rules.last_mtime_check.is_none_or( |t| t.elapsed() >= Duration::from_secs( 1 ) ) {
             rules.last_mtime_check = Some( std::time::Instant::now() );
             let mut highest = fs::metadata(&ctx.p1).and_then(|md| md.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            if let Ok(md) = fs::metadata(&ctx.p2).and_then(|md| md.modified()) {
-                if md > highest {
+            if let Ok(md) = fs::metadata(&ctx.p2).and_then(|md| md.modified())
+                && md > highest {
                     highest = md;
                 }
-            }
-            if highest > rules.last_mtime {
-                if let Some((new_domains, new_ips)) = reload_instance_allowlists_from_disk(
+            if highest > rules.last_mtime
+                && let Some((new_domains, new_ips)) = reload_instance_allowlists_from_disk(
                     &ctx.config_path_str,
                     &ctx.instance_id,
                     &ctx.env_vars,
@@ -496,7 +488,6 @@ pub async fn process_dns_query(
                     all_p = res.1;
                     ports = res.2;
                 }
-            }
         }
         (m, all_p, ports)
     };

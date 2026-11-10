@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use webergency_stack_core::config::{ConfigValue, FromJson, ToJson};
+use webergency_stack_core::codec::{ConfigValue, FromJson, ToJson};
 
 #[derive(Debug, Clone)]
 pub enum DaemonEvent
@@ -97,7 +97,7 @@ impl ToJson for DaemonEvent
 
 impl FromJson for DaemonEvent
 {
-    fn from_json( val: &ConfigValue ) -> Result<Self, String>
+    fn from_json( val: &ConfigValue ) -> Result<Self, webergency_stack_core::error::CodecError>
     {
         let event_type: String = val.get_as( "type" )?;
         let data = val.get_flexible( "data" ).cloned().unwrap_or( ConfigValue::Null );
@@ -138,7 +138,7 @@ impl FromJson for DaemonEvent
                 ram_used: data.get_or_default( "ramUsed" ),
                 ram_total: data.get_or_default( "ramTotal" ),
             } ),
-            other => Err( format!( "unknown daemon event type: {}", other ) ),
+            other => Err( format!( "unknown daemon event type: {}", other ).into() ),
         }
     }
 }
@@ -171,7 +171,7 @@ impl ToJson for MemoryStats
 
 impl FromJson for MemoryStats
 {
-    fn from_json( val: &ConfigValue ) -> Result<Self, String>
+    fn from_json( val: &ConfigValue ) -> Result<Self, webergency_stack_core::error::CodecError>
     {
         Ok( MemoryStats {
             total: val.get_or_default( "total" ),
@@ -220,7 +220,7 @@ impl ToJson for ProcessInfo
 
 impl FromJson for ProcessInfo
 {
-    fn from_json( val: &ConfigValue ) -> Result<Self, String>
+    fn from_json( val: &ConfigValue ) -> Result<Self, webergency_stack_core::error::CodecError>
     {
         Ok( ProcessInfo {
             pid: val.get_or_default( "pid" ),
@@ -263,7 +263,7 @@ impl ToJson for ConnectionInfo
 
 impl FromJson for ConnectionInfo
 {
-    fn from_json( val: &ConfigValue ) -> Result<Self, String>
+    fn from_json( val: &ConfigValue ) -> Result<Self, webergency_stack_core::error::CodecError>
     {
         Ok( ConnectionInfo {
             protocol: val.get_or_default( "protocol" ),
@@ -300,6 +300,8 @@ pub struct InstanceInfo
     pub replicas    : Option<aether_common::system::ReplicasConfig>,
     pub replica_sandboxes: Option<Vec<u32>>,
     pub replica_details: Option<Vec<ReplicaInfo>>,
+    pub last_exit_code: Option<i32>,
+    pub crash_diagnosis: Option<String>,
 }
 
 impl ToJson for InstanceInfo
@@ -329,13 +331,15 @@ impl ToJson for InstanceInfo
         if let Some( v ) = &self.replicas { map.insert( "replicas".to_string(), v.to_json() ); }
         if let Some( v ) = &self.replica_sandboxes { map.insert( "replicaSandboxes".to_string(), v.to_json() ); }
         if let Some( v ) = &self.replica_details { map.insert( "replicaDetails".to_string(), v.to_json() ); }
+        if let Some( v ) = &self.last_exit_code { map.insert( "lastExitCode".to_string(), v.to_json() ); }
+        if let Some( v ) = &self.crash_diagnosis { map.insert( "crashDiagnosis".to_string(), v.to_json() ); }
         ConfigValue::Object( map )
     }
 }
 
 impl FromJson for InstanceInfo
 {
-    fn from_json( val: &ConfigValue ) -> Result<Self, String>
+    fn from_json( val: &ConfigValue ) -> Result<Self, webergency_stack_core::error::CodecError>
     {
         Ok( InstanceInfo {
             id: val.get_as( "id" )?,
@@ -360,6 +364,8 @@ impl FromJson for InstanceInfo
             replicas: val.get_as_opt( "replicas" )?,
             replica_sandboxes: val.get_flexible( "replicaSandboxes" ).or_else( || val.get_flexible( "replica_sandboxes" ) ).and_then( |v| Vec::<u32>::from_json( v ).ok() ),
             replica_details: val.get_flexible( "replicaDetails" ).or_else( || val.get_flexible( "replica_details" ) ).and_then( |v| Vec::<ReplicaInfo>::from_json( v ).ok() ),
+            last_exit_code: val.get_flexible( "lastExitCode" ).or_else( || val.get_flexible( "last_exit_code" ) ).and_then( |v| i32::from_json( v ).ok() ),
+            crash_diagnosis: val.get_flexible( "crashDiagnosis" ).or_else( || val.get_flexible( "crash_diagnosis" ) ).and_then( |v| v.as_str().map( |s| s.to_string() ) ),
         } )
     }
 }
@@ -388,7 +394,7 @@ impl ToJson for UsageSample
 
 impl FromJson for UsageSample
 {
-    fn from_json( val: &ConfigValue ) -> Result<Self, String>
+    fn from_json( val: &ConfigValue ) -> Result<Self, webergency_stack_core::error::CodecError>
     {
         Ok( UsageSample {
             timestamp: val.get_or_default( "timestamp" ),
@@ -426,7 +432,7 @@ impl ToJson for DiskInfo
 
 impl FromJson for DiskInfo
 {
-    fn from_json( val: &ConfigValue ) -> Result<Self, String>
+    fn from_json( val: &ConfigValue ) -> Result<Self, webergency_stack_core::error::CodecError>
     {
         Ok( DiskInfo {
             name: val.get_or_default( "name" ),
@@ -469,7 +475,7 @@ impl ToJson for ServiceInfo
 
 impl FromJson for ServiceInfo
 {
-    fn from_json( val: &ConfigValue ) -> Result<Self, String>
+    fn from_json( val: &ConfigValue ) -> Result<Self, webergency_stack_core::error::CodecError>
     {
         Ok( ServiceInfo {
             name: val.get_or_default( "name" ),
@@ -503,7 +509,7 @@ impl ToJson for NpmConfig
 
 impl FromJson for NpmConfig
 {
-    fn from_json( val: &ConfigValue ) -> Result<Self, String>
+    fn from_json( val: &ConfigValue ) -> Result<Self, webergency_stack_core::error::CodecError>
     {
         Ok( NpmConfig {
             registries: val.get_or_default( "registries" ),
@@ -532,7 +538,7 @@ impl ToJson for NpmRegistryConfig
 
 impl FromJson for NpmRegistryConfig
 {
-    fn from_json( val: &ConfigValue ) -> Result<Self, String>
+    fn from_json( val: &ConfigValue ) -> Result<Self, webergency_stack_core::error::CodecError>
     {
         Ok( NpmRegistryConfig {
             url: val.get_as( "url" )?,
@@ -611,7 +617,7 @@ impl ToJson for StateResponse
 
 impl FromJson for StateResponse
 {
-    fn from_json( val: &ConfigValue ) -> Result<Self, String>
+    fn from_json( val: &ConfigValue ) -> Result<Self, webergency_stack_core::error::CodecError>
     {
         Ok( StateResponse {
             hostname: val.get_or_default( "hostname" ),
@@ -665,7 +671,7 @@ impl ToJson for PackageInstanceInfo
 
 impl FromJson for PackageInstanceInfo
 {
-    fn from_json( val: &ConfigValue ) -> Result<Self, String>
+    fn from_json( val: &ConfigValue ) -> Result<Self, webergency_stack_core::error::CodecError>
     {
         Ok( PackageInstanceInfo {
             name: val.get_or_default( "name" ),
@@ -698,7 +704,7 @@ impl ToJson for PackageInfo
 
 impl FromJson for PackageInfo
 {
-    fn from_json( val: &ConfigValue ) -> Result<Self, String>
+    fn from_json( val: &ConfigValue ) -> Result<Self, webergency_stack_core::error::CodecError>
     {
         Ok( PackageInfo {
             name: val.get_or_default( "name" ),
@@ -731,7 +737,7 @@ impl ToJson for NpmViewResponse
 
 impl FromJson for NpmViewResponse
 {
-    fn from_json( val: &ConfigValue ) -> Result<Self, String>
+    fn from_json( val: &ConfigValue ) -> Result<Self, webergency_stack_core::error::CodecError>
     {
         Ok( NpmViewResponse {
             success: val.get_or_default( "success" ),
@@ -763,7 +769,7 @@ impl ToJson for CertificateInfo
 
 impl FromJson for CertificateInfo
 {
-    fn from_json( val: &ConfigValue ) -> Result<Self, String>
+    fn from_json( val: &ConfigValue ) -> Result<Self, webergency_stack_core::error::CodecError>
     {
         Ok( CertificateInfo {
             name: val.get_or_default( "name" ),

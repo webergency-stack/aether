@@ -51,12 +51,11 @@ impl BoundedIpCache {
             return (false, None);
         }
         let mut evicted = None;
-        if self.order.len() >= self.capacity {
-            if let Some(oldest) = self.order.pop_front() {
+        if self.order.len() >= self.capacity
+            && let Some(oldest) = self.order.pop_front() {
                 self.entries.remove(&oldest);
                 evicted = Some(oldest);
             }
-        }
         self.entries.insert(ip.clone());
         self.order.push_back(ip);
         (true, evicted)
@@ -89,102 +88,12 @@ pub fn build_nft_set_batch(
     added_ports: &[(String, Vec<system::PortRange>)],
     evicted: &[String],
 ) -> String {
-    let table_name = system::get_nft_table_name(instance_id);
-    let mut script = String::new();
-
-    for ev in evicted {
-        let Ok((target_ip, ports)) = system::parse_destination_target(ev) else {
-            continue;
-        };
-        if !system::is_ip_or_cidr(&target_ip) {
-            continue;
-        }
-        let is_v6 = system::is_ipv6_or_cidr(&target_ip);
-        if ports.is_empty() {
-            let set_name = if is_v6 { "allowed_ips_v6" } else { "allowed_ips" };
-            script.push_str(&format!(
-                "delete element inet {} {} {{ {} }}\n",
-                table_name, set_name, target_ip
-            ));
-        } else {
-            let set_name = if is_v6 { "allowed_ports_v6" } else { "allowed_ports" };
-            for pr in ports {
-                script.push_str(&format!(
-                    "delete element inet {} {} {{ {} . {} }}\n",
-                    table_name,
-                    set_name,
-                    target_ip,
-                    pr.to_nft_string()
-                ));
-            }
-        }
-    }
-
-    let mut valid_ips_v4 = Vec::new();
-    let mut valid_ips_v6 = Vec::new();
-    for ip in added_ips {
-        let s = ip.as_str();
-        if system::is_ip_or_cidr(s) {
-            if system::is_ipv6_or_cidr(s) {
-                valid_ips_v6.push(s);
-            } else {
-                valid_ips_v4.push(s);
-            }
-        }
-    }
-
-    if !valid_ips_v4.is_empty() {
-        script.push_str(&format!(
-            "add element inet {} allowed_ips {{ {} }}\n",
-            table_name,
-            valid_ips_v4.join(", ")
-        ));
-    }
-    if !valid_ips_v6.is_empty() {
-        script.push_str(&format!(
-            "add element inet {} allowed_ips_v6 {{ {} }}\n",
-            table_name,
-            valid_ips_v6.join(", ")
-        ));
-    }
-
-    let mut port_elements_v4 = Vec::new();
-    let mut port_elements_v6 = Vec::new();
-    for (ip, ports) in added_ports {
-        if system::is_ip_or_cidr(ip) {
-            let is_v6 = system::is_ipv6_or_cidr(ip);
-            for pr in ports {
-                let elem = format!("{} . {}", ip, pr.to_nft_string());
-                if is_v6 {
-                    port_elements_v6.push(elem);
-                } else {
-                    port_elements_v4.push(elem);
-                }
-            }
-        }
-    }
-
-    if !port_elements_v4.is_empty() {
-        script.push_str(&format!(
-            "add element inet {} allowed_ports {{ {} }}\n",
-            table_name,
-            port_elements_v4.join(", ")
-        ));
-    }
-    if !port_elements_v6.is_empty() {
-        script.push_str(&format!(
-            "add element inet {} allowed_ports_v6 {{ {} }}\n",
-            table_name,
-            port_elements_v6.join(", ")
-        ));
-    }
-
-    script
+    system::build_nft_set_batch_script(instance_id, added_ips, added_ports, evicted)
 }
 
-pub fn run_nft_batch_script(script: &str, is_dry_run: bool) {
+pub fn run_nft_batch_script(script: &str, is_dry_run: bool) -> bool {
     if script.is_empty() || is_dry_run {
-        return;
+        return true;
     }
     if let Ok(mut child) = Command::new("nft")
         .arg("-f")
@@ -198,14 +107,16 @@ pub fn run_nft_batch_script(script: &str, is_dry_run: bool) {
             let _ = stdin.write_all(script.as_bytes());
         }
         if let Ok(out) = child.wait_with_output() {
-            if !out.status.success() {
-                eprintln!(
-                    "[DNS NFT Error] Batched nft set update failed: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
+            if out.status.success() {
+                return true;
             }
+            eprintln!(
+                "[DNS NFT Error] Batched nft set update failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
         }
     }
+    false
 }
 
 pub fn apply_nft_set_updates(
@@ -215,9 +126,44 @@ pub fn apply_nft_set_updates(
     evicted: &[String],
     is_dry_run: bool,
 ) {
-    let add_script = build_nft_set_batch(instance_id, added_ips, added_ports, &[]);
-    run_nft_batch_script(&add_script, is_dry_run);
+    let combined_script = build_nft_set_batch(instance_id, added_ips, added_ports, evicted);
+    if combined_script.is_empty() || is_dry_run {
+        return;
+    }
 
-    let evict_script = build_nft_set_batch(instance_id, &[], &[], evicted);
-    run_nft_batch_script(&evict_script, is_dry_run);
+    if !run_nft_batch_script(&combined_script, is_dry_run) && !evicted.is_empty() {
+        let add_script = build_nft_set_batch(instance_id, added_ips, added_ports, &[]);
+        let _ = run_nft_batch_script(&add_script, is_dry_run);
+
+        let evict_script = build_nft_set_batch(instance_id, &[], &[], evicted);
+        let _ = run_nft_batch_script(&evict_script, is_dry_run);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_nft_delegate_combined_set_batch_and_dry_run_apply() {
+        let script = build_nft_set_batch(
+            "pod_atomic",
+            &["1.1.1.1".to_string(), "2001:db8::1".to_string()],
+            &[("10.0.0.0/8".to_string(), vec![system::PortRange::Single(443)])],
+            &["8.8.8.8".to_string(), "[2001:db8::2]:8443".to_string()],
+        );
+        assert!(script.contains("delete element inet aether_pod_pod_atomic allowed_ips { 8.8.8.8 }"));
+        assert!(script.contains("delete element inet aether_pod_pod_atomic allowed_ports_v6 { 2001:db8::2 . 8443 }"));
+        assert!(script.contains("add element inet aether_pod_pod_atomic allowed_ips { 1.1.1.1 }"));
+        assert!(script.contains("add element inet aether_pod_pod_atomic allowed_ips_v6 { 2001:db8::1 }"));
+        assert!(script.contains("add element inet aether_pod_pod_atomic allowed_ports { 10.0.0.0/8 . 443 }"));
+
+        apply_nft_set_updates(
+            "pod_atomic",
+            &["1.1.1.1".to_string()],
+            &[],
+            &["8.8.8.8".to_string()],
+            true,
+        );
+    }
 }

@@ -9,8 +9,8 @@ use webergency_stack_core::rt::time::{interval, MissedTickBehavior};
 use webergency_stack_core::rt::select;
 use aether_common::system::System;
 use aether_common::{npm, system};
-use webergency_stack_core::config::{ConfigValue, FromJson, ToJson};
-use webergency_stack_core::config::json as json_engine;
+use webergency_stack_core::codec::{ConfigValue, FromJson, ToJson};
+use webergency_stack_core::codec::json as json_engine;
 use webergency_stack_core::json;
 use crate::web::{
     header, IntoResponse, Json, Query, Request, Response, State, StatusCode,
@@ -26,16 +26,18 @@ pub struct StateQuery {
     pub selected_pid: Option<u32>,
     pub selected_service: Option<String>,
     pub log_lines_count: Option<usize>,
+    pub tenant: Option<String>,
 }
 
 impl FromJson for StateQuery {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(StateQuery {
             view_mode: val.get_flexible("viewMode").or_else(|| val.get_flexible("view_mode")).and_then(|v| v.as_str().map(|s| s.to_string())),
             selected_instance: val.get_flexible("selectedInstance").or_else(|| val.get_flexible("selected_instance")).and_then(|v| v.as_str().map(|s| s.to_string())),
             selected_pid: val.get_flexible("selectedPid").or_else(|| val.get_flexible("selected_pid")).and_then(|v| v.as_u64()).map(|n| n as u32),
             selected_service: val.get_flexible("selectedService").or_else(|| val.get_flexible("selected_service")).and_then(|v| v.as_str().map(|s| s.to_string())),
             log_lines_count: val.get_flexible("logLinesCount").or_else(|| val.get_flexible("log_lines_count")).and_then(|v| v.as_usize()),
+            tenant: val.get_flexible("tenant").or_else(|| val.get_flexible("tenantId")).or_else(|| val.get_flexible("tenant_id")).and_then(|v| v.as_str().map(|s| s.to_string())),
         })
     }
 }
@@ -143,20 +145,19 @@ pub(crate) async fn create_log_stream_filtered(
         let mut last_offset = 0u64;
         let mut current_file: Option<std::fs::File> = std::fs::File::open(&log_path).ok();
 
-        if let Some(ref mut file) = current_file {
-            if let Ok(metadata) = file.metadata() {
+        if let Some(ref mut file) = current_file
+            && let Ok(metadata) = file.metadata() {
                 let file_len = metadata.len();
-                let seek_start = if file_len > 16384 { file_len - 16384 } else { 0 };
+                let seek_start = file_len.saturating_sub(16384);
                 let _ = file.seek(SeekFrom::Start(seek_start));
                 let mut buf = vec![0u8; (file_len - seek_start) as usize];
                 if file.read_exact(&mut buf).is_ok() {
                     let content = String::from_utf8_lossy(&buf);
                     for line in content.lines() {
-                        if let Some(r_idx) = replica {
-                            if !matches_replica_filter(line, r_idx) {
+                        if let Some(r_idx) = replica
+                            && !matches_replica_filter(line, r_idx) {
                                 continue;
                             }
-                        }
                         let data = json!({ "line": line }).to_string();
                         if tx.send(format!("data: {}\n\n", data).into_bytes()).await.is_err() {
                             return;
@@ -165,7 +166,6 @@ pub(crate) async fn create_log_stream_filtered(
                 }
                 last_offset = file_len;
             }
-        }
 
         let mut poll_interval = interval(Duration::from_millis(250));
         poll_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -195,17 +195,16 @@ pub(crate) async fn create_log_stream_filtered(
                                 let _ = file.seek(SeekFrom::Start(last_offset));
                                 let to_read = std::cmp::min(cur_len - last_offset, 65536) as usize;
                                 let mut buf = vec![0u8; to_read];
-                                if let Ok(read_bytes) = file.read(&mut buf) {
-                                    if read_bytes > 0 {
+                                if let Ok(read_bytes) = file.read(&mut buf)
+                                    && read_bytes > 0 {
                                         last_offset += read_bytes as u64;
                                         let text = String::from_utf8_lossy(&buf[..read_bytes]);
                                         for line in text.lines() {
                                             if !line.is_empty() {
-                                                if let Some(r_idx) = replica {
-                                                    if !matches_replica_filter(line, r_idx) {
+                                                if let Some(r_idx) = replica
+                                                    && !matches_replica_filter(line, r_idx) {
                                                         continue;
                                                     }
-                                                }
                                                 let data = json!({ "line": line }).to_string();
                                                 if tx.send(format!("data: {}\n\n", data).into_bytes()).await.is_err() {
                                                     return;
@@ -213,7 +212,6 @@ pub(crate) async fn create_log_stream_filtered(
                                             }
                                         }
                                     }
-                                }
                             }
                         } else {
                             current_file = None;
@@ -316,11 +314,13 @@ pub async fn handle_state(
     Query(params): Query<StateQuery>,
     req: Request,
 ) -> Json<ConfigValue> {
-    let is_readonly = req
+    let caller = req
         .extensions()
         .get::<Caller>()
-        .map(|c| c.is_readonly())
-        .unwrap_or(false);
+        .cloned()
+        .unwrap_or(Caller::Root);
+    let is_readonly = caller.is_readonly();
+    let requested_tenant = params.tenant.clone();
 
     let view_mode = params.view_mode.unwrap_or_else(|| "processes".to_string());
     let selected_instance = params.selected_instance.unwrap_or_default();
@@ -351,8 +351,9 @@ pub async fn handle_state(
         let mut instance_network_history: Vec<String> = Vec::new();
         let mut found_log_path: Option<String> = None;
 
-        if (view_mode == "instances" || view_mode == "pods") && !selected_instance.is_empty() {
-            if let Some(instance) = instances_arc.iter().find(|p| p.id == selected_instance) {
+        if (view_mode == "instances" || view_mode == "pods") && !selected_instance.is_empty()
+            && let Some(instance) = instances_arc.iter().find(|p| p.id == selected_instance)
+            && caller.can_access_tenant(&system::get_instance_tenant(&instance.id)) {
                 if instance.status == "RUNNING" {
                     selected_connections = state_read
                         .previous_connections
@@ -374,7 +375,6 @@ pub async fn handle_state(
 
                 found_log_path = Some(instance.log_path.clone());
             }
-        }
 
         (
             snapshot,
@@ -440,7 +440,39 @@ pub async fn handle_state(
 
     let mut response = (*snapshot).clone();
 
-    if view_mode != "processes" {
+    if let Some(ConfigValue::Array(raw_instances)) = response.get("instances").cloned() {
+        let tenant_map = system::load_instance_tenants();
+        let mut filtered = Vec::with_capacity(raw_instances.len());
+        for mut item in raw_instances {
+            let inst_id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let inst_tenant = tenant_map
+                .get(&inst_id)
+                .cloned()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| "default".to_string());
+            if !caller.can_access_tenant(&inst_tenant) {
+                continue;
+            }
+            if let Some(ref req_t) = requested_tenant
+                && !req_t.trim().is_empty()
+                && req_t != "*"
+                && req_t != &inst_tenant
+            {
+                continue;
+            }
+            if let ConfigValue::Object(ref mut obj) = item {
+                obj.insert("tenantId".into(), ConfigValue::String(inst_tenant));
+            }
+            filtered.push(item);
+        }
+        response.insert("instances".into(), ConfigValue::Array(filtered));
+    }
+
+    if view_mode != "processes" || !caller.is_global_scope() {
         response.insert("processes".into(), ConfigValue::Array(vec![]));
     } else {
         let is_empty = response
@@ -462,7 +494,7 @@ pub async fn handle_state(
             );
         }
     }
-    if view_mode != "services" {
+    if view_mode != "services" || !caller.is_global_scope() {
         response.insert("services".into(), ConfigValue::Array(vec![]));
     }
 
@@ -494,6 +526,142 @@ pub async fn handle_state(
     }
 
     Json(value)
+}
+
+pub async fn handle_metrics(
+    State(state): State<Arc<RwLock<DaemonState>>>,
+    req: Request,
+) -> Response {
+    let caller = req
+        .extensions()
+        .get::<Caller>()
+        .cloned()
+        .unwrap_or(Caller::Root);
+    let path = req.uri().path().to_string();
+    let wants_json = path == "/api/metrics"
+        || req
+            .headers()
+            .get("accept")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.contains("application/json"))
+            .unwrap_or(false);
+
+    let (instances_arc, snapshot) = {
+        let guard = read_state(&state);
+        (guard.instances.clone(), guard.cached_snapshot.clone())
+    };
+    let tenant_map = system::load_instance_tenants();
+    let registry = system::load_instance_registry();
+
+    // Collect union of registered instances and live instances visible to caller
+    let mut seen = std::collections::HashSet::new();
+    let mut metrics_items = Vec::new();
+    let mut prom = String::new();
+    prom.push_str("# HELP aether_instance_up Whether the pod instance is running (1 = running, 0 = stopped).\n");
+    prom.push_str("# TYPE aether_instance_up gauge\n");
+    prom.push_str("# HELP aether_instance_cpu_percent Pod CPU utilization percentage.\n");
+    prom.push_str("# TYPE aether_instance_cpu_percent gauge\n");
+    prom.push_str("# HELP aether_instance_memory_bytes Pod memory usage in bytes.\n");
+    prom.push_str("# TYPE aether_instance_memory_bytes gauge\n");
+
+    for inst in instances_arc.iter() {
+        let tenant = tenant_map
+            .get(&inst.id)
+            .cloned()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| "default".to_string());
+        if !caller.can_access_tenant(&tenant) {
+            continue;
+        }
+        seen.insert(inst.id.clone());
+        let up = if inst.status == "RUNNING" { 1 } else { 0 };
+        let pkg = inst.package.as_deref().unwrap_or("-");
+        let mem_bytes = inst.rss * 1024;
+        prom.push_str(&format!(
+            "aether_instance_up{{id=\"{}\",tenant=\"{}\",package=\"{}\"}} {}\n",
+            inst.id, tenant, pkg, up
+        ));
+        prom.push_str(&format!(
+            "aether_instance_cpu_percent{{id=\"{}\",tenant=\"{}\"}} {:.2}\n",
+            inst.id, tenant, inst.cpu
+        ));
+        prom.push_str(&format!(
+            "aether_instance_memory_bytes{{id=\"{}\",tenant=\"{}\"}} {}\n",
+            inst.id, tenant, mem_bytes
+        ));
+        metrics_items.push(json!({
+            "id": inst.id,
+            "name": inst.name,
+            "tenantId": tenant,
+            "package": inst.package,
+            "version": inst.version,
+            "status": inst.status,
+            "cpuUsage": inst.cpu,
+            "memory": mem_bytes,
+        }));
+    }
+
+    for (id, entry) in registry.iter() {
+        if seen.contains(id) {
+            continue;
+        }
+        let tenant = tenant_map
+            .get(id)
+            .cloned()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| "default".to_string());
+        if !caller.can_access_tenant(&tenant) {
+            continue;
+        }
+        prom.push_str(&format!(
+            "aether_instance_up{{id=\"{}\",tenant=\"{}\",package=\"{}\"}} 0\n",
+            id, tenant, entry.package
+        ));
+        prom.push_str(&format!(
+            "aether_instance_cpu_percent{{id=\"{}\",tenant=\"{}\"}} 0.00\n",
+            id, tenant
+        ));
+        prom.push_str(&format!(
+            "aether_instance_memory_bytes{{id=\"{}\",tenant=\"{}\"}} 0\n",
+            id, tenant
+        ));
+        metrics_items.push(json!({
+            "id": id,
+            "name": entry.name,
+            "tenantId": tenant,
+            "package": entry.package,
+            "version": entry.version,
+            "status": "STOPPED",
+            "cpuUsage": 0.0,
+            "memory": 0,
+        }));
+    }
+
+    prom.push_str(&format!(
+        "aether_instances_total {}\n",
+        metrics_items.len()
+    ));
+
+    if wants_json {
+        let mem = snapshot
+            .get("memoryStats")
+            .cloned()
+            .unwrap_or(ConfigValue::Null);
+        Json(json!({
+            "success": true,
+            "scope": caller.tenant_id(),
+            "instancesCount": metrics_items.len(),
+            "instances": metrics_items,
+            "hostMemory": if caller.is_global_scope() { mem } else { ConfigValue::Null }
+        }))
+        .into_response()
+    } else {
+        (
+            [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+            prom,
+        )
+            .into_response()
+    }
 }
 
 pub async fn handle_install_container_tool() -> Json<ActionResponse> {
@@ -550,7 +718,7 @@ pub struct ConfigRuntimePayload {
 }
 
 impl FromJson for ConfigRuntimePayload {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(ConfigRuntimePayload {
             runtime: val.get_as("runtime")?,
         })
@@ -591,7 +759,7 @@ pub struct SaveConfigPayload {
 }
 
 impl FromJson for SaveConfigPayload {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(SaveConfigPayload {
             runtime: val.get_or_default("runtime"),
             api_bind: val.get_flexible("apiBind").or_else(|| val.get_flexible("api_bind")).and_then(|v| v.as_str().map(|s| s.to_string())).unwrap_or_default(),
@@ -656,7 +824,7 @@ pub struct SaveRawConfigPayload {
 }
 
 impl FromJson for SaveRawConfigPayload {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(SaveRawConfigPayload {
             content: val.get_as("content")?,
         })
@@ -726,7 +894,7 @@ pub struct SaveRegistryPayload {
 }
 
 impl FromJson for SaveRegistryPayload {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(SaveRegistryPayload {
             name: val.get_as("name")?,
             url: val.get_as("url")?,
@@ -740,7 +908,7 @@ pub struct DeleteRegistryPayload {
 }
 
 impl FromJson for DeleteRegistryPayload {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(DeleteRegistryPayload {
             name: val.get_as("name")?,
         })
@@ -753,7 +921,7 @@ pub struct SaveOrganizationPayload {
 }
 
 impl FromJson for SaveOrganizationPayload {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(SaveOrganizationPayload {
             scope: val.get_as("scope")?,
             registry: val.get_as("registry")?,
@@ -766,7 +934,7 @@ pub struct DeleteOrganizationPayload {
 }
 
 impl FromJson for DeleteOrganizationPayload {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(DeleteOrganizationPayload {
             scope: val.get_as("scope")?,
         })
@@ -893,7 +1061,7 @@ pub struct NpmViewPayload {
 }
 
 impl FromJson for NpmViewPayload {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(NpmViewPayload {
             package: val.get_as("package")?,
         })
@@ -958,7 +1126,7 @@ pub struct ServiceActionPayload {
 }
 
 impl FromJson for ServiceActionPayload {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(ServiceActionPayload {
             name: val.get_as("name")?,
         })
@@ -1113,7 +1281,7 @@ pub struct AuditQuery {
 }
 
 impl FromJson for AuditQuery {
-    fn from_json(val: &ConfigValue) -> Result<Self, String> {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(AuditQuery {
             limit: val.get_as_opt("limit")?,
         })

@@ -1,8 +1,8 @@
 #![allow(unused_parens)]
 
 use crate::types;
-use webergency_stack_core::http::{HttpClient, ClientResponse};
-use webergency_stack_core::config::{json, ConfigValue, FromJson, ToJson};
+use webergency_stack_core::net::http::{HttpClient, ClientResponse};
+use webergency_stack_core::codec::{json, ConfigValue, FromJson, ToJson};
 use webergency_stack_core::json;
 
 #[derive(Clone)]
@@ -73,12 +73,10 @@ pub fn parse_cert_check_failure( json: &ConfigValue ) -> Option<Vec<String>>
 fn extract_response_error( resp: &ClientResponse ) -> String
 {
     if let Ok( val ) = json::from_slice::<ConfigValue>( &resp.body )
-    {
-        if let Some( err ) = val.get( "error" ).and_then( |e| e.as_str() )
+        && let Some( err ) = val.get( "error" ).and_then( |e| e.as_str() )
         {
             return err.to_string();
         }
-    }
     format!( "HTTP error {}", resp.status_code )
 }
 
@@ -157,62 +155,32 @@ impl DaemonClient
         self.execute( "POST", path_or_url, Some( body ), Some( timeout ) )
     }
 
-    fn open_sse_stream(
-        &self,
-        path_and_query: &str,
-    ) -> Result<std::io::BufReader<std::net::TcpStream>, String>
+    fn build_http_client( &self, timeout: Option<std::time::Duration> ) -> HttpClient
     {
-        use std::io::{BufRead, BufReader, Write};
-        use std::net::TcpStream;
-
-        let host = self.base_url
-            .strip_prefix( "http://" )
-            .unwrap_or( &self.base_url );
-        let host = host.strip_prefix( "https://" ).unwrap_or( host );
-
-        let mut stream = TcpStream::connect( host )
-            .map_err( |e| format!( "Failed to connect to {}: {}", host, e ) )?;
-
-        let mut req = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\nConnection: close\r\n",
-            path_and_query, host
-        );
+        let mut client = HttpClient::new();
+        if let Some( t ) = timeout
+        {
+            client = client.timeout( t );
+        }
         if let Some( ref header ) = credential_header( &self.token, &self.session )
         {
-            req.push_str( &format!( "Authorization: {}\r\n", header ) );
+            client = client.header( "Authorization", header );
         }
-        req.push_str( "\r\n" );
+        client
+    }
 
-        stream.write_all( req.as_bytes() )
-            .map_err( |e| format!( "Failed to write request: {}", e ) )?;
-
-        let mut reader = BufReader::new( stream );
-
-        // Verify status code line (must be 200)
-        let mut status_line = String::new();
-        reader.read_line( &mut status_line )
-            .map_err( |e| format!( "Failed to read response status: {}", e ) )?;
-        let parts: Vec<&str> = status_line.split_whitespace().collect();
-        if( parts.len() < 2 || parts[1] != "200" )
-        {
-            return Err( format!( "Server returned error: {}", status_line.trim() ) );
-        }
-
-        // Consume headers until empty line
-        loop
-        {
-            let mut header_line = String::new();
-            if( reader.read_line( &mut header_line ).map_err( |e| e.to_string() )? == 0 )
-            {
-                break;
-            }
-            if( header_line.trim().is_empty() )
-            {
-                break;
-            }
-        }
-
-        Ok( reader )
+    fn execute_sse_stream<F>(
+        &self,
+        path_and_query: &str,
+        on_line: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut( &str ),
+    {
+        let url = format!( "{}{}", self.base_url, path_and_query );
+        self.build_http_client( None )
+            .stream_sse_lines( &url, on_line )
+            .map_err( |e| e.to_string() )
     }
 
     fn execute_post_stream<F>(
@@ -220,147 +188,26 @@ impl DaemonClient
         path_and_query: &str,
         payload: &ConfigValue,
         timeout: std::time::Duration,
-        mut on_line: F,
+        on_line: F,
     ) -> Result<(), String>
     where
         F: FnMut( &str ),
     {
-        use std::io::{BufRead, Read, Write};
-        use std::net::TcpStream;
-
-        let host = self.base_url
-            .strip_prefix( "http://" )
-            .unwrap_or( &self.base_url );
-        let host = host.strip_prefix( "https://" ).unwrap_or( host );
-
+        let url = format!( "{}{}", self.base_url, path_and_query );
         let body = json::to_vec( payload );
-
-        let stream = TcpStream::connect( host )
-            .map_err( |e| format!( "Failed to connect to {}: {}", host, e ) )?;
-        stream.set_read_timeout( Some( timeout ) ).ok();
-        stream.set_write_timeout( Some( timeout ) ).ok();
-
-        let mut req = format!(
-            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-            path_and_query, host, body.len()
-        );
-        if let Some( ref header ) = credential_header( &self.token, &self.session )
-        {
-            req.push_str( &format!( "Authorization: {}\r\n", header ) );
-        }
-        req.push_str( "\r\n" );
-
-        let mut writer = stream.try_clone().map_err( |e| e.to_string() )?;
-        writer.write_all( req.as_bytes() )
-            .map_err( |e| format!( "Failed to write request: {}", e ) )?;
-        writer.write_all( &body )
-            .map_err( |e| format!( "Failed to write body: {}", e ) )?;
-
-        let mut reader = std::io::BufReader::new( stream );
-
-        // Read status line
-        let mut status_line = String::new();
-        reader.read_line( &mut status_line )
-            .map_err( |e| format!( "Failed to read response status: {}", e ) )?;
-        let status_code: u16 = status_line
-            .split_whitespace()
-            .nth( 1 )
-            .and_then( |s| s.parse().ok() )
-            .unwrap_or( 500 );
-
-        // Read headers to determine chunked encoding
-        let mut is_chunked = false;
-        loop
-        {
-            let mut header_line = String::new();
-            if( reader.read_line( &mut header_line ).map_err( |e| e.to_string() )? == 0 )
-            {
-                break;
-            }
-            let trimmed = header_line.trim();
-            if( trimmed.is_empty() )
-            {
-                break;
-            }
-            if( trimmed.to_ascii_lowercase().starts_with( "transfer-encoding:" ) && trimmed.to_ascii_lowercase().contains( "chunked" ) )
-            {
-                is_chunked = true;
-            }
-        }
-
-        if( status_code >= 400 )
-        {
-            let mut err_body = String::new();
-            reader.read_to_string( &mut err_body ).ok();
-            if let Ok( v ) = json::from_str::<ConfigValue>( &err_body )
-            {
-                if let Some( err ) = v.get( "error" ).and_then( |e| e.as_str() )
-                {
-                    return Err( err.to_string() );
-                }
-            }
-            return Err( format!( "HTTP error {}", status_code ) );
-        }
-
-        if( is_chunked )
-        {
-            loop
-            {
-                let mut size_line = String::new();
-                if( reader.read_line( &mut size_line ).map_err( |e| e.to_string() )? == 0 )
-                {
-                    break;
-                }
-                let trimmed_size = size_line.trim();
-                if( trimmed_size.is_empty() )
-                {
-                    continue;
-                }
-                let chunk_size = usize::from_str_radix( trimmed_size, 16 )
-                    .map_err( |e| format!( "Invalid chunk size {}: {}", trimmed_size, e ) )?;
-                if( chunk_size == 0 )
-                {
-                    break;
-                }
-
-                let mut chunk_buf = vec![0u8; chunk_size];
-                reader.read_exact( &mut chunk_buf )
-                    .map_err( |e| format!( "Failed to read chunk of size {}: {}", chunk_size, e ) )?;
-
-                // Read trailing \r\n after chunk
-                let mut crlf = [0u8; 2];
-                reader.read_exact( &mut crlf ).ok();
-
-                let chunk_str = String::from_utf8_lossy( &chunk_buf );
-                for line in chunk_str.lines()
-                {
-                    let trimmed = line.trim();
-                    if( !trimmed.is_empty() )
-                    {
-                        on_line( trimmed );
-                    }
-                }
-            }
-        }
-        else
-        {
-            for line_res in reader.lines()
-            {
-                match line_res
-                {
-                    Ok( line ) => {
-                        let trimmed = line.trim();
-                        if( !trimmed.is_empty() )
+        self.build_http_client( Some( timeout ) )
+            .header( "Content-Type", "application/json" )
+            .post_stream_lines( &url, &body, on_line )
+            .map_err( |e| {
+                let msg = e.to_string();
+                if let Some( idx ) = msg.find( '{' )
+                    && let Ok( v ) = json::from_str::<ConfigValue>( &msg[idx..] )
+                        && let Some( err ) = v.get( "error" ).and_then( |err_v| err_v.as_str() )
                         {
-                            on_line( trimmed );
+                            return err.to_string();
                         }
-                    }
-                    Err( _ ) => break,
-                }
-            }
-        }
-
-        Ok( () )
+                msg
+            } )
     }
 
     fn sign_in_from_env( &mut self )
@@ -396,10 +243,29 @@ impl DaemonClient
         Ok( () )
     }
 
+    #[allow(dead_code)]
     pub fn create_user( &self, name: &str, password: &str, role: &str ) -> Result<(), String>
     {
+        self.create_user_scoped( name, password, role, None, None )
+    }
+
+    pub fn create_user_scoped(
+        &self,
+        name: &str,
+        password: &str,
+        role: &str,
+        tenant_id: Option<&str>,
+        permissions: Option<Vec<String>>,
+    ) -> Result<(), String>
+    {
         let url = format!( "{}/api/users", self.base_url );
-        let payload = json!({ "name": name, "password": password, "role": role });
+        let payload = json!({
+            "name": name,
+            "password": password,
+            "role": role,
+            "tenantId": tenant_id,
+            "permissions": permissions
+        });
         let resp = self.http_post_json( &url, &payload )?;
         if( !resp.is_success() )
         {
@@ -414,6 +280,96 @@ impl DaemonClient
         {
             Err( json["error"].as_str().unwrap_or( "create user failed" ).to_string() )
         }
+    }
+
+    pub fn list_users( &self, tenant: Option<&str> ) -> Result<Vec<ConfigValue>, String>
+    {
+        let url = match tenant
+        {
+            Some( t ) if !t.trim().is_empty() => format!( "{}/api/users?tenant={}", self.base_url, t ),
+            _ => format!( "{}/api/users", self.base_url ),
+        };
+        let resp = self.http_get( &url )?;
+        if( !resp.is_success() )
+        {
+            return Err( extract_response_error( &resp ) );
+        }
+        let json: ConfigValue = json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
+        Ok( json["users"].as_array().cloned().unwrap_or_default() )
+    }
+
+    pub fn remove_user( &self, name: &str ) -> Result<(), String>
+    {
+        let url = format!( "{}/api/users/remove", self.base_url );
+        let payload = json!({ "name": name });
+        let resp = self.http_post_json( &url, &payload )?;
+        if( !resp.is_success() )
+        {
+            return Err( extract_response_error( &resp ) );
+        }
+        Ok( () )
+    }
+
+    pub fn create_api_key(
+        &self,
+        name: &str,
+        role: Option<&str>,
+        tenant_id: Option<&str>,
+        permissions: Option<Vec<String>>,
+    ) -> Result<ConfigValue, String>
+    {
+        let url = format!( "{}/api/apikeys", self.base_url );
+        let payload = json!({
+            "name": name,
+            "role": role,
+            "tenantId": tenant_id,
+            "permissions": permissions
+        });
+        let resp = self.http_post_json( &url, &payload )?;
+        if( !resp.is_success() )
+        {
+            return Err( extract_response_error( &resp ) );
+        }
+        json::from_slice( &resp.body ).map_err( |e| e.to_string() )
+    }
+
+    pub fn list_api_keys( &self, tenant: Option<&str> ) -> Result<Vec<ConfigValue>, String>
+    {
+        let url = match tenant
+        {
+            Some( t ) if !t.trim().is_empty() => format!( "{}/api/apikeys?tenant={}", self.base_url, t ),
+            _ => format!( "{}/api/apikeys", self.base_url ),
+        };
+        let resp = self.http_get( &url )?;
+        if( !resp.is_success() )
+        {
+            return Err( extract_response_error( &resp ) );
+        }
+        let json: ConfigValue = json::from_slice( &resp.body ).map_err( |e| e.to_string() )?;
+        Ok( json["keys"].as_array().cloned().unwrap_or_default() )
+    }
+
+    pub fn revoke_api_key( &self, id_or_name: &str ) -> Result<(), String>
+    {
+        let url = format!( "{}/api/apikeys/revoke", self.base_url );
+        let payload = json!({ "id": id_or_name });
+        let resp = self.http_post_json( &url, &payload )?;
+        if( !resp.is_success() )
+        {
+            return Err( extract_response_error( &resp ) );
+        }
+        Ok( () )
+    }
+
+    pub fn fetch_metrics( &self ) -> Result<ConfigValue, String>
+    {
+        let url = format!( "{}/api/metrics", self.base_url );
+        let resp = self.http_get( &url )?;
+        if( !resp.is_success() )
+        {
+            return Err( extract_response_error( &resp ) );
+        }
+        json::from_slice( &resp.body ).map_err( |e| e.to_string() )
     }
 
     pub fn fetch_daemon_config_raw( &self ) -> Result<String, String>
@@ -575,13 +531,13 @@ impl DaemonClient
             selected_service,
             log_lines_count
         );
-        let resp = self.http_get( &url ).map_err( |e| Box::<dyn std::error::Error>::from( e ) )?;
+        let resp = self.http_get( &url ).map_err( Box::<dyn std::error::Error>::from )?;
         if( !resp.is_success() )
         {
             return Err( Box::<dyn std::error::Error>::from( extract_response_error( &resp ) ) );
         }
         let state: types::StateResponse = json::from_slice( &resp.body )
-            .map_err( |e| Box::<dyn std::error::Error>::from( e ) )?;
+            .map_err( Box::<dyn std::error::Error>::from )?;
         Ok( state )
     }
 
@@ -589,12 +545,10 @@ impl DaemonClient
     {
         let url = format!( "{}{}", self.base_url, endpoint );
         if let Ok( resp ) = self.http_post_json( &url, &body )
-        {
-            if let Ok( json ) = json::from_slice::<ConfigValue>( &resp.body )
+            && let Ok( json ) = json::from_slice::<ConfigValue>( &resp.body )
             {
                 return json.get( "success" ).and_then( |v| v.as_bool() ).unwrap_or( false );
             }
-        }
         false
     }
 
@@ -942,37 +896,30 @@ impl DaemonClient
             let mut backoff = std::time::Duration::from_millis( 100 );
             loop
             {
-                match client.open_sse_stream( "/api/events" )
-                {
-                    Ok( reader ) => {
-                        backoff = std::time::Duration::from_millis( 100 );
-                        use std::io::BufRead;
-                        for line_res in reader.lines()
-                        {
-                            match line_res
-                            {
-                                Ok( line ) => {
-                                    let trimmed = line.trim();
-                                    if let Some( data ) = trimmed.strip_prefix( "data:" )
-                                    {
-                                        let json_str = data.trim();
-                                        if( !json_str.is_empty() )
-                                        {
-                                            if let Ok( event ) = json::from_str::<types::DaemonEvent>( json_str )
-                                             {
-                                                if( tx.send( crate::terminal::TaskResult::DaemonEvent( event ) ).is_err() )
-                                                {
-                                                    return;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                Err( _ ) => break,
-                            }
-                        }
+                let mut channel_closed = false;
+                let res = client.execute_sse_stream( "/api/events", |line| {
+                    if channel_closed {
+                        return;
                     }
-                    Err( _ ) => {}
+                    let trimmed = line.trim();
+                    if let Some( data ) = trimmed.strip_prefix( "data:" )
+                    {
+                        let json_str = data.trim();
+                        if( !json_str.is_empty() )
+                            && let Ok( event ) = json::from_str::<types::DaemonEvent>( json_str )
+                                &&( tx.send( crate::terminal::TaskResult::DaemonEvent( event ) ).is_err() )
+                                {
+                                    channel_closed = true;
+                                }
+                    }
+                } );
+                if channel_closed
+                {
+                    return;
+                }
+                if res.is_ok()
+                {
+                    backoff = std::time::Duration::from_millis( 100 );
                 }
 
                 std::thread::sleep( backoff );
@@ -1279,46 +1226,59 @@ impl DaemonClient
         }
     }
 
+    #[allow(dead_code)]
     pub fn stream_instance_logs( &self, id: &str, use_color: bool, replica: Option<usize> ) -> Result<(), String>
     {
-        use std::io::BufRead;
+        self.stream_instance_logs_filtered( id, use_color, replica, None )
+    }
+
+    pub fn stream_instance_logs_filtered(
+        &self,
+        id: &str,
+        use_color: bool,
+        replica: Option<usize>,
+        grep: Option<&str>,
+    ) -> Result<(), String>
+    {
         let real_id = self.resolve_instance_id( id ).unwrap_or_else( |_| id.to_string() );
         let mut path = format!( "/api/instance/{}/logs/stream", real_id );
         if let Some( rep ) = replica
         {
             path.push_str( &format!( "?replica={}", rep ) );
         }
-        let reader = self.open_sse_stream( &path )
-            .map_err( |e| format!( "Failed to connect to log stream: {}", e ) )?;
-
-        for line_res in reader.lines()
-        {
-            match line_res
+        let matcher = grep
+            .filter( |g| !g.is_empty() )
+            .map( webergency_stack_core::cli::tui::RegexMatcher::new );
+        self.execute_sse_stream( &path, |line| {
+            let trimmed = line.trim();
+            if let Some( data ) = trimmed.strip_prefix( "data:" )
             {
-                Ok( line ) => {
-                    let trimmed = line.trim();
-                    if let Some( data ) = trimmed.strip_prefix( "data:" )
-                    {
-                        let data_str = data.trim();
-                        if let Ok( val ) = json::from_str::<ConfigValue>( data_str )
-                        {
-                            if let Some( text ) = val.get( "line" ).and_then( |l| l.as_str() )
-                            {
-                                println!( "{}", aether_common::system::utils::format_log_line( text, use_color ) );
-                            }
-                        }
-                        else if( !data_str.is_empty() )
-                        {
-                            println!( "{}", aether_common::system::utils::format_log_line( data_str, use_color ) );
-                        }
-                    }
+                let data_str = data.trim();
+                let raw_text = if let Ok( val ) = json::from_str::<ConfigValue>( data_str )
+                {
+                    val.get( "line" ).and_then( |l| l.as_str() ).map( |s| s.to_string() )
                 }
-                Err( e ) => {
-                    return Err( format!( "Error reading log stream: {}", e ) );
+                else if( !data_str.is_empty() )
+                {
+                    Some( data_str.to_string() )
+                }
+                else
+                {
+                    None
+                };
+
+                if let Some( text ) = raw_text
+                {
+                    if let Some( ref m ) = matcher
+                        && !m.is_match( &webergency_stack_core::cli::tui::strip_ansi( &text ) )
+                    {
+                        return;
+                    }
+                    println!( "{}", aether_common::system::utils::format_log_line( &text, use_color ) );
                 }
             }
-        }
-        Ok( () )
+        } )
+        .map_err( |e| format!( "Failed to connect to log stream: {}", e ) )
     }
 
     pub fn get_instance_allowlist( &self, id: &str ) -> Result<AllowlistInfo, String>
@@ -1418,44 +1378,31 @@ impl DaemonClient
         filter: Option<&str>,
     ) -> Result<(), String>
     {
-        use std::io::BufRead;
         let real_id = self.resolve_instance_id( id ).unwrap_or_else( |_| id.to_string() );
         let mut path = format!( "/api/instance/{}/egress/stream", real_id );
         if let Some( f ) = filter
         {
             path.push_str( &format!( "?filter={}", f ) );
         }
-        let reader = self.open_sse_stream( &path )
-            .map_err( |e| format!( "Failed to connect to egress stream: {}", e ) )?;
-
-        for line_res in reader.lines()
-        {
-            match line_res
+        self.execute_sse_stream( &path, |line| {
+            let trimmed = line.trim();
+            if let Some( data ) = trimmed.strip_prefix( "data:" )
             {
-                Ok( line ) => {
-                    let trimmed = line.trim();
-                    if let Some( data ) = trimmed.strip_prefix( "data:" )
+                let data_str = data.trim();
+                if let Ok( val ) = json::from_str::<ConfigValue>( data_str )
+                {
+                    if let Some( text ) = val.get( "line" ).and_then( |l| l.as_str() )
                     {
-                        let data_str = data.trim();
-                        if let Ok( val ) = json::from_str::<ConfigValue>( data_str )
-                        {
-                            if let Some( text ) = val.get( "line" ).and_then( |l| l.as_str() )
-                            {
-                                println!( "{}", aether_common::system::utils::format_egress_line( text, use_color ) );
-                            }
-                        }
-                        else if( !data_str.is_empty() )
-                        {
-                            println!( "{}", aether_common::system::utils::format_egress_line( data_str, use_color ) );
-                        }
+                        println!( "{}", aether_common::system::utils::format_egress_line( text, use_color ) );
                     }
                 }
-                Err( e ) => {
-                    return Err( format!( "Error reading egress stream: {}", e ) );
+                else if( !data_str.is_empty() )
+                {
+                    println!( "{}", aether_common::system::utils::format_egress_line( data_str, use_color ) );
                 }
             }
-        }
-        Ok( () )
+        } )
+        .map_err( |e| format!( "Failed to connect to egress stream: {}", e ) )
     }
 }
 
@@ -1483,7 +1430,7 @@ impl ToJson for AllowlistInfo
 
 impl FromJson for AllowlistInfo
 {
-    fn from_json( val: &ConfigValue ) -> Result<Self, String>
+    fn from_json( val: &ConfigValue ) -> Result<Self, webergency_stack_core::error::CodecError>
     {
         Ok( AllowlistInfo {
             success: val.get_or_default( "success" ),
