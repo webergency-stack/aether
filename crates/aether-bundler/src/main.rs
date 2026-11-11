@@ -1594,35 +1594,6 @@ mod tests {
     };
     use webergency_stack_core::storage::archive::ZipWriter;
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    struct EmptyPathGuard {
-        prev_path: Option<std::ffi::OsString>,
-    }
-
-    impl EmptyPathGuard {
-        fn enter() -> Self {
-            let prev_path = env::var_os("PATH");
-            // SAFETY: serialized via ENV_LOCK in unit tests.
-            unsafe {
-                env::set_var("PATH", "");
-            }
-            Self { prev_path }
-        }
-    }
-
-    impl Drop for EmptyPathGuard {
-        fn drop(&mut self) {
-            // SAFETY: serialized via ENV_LOCK in unit tests.
-            unsafe {
-                match self.prev_path.take() {
-                    Some(val) => env::set_var("PATH", val),
-                    None => env::remove_var("PATH"),
-                }
-            }
-        }
-    }
-
     fn read_http_request_with_body<R: Read>(
         stream: &mut R,
     ) -> (String, Vec<(String, String)>, Vec<u8>) {
@@ -1845,8 +1816,37 @@ container:
 
     #[test]
     fn test_e2e_pure_rust_bundler_npm_zip_tgz_s3_https_and_sftp_retirement_with_empty_path() {
-        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let _empty_path = EmptyPathGuard::enter();
+        if std::env::var_os("AETHER_EMPTY_PATH_CHILD").is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let output = std::process::Command::new(exe)
+                .env("PATH", "")
+                .env("AETHER_EMPTY_PATH_CHILD", "1")
+                .arg("--exact")
+                .arg(
+                    "tests::test_e2e_pure_rust_bundler_npm_zip_tgz_s3_https_and_sftp_retirement_with_empty_path",
+                )
+                .arg("--nocapture")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "Empty-PATH child test failed ({}):\n{}\n{}",
+                output.status,
+                stdout,
+                stderr
+            );
+            assert!(
+                stdout.contains("1 passed"),
+                "Expected 1 test to run in child:\n{}\n{}",
+                stdout,
+                stderr
+            );
+            return;
+        }
+        assert_eq!(env::var("AETHER_EMPTY_PATH_CHILD").as_deref(), Ok("1"));
+        assert!(env::var("PATH").unwrap_or_default().is_empty());
 
         let kp = Ed25519Keypair::from_seed(&[0x93u8; 32]);
         let (cert_der, _) =

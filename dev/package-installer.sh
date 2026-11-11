@@ -7,7 +7,11 @@ if [ "$1" = "--bump" ] || [ "$1" = "--patch" ]; then
     ./dev/bump-version.sh
 fi
 
-VERSION=$(grep '^version = ' aether-common/Cargo.toml | head -1 | cut -d '"' -f 2)
+CARGO_TOML="aether-common/Cargo.toml"
+if [ ! -f "$CARGO_TOML" ]; then
+    CARGO_TOML="crates/aether-common/Cargo.toml"
+fi
+VERSION=$(grep '^version = ' "$CARGO_TOML" | head -1 | cut -d '"' -f 2)
 
 # Checks
 BINARIES=("aether-daemon" "aether-sandbox" "aether-cli" "aether-bundler")
@@ -41,12 +45,12 @@ echo "=== Aether System Installer ==="
 echo "--> Checking system dependencies..."
 if command -v apt-get &> /dev/null; then
     apt-get update -y
-    apt-get install -y podman nftables iproute2 nginx certbot python3-certbot-nginx logrotate
+    apt-get install -y podman nftables iproute2 nginx certbot python3-certbot-nginx logrotate tar gzip
 elif command -v yum &> /dev/null || command -v dnf &> /dev/null; then
     PKG_MAN=$(command -v dnf || command -v yum)
-    $PKG_MAN install -y podman nftables iproute-tc nginx certbot python3-certbot-nginx logrotate
+    $PKG_MAN install -y podman nftables iproute-tc nginx certbot python3-certbot-nginx logrotate tar gzip
 else
-    echo "Warning: Could not detect apt, yum, or dnf. Please ensure podman, nftables, iproute2, and nginx are installed manually."
+    echo "Warning: Could not detect apt, yum, or dnf. Please ensure podman, nftables, iproute2, nginx, tar, and gzip are installed manually."
 fi
 
 # Ensure nginx is enabled and running

@@ -1,5 +1,3 @@
-#![allow(unused_parens)]
-
 use crate::system::config::get_instances_path;
 use crate::system::nftables::{generate_nftables_rules, validate_network_interface};
 use crate::system::nginx::validate_nginx_parameters;
@@ -9,9 +7,20 @@ use crate::system::utils::{
     resolve_managed_backup_path, validate_safe_identifier,
 };
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::io::{BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
 use webergency_stack_core::codec::{ConfigValue, FromJson, ToJson};
-use webergency_stack_core::storage::{TarBuilder, gzip_compress, gzip_decompress};
+use webergency_stack_core::storage::archive::{
+    ArchiveExtractOptions, ArchiveLimits, TarStreamWriter, read_tar_file,
+    safe_extract_tar_gz_file_with_options,
+};
+use webergency_stack_core::storage::{GzipDecoder, GzipEncoder};
+
+const INSTANCE_BACKUP_ARCHIVE_LIMITS: ArchiveLimits = ArchiveLimits {
+    max_entries: 1_000_000,
+    max_single_file_bytes: 64 * 1024 * 1024 * 1024,
+    max_total_uncompressed_bytes: 256 * 1024 * 1024 * 1024,
+};
 
 #[derive(Debug, Clone)]
 pub struct BackupMetadata {
@@ -65,7 +74,7 @@ pub fn create_instance_backup(
     let instances_path = get_instances_path();
     let instance_dir = instances_path.join(instance_id);
 
-    if (!instance_dir.exists() && entry.is_none()) {
+    if !instance_dir.exists() && entry.is_none() {
         return Err(format!(
             "Instance '{}' not found on filesystem or registry",
             instance_id
@@ -98,10 +107,14 @@ pub fn create_instance_backup(
         secrets_omitted_for_backup(passphrase, instance_dir.join(".env.enc").exists());
 
     let build_result: Result<(), String> = (|| {
-        let mut tar_buf = Vec::new();
-        let mut tar = TarBuilder::new(&mut tar_buf);
+        let tmp_file = fs::File::create(&tmp_backup_path)
+            .map_err(|e| format!("Failed to create temporary backup file: {}", e))?;
+        let buf_writer = BufWriter::new(tmp_file);
+        let gz = GzipEncoder::new(buf_writer)
+            .map_err(|e| format!("Failed to initialize gzip encoder: {}", e))?;
+        let mut tar = TarStreamWriter::new(gz);
 
-        // 1. Add metadata
+        // 1. Add metadata first so streaming archive inspection can stop immediately
         let has_portable_secrets = passphrase.is_some();
         let meta = BackupMetadata {
             instance_id: instance_id.to_string(),
@@ -125,17 +138,27 @@ pub fn create_instance_backup(
                 .map_err(|e| format!("Failed to append secrets.backup.enc to tar: {}", e))?;
         }
 
-        if (instance_dir.exists()) {
+        if instance_dir.exists() {
+            tar.append_dir("instance", 0o755)
+                .map_err(|e| format!("Failed to append instance directory to tar: {}", e))?;
             append_dir_excluding_secrets(&mut tar, "instance", &instance_dir)?;
         }
 
-        tar.finish()
+        let gz = tar
+            .finish()
             .map_err(|e| format!("Tar finalization failed: {}", e))?;
-
-        let compressed = gzip_compress(&tar_buf);
-
-        fs::write(&tmp_backup_path, compressed)
-            .map_err(|e| format!("Failed to write backup: {}", e))?;
+        let mut buf_writer = gz
+            .finish()
+            .map_err(|e| format!("Gzip finalization failed: {}", e))?;
+        buf_writer
+            .flush()
+            .map_err(|e| format!("Failed to flush backup writer: {}", e))?;
+        let tmp_file = buf_writer
+            .into_inner()
+            .map_err(|e| format!("Failed to finalize backup buffer: {}", e.error()))?;
+        tmp_file
+            .sync_all()
+            .map_err(|e| format!("Failed to sync backup file: {}", e))?;
 
         Ok(())
     })();
@@ -163,30 +186,43 @@ pub fn secrets_omitted_for_backup(passphrase: Option<&str>, env_enc_exists: bool
     passphrase.is_none() && env_enc_exists
 }
 
+fn is_excluded_secret_filename(fname: &str) -> bool {
+    fname == ".env"
+        || fname == ".env.enc"
+        || fname == ".env.portable"
+        || fname.starts_with(".env.enc.tmp")
+        || fname == "master.key"
+}
+
 fn sanitize_config_json_bytes(raw: &[u8]) -> Vec<u8> {
     if let Ok(mut val) = webergency_stack_core::codec::json::from_slice::<ConfigValue>(raw)
         && let Some(obj) = val.as_object_mut()
-        && (obj.remove("variables").is_some())
+        && obj.remove("variables").is_some()
     {
         return webergency_stack_core::codec::json::to_vec(&val);
     }
     raw.to_vec()
 }
 
-fn append_dir_excluding_secrets<W: std::io::Write>(
-    tar: &mut TarBuilder<W>,
+fn append_dir_excluding_secrets<W: Write>(
+    tar: &mut TarStreamWriter<W>,
     tar_path: &str,
     src: &Path,
 ) -> Result<(), String> {
-    if (!src.is_dir()) {
+    if !src.is_dir() {
         return Ok(());
     }
 
+    let mut entries = Vec::new();
     for entry_res in fs::read_dir(src).map_err(|e| e.to_string())? {
-        let entry = entry_res.map_err(|e| e.to_string())?;
+        entries.push(entry_res.map_err(|e| e.to_string())?);
+    }
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
         let file_type = entry.file_type().map_err(|e| e.to_string())?;
 
-        if (file_type.is_symlink()) {
+        if file_type.is_symlink() {
             continue;
         }
 
@@ -194,64 +230,27 @@ fn append_dir_excluding_secrets<W: std::io::Write>(
         let fname = entry.file_name();
         let fname_str = fname.to_string_lossy();
 
-        if (fname_str == ".env"
-            || fname_str == ".env.enc"
-            || fname_str == ".env.portable"
-            || fname_str.starts_with(".env.enc.tmp")
-            || fname_str == "master.key")
-        {
+        if is_excluded_secret_filename(&fname_str) {
             continue;
         }
 
         let rel_path = format!("{}/{}", tar_path, fname_str);
 
-        if (file_type.is_dir()) {
+        if file_type.is_dir() {
+            tar.append_dir(&rel_path, 0o755)
+                .map_err(|e| e.to_string())?;
             append_dir_excluding_secrets(tar, &rel_path, &path)?;
-        } else if (fname_str == "config.json") {
-            let raw = fs::read(&path).map_err(|e| e.to_string())?;
-            let sanitized = sanitize_config_json_bytes(&raw);
-            tar.append_file(&rel_path, &sanitized, 0o644)
-                .map_err(|e| e.to_string())?;
-        } else {
-            let data = fs::read(&path).map_err(|e| e.to_string())?;
-            tar.append_file(&rel_path, &data, 0o644)
-                .map_err(|e| e.to_string())?;
-        }
-    }
-
-    Ok(())
-}
-
-fn validate_tar_entry_path(path: &Path) -> Result<(), String> {
-    if (path.as_os_str().is_empty() || path.is_absolute()) {
-        return Err(format!("Disallowed archive entry path: {:?}", path));
-    }
-
-    let mut has_normal = false;
-
-    for comp in path.components() {
-        match comp {
-            Component::Normal(part) => {
-                let s = part.to_string_lossy();
-
-                if (s.is_empty() || s.contains('\0') || s.contains('\\')) {
-                    return Err(format!("Disallowed archive entry component in {:?}", path));
-                }
-
-                has_normal = true;
-            }
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(format!(
-                    "Path traversal detected in archive entry: {:?}",
-                    path
-                ));
+        } else if file_type.is_file() {
+            if fname_str == "config.json" {
+                let raw = fs::read(&path).map_err(|e| e.to_string())?;
+                let sanitized = sanitize_config_json_bytes(&raw);
+                tar.append_file(&rel_path, &sanitized, 0o644)
+                    .map_err(|e| e.to_string())?;
+            } else {
+                tar.append_path(&rel_path, &path)
+                    .map_err(|e| e.to_string())?;
             }
         }
-    }
-
-    if (!has_normal) {
-        return Err(format!("Empty archive entry path: {:?}", path));
     }
 
     Ok(())
@@ -279,92 +278,56 @@ fn validate_restored_entry(instance_id: &str, entry: &InstanceEntry) -> Result<(
     Ok(())
 }
 
-fn unpack_backup_tar(
-    tar_bytes: &[u8],
-    temp_extract: &Path,
-    meta_out: &mut Option<BackupMetadata>,
-) -> Result<(), String> {
-    let mut offset = 0;
+struct TempExtractGuard(PathBuf);
 
-    while (offset + 512 <= tar_bytes.len()) {
-        let header = &tar_bytes[offset..offset + 512];
+impl Drop for TempExtractGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
-        if (header.iter().all(|&b| b == 0)) {
-            break;
-        }
+fn sanitize_extracted_backup_files(extracted_paths: &[PathBuf]) -> Result<(), String> {
+    for path in extracted_paths {
+        let sym_meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Failed inspecting extracted entry {:?}: {}",
+                    path, e
+                ));
+            }
+        };
 
-        let end = header[..100].iter().position(|&b| b == 0).unwrap_or(100);
-        let raw_name = String::from_utf8_lossy(&header[..end]).to_string();
-        let path = PathBuf::from(&raw_name);
-        validate_tar_entry_path(&path)?;
-
-        let size_str = String::from_utf8_lossy(&header[124..136]);
-        let size = u64::from_str_radix(size_str.trim().trim_matches('\0'), 8)
-            .map_err(|e| format!("Invalid tar octal size: {}", e))? as usize;
-        let typeflag = header[156];
-
-        if (typeflag != b'0' && typeflag != 0 && typeflag != b'5') {
+        if sym_meta.file_type().is_symlink() {
             return Err(format!(
-                "Archive contains disallowed entry type {:?}",
-                typeflag as char
+                "Archive contains disallowed symlink entry {:?}",
+                path
             ));
         }
 
-        let pad = if !size.is_multiple_of(512) {
-            512 - (size % 512)
-        } else {
-            0
-        };
-        let data_start = offset + 512;
-        let data_end = data_start + size;
-
-        if (data_end > tar_bytes.len()) {
-            return Err("Truncated archive entry payload".to_string());
+        if !sym_meta.is_file() {
+            continue;
         }
 
-        let raw_bytes = &tar_bytes[data_start..data_end];
+        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
 
-        if (path == Path::new("meta.json")) {
-            let parsed: BackupMetadata = webergency_stack_core::codec::json::from_slice(raw_bytes)
-                .map_err(|e| format!("Invalid meta.json in backup archive: {}", e))?;
-            *meta_out = Some(parsed);
-        } else {
-            let dest_path = temp_extract.join(&path);
+        if is_excluded_secret_filename(fname) {
+            fs::remove_file(path)
+                .map_err(|e| format!("Failed removing excluded secret file {:?}: {}", path, e))?;
+            continue;
+        }
 
-            if (typeflag == b'5') {
-                fs::create_dir_all(&dest_path)
-                    .map_err(|e| format!("Failed creating directory {:?}: {}", path, e))?;
-            } else {
-                if let Some(parent) = dest_path.parent() {
-                    fs::create_dir_all(parent).map_err(|e| {
-                        format!("Failed creating parent directory for {:?}: {}", path, e)
-                    })?;
-                }
-
-                let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-
-                if (fname == ".env"
-                    || fname == ".env.enc"
-                    || fname == ".env.portable"
-                    || fname.starts_with(".env.enc.tmp")
-                    || fname == "master.key")
-                {
-                    offset += 512 + size + pad;
-                    continue;
-                }
-
-                let to_write = if (fname == "config.json") {
-                    sanitize_config_json_bytes(raw_bytes)
-                } else {
-                    raw_bytes.to_vec()
-                };
-
-                fs::write(&dest_path, to_write)
-                    .map_err(|e| format!("Failed writing archive entry {:?}: {}", path, e))?;
+        if fname == "config.json" {
+            let raw = fs::read(path)
+                .map_err(|e| format!("Failed reading extracted config.json {:?}: {}", path, e))?;
+            let sanitized = sanitize_config_json_bytes(&raw);
+            if sanitized != raw {
+                fs::write(path, sanitized).map_err(|e| {
+                    format!("Failed writing sanitized config.json {:?}: {}", path, e)
+                })?;
             }
         }
-
-        offset += 512 + size + pad;
     }
 
     Ok(())
@@ -376,77 +339,74 @@ pub fn restore_instance_backup(
 ) -> Result<String, String> {
     let resolved_backup_path = resolve_managed_backup_path(backup_path)?;
 
-    if (!resolved_backup_path.exists()) {
+    if !resolved_backup_path.exists() {
         return Err(format!("Backup file {:?} not found", resolved_backup_path));
     }
 
-    let compressed = fs::read(&resolved_backup_path)
-        .map_err(|e| format!("Failed to open backup file: {}", e))?;
-    let tar_bytes = gzip_decompress(&compressed)
-        .map_err(|e| format!("Failed to decompress gzip archive: {}", e))?;
-
-    let mut meta: Option<BackupMetadata> = None;
     let instances_path = get_instances_path();
     let temp_extract = std::env::temp_dir().join(format!(
         "aether_restore_{}_{}",
         std::process::id(),
         webergency_stack_core::rt::time::UtcDateTime::now_nanos()
     ));
-    let _ = fs::create_dir_all(&temp_extract);
-
-    let unpack_result: Result<(), String> = unpack_backup_tar(&tar_bytes, &temp_extract, &mut meta);
-
-    if let Err(e) = unpack_result {
-        let _ = fs::remove_dir_all(&temp_extract);
-        return Err(e);
+    fs::create_dir_all(&temp_extract)
+        .map_err(|e| format!("Failed to create temporary restore directory: {}", e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&temp_extract, fs::Permissions::from_mode(0o700));
     }
+    let _cleanup = TempExtractGuard(temp_extract.clone());
 
-    let meta = match meta {
-        Some(m) => m,
-        None => {
-            let _ = fs::remove_dir_all(&temp_extract);
-            return Err("Backup archive missing meta.json".to_string());
-        }
-    };
+    let extract_options =
+        ArchiveExtractOptions::default().with_limits(INSTANCE_BACKUP_ARCHIVE_LIMITS);
+    let extracted_paths = safe_extract_tar_gz_file_with_options(
+        &resolved_backup_path,
+        &temp_extract,
+        extract_options,
+    )
+    .map_err(|e| format!("Failed to extract backup archive: {}", e))?;
+
+    sanitize_extracted_backup_files(&extracted_paths)?;
+
+    let meta_path = temp_extract.join("meta.json");
+    if !meta_path.is_file() {
+        return Err("Backup archive missing meta.json".to_string());
+    }
+    let meta_bytes = fs::read(&meta_path)
+        .map_err(|e| format!("Failed reading meta.json from backup archive: {}", e))?;
+    let meta: BackupMetadata = webergency_stack_core::codec::json::from_slice(&meta_bytes)
+        .map_err(|e| format!("Invalid meta.json in backup archive: {}", e))?;
 
     let instance_id = meta.instance_id.clone();
 
-    if let Err(e) = validate_safe_identifier(&instance_id) {
-        let _ = fs::remove_dir_all(&temp_extract);
-        return Err(format!("Invalid instance_id in backup metadata: {}", e));
-    }
+    validate_safe_identifier(&instance_id)
+        .map_err(|e| format!("Invalid instance_id in backup metadata: {}", e))?;
 
-    if let Some(ref entry) = meta.instance_info
-        && let Err(e) = validate_restored_entry(&instance_id, entry)
-    {
-        let _ = fs::remove_dir_all(&temp_extract);
-        return Err(format!("Invalid instance_info in backup metadata: {}", e));
+    if let Some(ref entry) = meta.instance_info {
+        validate_restored_entry(&instance_id, entry)
+            .map_err(|e| format!("Invalid instance_info in backup metadata: {}", e))?;
     }
 
     let extracted_instance_dir = temp_extract.join("instance");
     let target_instance_dir = instances_path.join(&instance_id);
 
-    if (target_instance_dir.exists()) {
-        let _ = fs::remove_dir_all(&temp_extract);
+    if target_instance_dir.exists() {
         return Err(format!(
             "Cannot restore: target instance directory {:?} already exists. Please remove or backup existing instance first.",
             target_instance_dir
         ));
     }
 
-    if (meta.has_portable_secrets) {
-        let pass = match passphrase {
-            Some(p) => p,
-            None => {
-                let _ = fs::remove_dir_all(&temp_extract);
-                return Err( "Backup archive contains encrypted portable secrets. A passphrase is required to restore.".to_string() );
-            }
-        };
+    if meta.has_portable_secrets {
+        let pass = passphrase.ok_or_else(|| {
+            "Backup archive contains encrypted portable secrets. A passphrase is required to restore."
+                .to_string()
+        })?;
 
         let sec_file = temp_extract.join("secrets.backup.enc");
 
-        if (!sec_file.exists()) {
-            let _ = fs::remove_dir_all(&temp_extract);
+        if !sec_file.is_file() {
             return Err(
                 "Archive claims portable secrets but secrets.backup.enc was not found".to_string(),
             );
@@ -454,39 +414,29 @@ pub fn restore_instance_backup(
 
         let raw_sec =
             fs::read(&sec_file).map_err(|e| format!("Failed reading secrets.backup.enc: {}", e))?;
-        let plaintext = match crate::system::crypto::import_secrets_with_passphrase(&raw_sec, pass)
-        {
-            Ok(pt) => pt,
-            Err(e) => {
-                let _ = fs::remove_dir_all(&temp_extract);
-                return Err(format!("Decryption failed (wrong passphrase?): {}", e));
-            }
-        };
+        let plaintext = crate::system::crypto::import_secrets_with_passphrase(&raw_sec, pass)
+            .map_err(|e| format!("Decryption failed (wrong passphrase?): {}", e))?;
 
         let vars = crate::system::crypto::parse_env_str(&plaintext);
 
-        if let Err(e) = crate::system::crypto::save_env_to_dir(&extracted_instance_dir, &vars) {
-            let _ = fs::remove_dir_all(&temp_extract);
-            return Err(format!(
-                "Failed to re-encrypt restored environment secrets: {}",
-                e
-            ));
-        }
+        crate::system::crypto::save_env_to_dir(&extracted_instance_dir, &vars)
+            .map_err(|e| format!("Failed to re-encrypt restored environment secrets: {}", e))?;
     }
 
-    if (extracted_instance_dir.exists()) {
-        if let Err(e) = fs::rename(&extracted_instance_dir, &target_instance_dir) {
-            let _ = fs::remove_dir_all(&temp_extract);
-            return Err(format!(
+    if let Some(parent) = target_instance_dir.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+
+    if extracted_instance_dir.exists() {
+        fs::rename(&extracted_instance_dir, &target_instance_dir).map_err(|e| {
+            format!(
                 "Failed to move restored files to {:?}: {}",
                 target_instance_dir, e
-            ));
-        }
+            )
+        })?;
     } else {
         let _ = fs::create_dir_all(&target_instance_dir);
     }
-
-    let _ = fs::remove_dir_all(&temp_extract);
 
     if let Some(entry) = meta.instance_info {
         let mut registry = load_instance_registry();
@@ -534,20 +484,17 @@ impl FromJson for BackupArchiveInfo {
 }
 
 fn inspect_backup_archive_meta(archive_path: &Path) -> Option<BackupMetadata> {
-    let gz_bytes = fs::read(archive_path).ok()?;
-    let tar_bytes = gzip_decompress(&gz_bytes).ok()?;
-    let meta_bytes = webergency_stack_core::storage::read_tar_file(
-        std::io::Cursor::new(&tar_bytes),
-        "meta.json",
-    )
-    .ok()??;
+    let file = fs::File::open(archive_path).ok()?;
+    let reader = BufReader::new(file);
+    let gz = GzipDecoder::new(reader);
+    let meta_bytes = read_tar_file(gz, "meta.json").ok()??;
     webergency_stack_core::codec::json::from_slice::<BackupMetadata>(&meta_bytes).ok()
 }
 
 pub fn list_managed_backups() -> Result<Vec<BackupArchiveInfo>, String> {
     let managed_dir = get_managed_backups_dir();
 
-    if (!managed_dir.exists()) {
+    if !managed_dir.exists() {
         return Ok(Vec::new());
     }
 
@@ -569,14 +516,14 @@ pub fn list_managed_backups() -> Result<Vec<BackupArchiveInfo>, String> {
             Err(_) => continue,
         };
 
-        if (!file_type.is_file() || file_type.is_symlink()) {
+        if !file_type.is_file() || file_type.is_symlink() {
             continue;
         }
 
         let path = entry.path();
         let filename = entry.file_name().to_string_lossy().to_string();
 
-        if (!filename.ends_with(".tar.gz")) {
+        if !filename.ends_with(".tar.gz") {
             continue;
         }
 
@@ -614,22 +561,25 @@ mod tests {
     use super::*;
     use crate::system::registry::{InstanceEvents, SandboxRegistryConfig};
     use crate::system::utils::set_test_managed_backups_dir;
+    use webergency_stack_core::storage::{TarBuilder, gzip_compress, gzip_decompress};
+
+    static TEST_BACKUP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn list_tar_entry_names(tar_bytes: &[u8]) -> Vec<String> {
         let mut names = Vec::new();
         let mut offset = 0;
 
-        while (offset + 512 <= tar_bytes.len()) {
+        while offset + 512 <= tar_bytes.len() {
             let header = &tar_bytes[offset..offset + 512];
 
-            if (header.iter().all(|&b| b == 0)) {
+            if header.iter().all(|&b| b == 0) {
                 break;
             }
 
             let end = header[..100].iter().position(|&b| b == 0).unwrap_or(100);
             let name = String::from_utf8_lossy(&header[..end]).to_string();
 
-            if (!name.is_empty()) {
+            if !name.is_empty() {
                 names.push(name);
             }
 
@@ -647,8 +597,37 @@ mod tests {
         names
     }
 
+    fn tar_contains_pax_extended_header(tar_bytes: &[u8]) -> bool {
+        let mut offset = 0;
+
+        while offset + 512 <= tar_bytes.len() {
+            let header = &tar_bytes[offset..offset + 512];
+
+            if header.iter().all(|&b| b == 0) {
+                break;
+            }
+
+            if header[156] == b'x' {
+                return true;
+            }
+
+            let size_str = String::from_utf8_lossy(&header[124..136]);
+            let size =
+                u64::from_str_radix(size_str.trim().trim_matches('\0'), 8).unwrap_or(0) as usize;
+            let pad = if !size.is_multiple_of(512) {
+                512 - (size % 512)
+            } else {
+                0
+            };
+            offset += 512 + size + pad;
+        }
+
+        false
+    }
+
     #[test]
     fn test_backup_and_restore_cycle_and_list() {
+        let _guard = TEST_BACKUP_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let temp_dir =
             std::env::temp_dir().join(format!("aether_backup_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
@@ -874,7 +853,144 @@ mod tests {
     }
 
     #[test]
+    fn test_backup_and_restore_pax_long_and_unicode_paths() {
+        let _guard = TEST_BACKUP_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let temp_dir =
+            std::env::temp_dir().join(format!("aether_backup_pax_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        set_test_managed_backups_dir(Some(temp_dir.clone()));
+
+        let dummy_cfg = format!("instances_path: {:?}\n", temp_dir.join("instances"));
+        crate::system::config::save_daemon_config_raw_to_path(
+            &dummy_cfg,
+            &temp_dir.join("aether.yml"),
+        )
+        .unwrap();
+
+        let inst_id = "pax-app";
+        let inst_dir = crate::system::get_instances_path().join(inst_id);
+        fs::create_dir_all(&inst_dir).unwrap();
+
+        let deep_rel_dir = "node_modules/@webergency-internal/deeply-nested-service-component-alpha-0123456789/dist/runtime/submodules/handlers";
+        let deep_rel_file = format!("{}/long_nested_handler_entry_0123456789.mjs", deep_rel_dir);
+        assert!(
+            deep_rel_file.len() > 110,
+            "Relative nested path must exceed 110 bytes to trigger PAX extended header"
+        );
+        let deep_file_content = "export const paxLongPathRestored = true;\n";
+        fs::create_dir_all(inst_dir.join(deep_rel_dir)).unwrap();
+        fs::write(inst_dir.join(&deep_rel_file), deep_file_content).unwrap();
+
+        let unicode_rel_dir = "locales/překlady";
+        let unicode_rel_file = format!("{}/záloha_přehled_日本語_🚀.json", unicode_rel_dir);
+        assert!(!unicode_rel_file.is_ascii());
+        let unicode_file_content = "{\"status\":\"ok\",\"label\":\"záloha_日本語_🚀\"}\n";
+        fs::create_dir_all(inst_dir.join(unicode_rel_dir)).unwrap();
+        fs::write(inst_dir.join(&unicode_rel_file), unicode_file_content).unwrap();
+
+        fs::write(
+            inst_dir.join("config.json"),
+            r#"{"id":"pax-app","variables":{"API_KEY":"STRIP_ME"}}"#,
+        )
+        .unwrap();
+
+        let mut registry = load_instance_registry();
+        registry.insert(
+            inst_id.to_string(),
+            InstanceEntry {
+                name: "pax-service".to_string(),
+                package: "@webergency/pax-service".to_string(),
+                version: "2.1.0".to_string(),
+                enabled: true,
+                events: InstanceEvents {
+                    created: get_current_iso_time(),
+                    updated: get_current_iso_time(),
+                    started: None,
+                    stopped: None,
+                },
+                sandbox: None,
+                restart_count: None,
+                last_restart_secs: None,
+                restart_policy: None,
+                consecutive_failures: None,
+                backoff_until: None,
+                health_status: None,
+                replica_health: None,
+                last_exit_code: None,
+                crash_diagnosis: None,
+            },
+        );
+        save_instance_registry(&registry);
+
+        let create_res = create_instance_backup(inst_id, None, None)
+            .expect("PAX backup creation should succeed");
+        let backup_path = create_res.path;
+        assert!(backup_path.exists());
+        assert!(!backup_path.with_extension("tar.gz.tmp").exists());
+
+        // Verify the archive genuinely emitted PAX ('x') extended headers
+        let decompressed = gzip_decompress(&fs::read(&backup_path).unwrap()).unwrap();
+        assert!(
+            tar_contains_pax_extended_header(&decompressed),
+            "Archive must contain PAX 'x' extended headers for >100-byte and non-ASCII paths"
+        );
+
+        // Verify streaming metadata inspection & listing
+        let inspected = inspect_backup_archive_meta(&backup_path)
+            .expect("Streaming inspect_backup_archive_meta should read meta.json");
+        assert_eq!(inspected.instance_id, inst_id);
+        assert!(!inspected.has_portable_secrets);
+
+        let listed = list_managed_backups().expect("list_managed_backups should succeed");
+        let backup_fname = backup_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert!(listed.iter().any(|b| {
+            b.filename == backup_fname
+                && b.instance_id.as_deref() == Some(inst_id)
+                && b.created_at.is_some()
+                && !b.has_portable_secrets
+                && b.size_bytes > 0
+        }));
+
+        // Remove original instance directory and registry entry, then restore
+        fs::remove_dir_all(&inst_dir).unwrap();
+        let mut registry = load_instance_registry();
+        registry.remove(inst_id);
+        save_instance_registry(&registry);
+
+        let restored_id = restore_instance_backup(&backup_path, None)
+            .expect("Restoring backup with PAX extended headers should succeed");
+        assert_eq!(restored_id, inst_id);
+        assert_eq!(
+            fs::read_to_string(inst_dir.join(&deep_rel_file)).unwrap(),
+            deep_file_content
+        );
+        assert_eq!(
+            fs::read_to_string(inst_dir.join(&unicode_rel_file)).unwrap(),
+            unicode_file_content
+        );
+        let restored_cfg = fs::read_to_string(inst_dir.join("config.json")).unwrap();
+        assert!(!restored_cfg.contains("STRIP_ME"));
+        assert!(load_instance_registry().contains_key(inst_id));
+
+        // Cleanup
+        let _ = fs::remove_dir_all(&inst_dir);
+        let mut registry = load_instance_registry();
+        registry.remove(inst_id);
+        save_instance_registry(&registry);
+        let _ =
+            crate::system::config::save_daemon_config_raw_to_path("", &temp_dir.join("aether.yml"));
+        set_test_managed_backups_dir(None);
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
     fn test_restore_rejects_malicious_archives() {
+        let _guard = TEST_BACKUP_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let temp_dir =
             std::env::temp_dir().join(format!("aether_backup_malicious_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
@@ -907,15 +1023,21 @@ mod tests {
         // 2. Archive with symlink entry (typeflag '2')
         let symlink_archive = temp_dir.join("symlink_entry.tar.gz");
         {
-            let mut raw_tar = vec![0u8; 1536];
-            raw_tar[..18].copy_from_slice(b"instance/evil_link");
-            raw_tar[156] = b'2'; // Symlink typeflag
-            // Checksum
-            raw_tar[148..156].fill(b' ');
-            let chksum: u32 = raw_tar[..512].iter().map(|&b| b as u32).sum();
-            let chk_str = format!("{:06o}\0 ", chksum);
-            raw_tar[148..156].copy_from_slice(chk_str.as_bytes());
-            let gz = gzip_compress(&raw_tar);
+            let mut tar_buf = Vec::new();
+            let mut tar = TarBuilder::new(&mut tar_buf);
+            let meta = BackupMetadata {
+                instance_id: "safe-sym-id".to_string(),
+                created_at: get_current_iso_time(),
+                aether_version: "0.1.0".to_string(),
+                instance_info: None,
+                has_portable_secrets: false,
+            };
+            let meta_bytes = webergency_stack_core::codec::json::to_vec(&meta);
+            tar.append_file("meta.json", &meta_bytes, 0o644).unwrap();
+            tar.append_file("instance/app.txt", b"ok", 0o644).unwrap();
+            tar.append_symlink("instance/evil_link", "app.txt").unwrap();
+            tar.finish().unwrap();
+            let gz = gzip_compress(&tar_buf);
             fs::write(&symlink_archive, gz).unwrap();
         }
         assert!(
@@ -923,7 +1045,30 @@ mod tests {
             "Must reject archive containing symlink entry"
         );
 
-        // 3. Archive with malicious nftables injection in instance_info
+        // 3. Archive with path traversal tar entry ("../../etc/pwn")
+        let traversal_archive = temp_dir.join("traversal_entry.tar.gz");
+        {
+            let mut raw_tar = vec![0u8; 1536];
+            raw_tar[..13].copy_from_slice(b"../../etc/pwn");
+            raw_tar[100..108].copy_from_slice(b"0000644\0");
+            raw_tar[108..116].copy_from_slice(b"0000000\0");
+            raw_tar[116..124].copy_from_slice(b"0000000\0");
+            raw_tar[124..136].copy_from_slice(b"00000000000\0");
+            raw_tar[136..148].copy_from_slice(b"00000000000\0");
+            raw_tar[156] = b'0';
+            raw_tar[148..156].fill(b' ');
+            let chksum: u32 = raw_tar[..512].iter().map(|&b| b as u32).sum();
+            let chk_str = format!("{:06o}\0 ", chksum);
+            raw_tar[148..156].copy_from_slice(chk_str.as_bytes());
+            let gz = gzip_compress(&raw_tar);
+            fs::write(&traversal_archive, gz).unwrap();
+        }
+        assert!(
+            restore_instance_backup(&traversal_archive, None).is_err(),
+            "Must reject archive containing path-traversal entry"
+        );
+
+        // 4. Archive with malicious nftables injection in instance_info
         let bad_nft_archive = temp_dir.join("bad_nft.tar.gz");
         {
             let mut tar_buf = Vec::new();
