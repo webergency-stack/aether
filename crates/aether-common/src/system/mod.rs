@@ -1,16 +1,16 @@
 pub mod config;
-pub mod registry;
 pub mod container;
-pub mod metrics;
-pub mod utils;
 pub mod manifest;
+pub mod metrics;
+pub mod registry;
+pub mod utils;
 
 pub use config::*;
-pub use registry::*;
 pub use container::*;
-pub use metrics::*;
-pub use utils::*;
 pub use manifest::*;
+pub use metrics::*;
+pub use registry::*;
+pub use utils::*;
 
 pub mod daemon_ext;
 pub use daemon_ext::*;

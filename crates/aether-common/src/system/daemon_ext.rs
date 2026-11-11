@@ -1,8 +1,10 @@
-use webergency_stack_core::codec::{ConfigValue, ToJson, FromJson};
-use crate::system::registry::{load_instance_registry, save_instance_registry, InstanceEvents};
-use crate::system::config::{get_instances_path, VpnSandboxConfig};
-use crate::system::metrics::{ProcessInfo, ConnectionInfo, get_process_connections, get_pod_resource_usage};
+use crate::system::config::{VpnSandboxConfig, get_instances_path};
 use crate::system::container::{sanitize_image_name, start_pod};
+use crate::system::metrics::{
+    ConnectionInfo, ProcessInfo, get_pod_resource_usage, get_process_connections,
+};
+use crate::system::registry::{InstanceEvents, load_instance_registry, save_instance_registry};
+use webergency_stack_core::codec::{ConfigValue, FromJson, ToJson};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplicaHealthStatus {
@@ -69,15 +71,21 @@ impl ToJson for ReplicaInfo {
         let mut map = std::collections::BTreeMap::new();
         map.insert("index".to_string(), self.index.to_json());
         map.insert("mode".to_string(), self.mode.to_json());
-        if let Some(ref v) = self.slot { map.insert("slot".to_string(), v.to_json()); }
+        if let Some(ref v) = self.slot {
+            map.insert("slot".to_string(), v.to_json());
+        }
         map.insert("ip".to_string(), self.ip.to_json());
         map.insert("port".to_string(), self.port.to_json());
         map.insert("containerName".to_string(), self.container_name.to_json());
         map.insert("status".to_string(), self.status.to_json());
-        if let Some(ref v) = self.pid { map.insert("pid".to_string(), v.to_json()); }
+        if let Some(ref v) = self.pid {
+            map.insert("pid".to_string(), v.to_json());
+        }
         map.insert("cpu".to_string(), self.cpu.to_json());
         map.insert("rss".to_string(), self.rss.to_json());
-        if let Some(ref v) = self.health_status { map.insert("healthStatus".to_string(), v.to_json()); }
+        if let Some(ref v) = self.health_status {
+            map.insert("healthStatus".to_string(), v.to_json());
+        }
         ConfigValue::Object(map)
     }
 }
@@ -139,36 +147,74 @@ impl ToJson for InstanceInfo {
     fn to_json(&self) -> ConfigValue {
         let mut map = std::collections::BTreeMap::new();
         map.insert("id".to_string(), self.id.to_json());
-        if let Some(ref v) = self.name { map.insert("name".to_string(), v.to_json()); }
-        if let Some(ref v) = self.package { map.insert("package".to_string(), v.to_json()); }
+        if let Some(ref v) = self.name {
+            map.insert("name".to_string(), v.to_json());
+        }
+        if let Some(ref v) = self.package {
+            map.insert("package".to_string(), v.to_json());
+        }
         map.insert("version".to_string(), self.version.to_json());
         map.insert("status".to_string(), self.status.to_json());
-        if let Some(ref v) = self.pid { map.insert("pid".to_string(), v.to_json()); }
+        if let Some(ref v) = self.pid {
+            map.insert("pid".to_string(), v.to_json());
+        }
         map.insert("image".to_string(), self.image.to_json());
         map.insert("command".to_string(), self.command.to_json());
         map.insert("domains".to_string(), self.domains.to_json());
         map.insert("ips".to_string(), self.ips.to_json());
         map.insert("logPath".to_string(), self.log_path.to_json());
-        if let Some(ref v) = self.sandbox_id { map.insert("sandboxId".to_string(), v.to_json()); }
+        if let Some(ref v) = self.sandbox_id {
+            map.insert("sandboxId".to_string(), v.to_json());
+        }
         map.insert("cpu".to_string(), self.cpu.to_json());
         map.insert("mem".to_string(), self.mem.to_json());
         map.insert("rss".to_string(), self.rss.to_json());
-        if let Some(ref v) = self.started_at { map.insert("startedAt".to_string(), v.to_json()); }
-        if let Some(ref v) = self.uptime { map.insert("uptime".to_string(), v.to_json()); }
-        if let Some(ref v) = self.vpn { map.insert("vpn".to_string(), v.to_json()); }
+        if let Some(ref v) = self.started_at {
+            map.insert("startedAt".to_string(), v.to_json());
+        }
+        if let Some(ref v) = self.uptime {
+            map.insert("uptime".to_string(), v.to_json());
+        }
+        if let Some(ref v) = self.vpn {
+            map.insert("vpn".to_string(), v.to_json());
+        }
         map.insert("enabled".to_string(), self.enabled.to_json());
-        if let Some(ref v) = self.events { map.insert("events".to_string(), v.to_json()); }
-        if let Some(ref v) = self.ports { map.insert("ports".to_string(), v.to_json()); }
-        if let Some(ref v) = self.restart_count { map.insert("restartCount".to_string(), v.to_json()); }
-        if let Some(ref v) = self.restart_policy { map.insert("restartPolicy".to_string(), v.to_json()); }
-        if let Some(ref v) = self.consecutive_failures { map.insert("consecutiveFailures".to_string(), v.to_json()); }
-        if let Some(ref v) = self.backoff_until { map.insert("backoffUntil".to_string(), v.to_json()); }
-        if let Some(ref v) = self.health_status { map.insert("healthStatus".to_string(), v.to_json()); }
-        if let Some(ref v) = self.replicas { map.insert("replicas".to_string(), v.to_json()); }
-        if let Some(ref v) = self.replica_sandboxes { map.insert("replicaSandboxes".to_string(), v.to_json()); }
-        if let Some(ref v) = self.replica_details { map.insert("replicaDetails".to_string(), v.to_json()); }
-        if let Some(ref v) = self.last_exit_code { map.insert("lastExitCode".to_string(), v.to_json()); }
-        if let Some(ref v) = self.crash_diagnosis { map.insert("crashDiagnosis".to_string(), v.to_json()); }
+        if let Some(ref v) = self.events {
+            map.insert("events".to_string(), v.to_json());
+        }
+        if let Some(ref v) = self.ports {
+            map.insert("ports".to_string(), v.to_json());
+        }
+        if let Some(ref v) = self.restart_count {
+            map.insert("restartCount".to_string(), v.to_json());
+        }
+        if let Some(ref v) = self.restart_policy {
+            map.insert("restartPolicy".to_string(), v.to_json());
+        }
+        if let Some(ref v) = self.consecutive_failures {
+            map.insert("consecutiveFailures".to_string(), v.to_json());
+        }
+        if let Some(ref v) = self.backoff_until {
+            map.insert("backoffUntil".to_string(), v.to_json());
+        }
+        if let Some(ref v) = self.health_status {
+            map.insert("healthStatus".to_string(), v.to_json());
+        }
+        if let Some(ref v) = self.replicas {
+            map.insert("replicas".to_string(), v.to_json());
+        }
+        if let Some(ref v) = self.replica_sandboxes {
+            map.insert("replicaSandboxes".to_string(), v.to_json());
+        }
+        if let Some(ref v) = self.replica_details {
+            map.insert("replicaDetails".to_string(), v.to_json());
+        }
+        if let Some(ref v) = self.last_exit_code {
+            map.insert("lastExitCode".to_string(), v.to_json());
+        }
+        if let Some(ref v) = self.crash_diagnosis {
+            map.insert("crashDiagnosis".to_string(), v.to_json());
+        }
         ConfigValue::Object(map)
     }
 }
@@ -187,11 +233,15 @@ impl FromJson for InstanceInfo {
             domains: val.get_as_or("domains", Vec::new()),
             ips: val.get_as_or("ips", Vec::new()),
             log_path: val.get_as_or("logPath", val.get_as_or("log_path", String::new())),
-            sandbox_id: val.get_as_opt("sandboxId")?.or_else(|| val.get_as_opt("sandbox_id").ok().flatten()),
+            sandbox_id: val
+                .get_as_opt("sandboxId")?
+                .or_else(|| val.get_as_opt("sandbox_id").ok().flatten()),
             cpu: val.get_or_default("cpu"),
             mem: val.get_or_default("mem"),
             rss: val.get_or_default("rss"),
-            started_at: val.get_as_opt("startedAt")?.or_else(|| val.get_as_opt("started_at").ok().flatten()),
+            started_at: val
+                .get_as_opt("startedAt")?
+                .or_else(|| val.get_as_opt("started_at").ok().flatten()),
             uptime: val.get_as_opt("uptime")?,
             vpn: val.get_as_opt("vpn")?,
             enabled: val.get_or_default("enabled"),
@@ -203,10 +253,18 @@ impl FromJson for InstanceInfo {
             backoff_until: val.get_as_opt("backoffUntil")?,
             health_status: val.get_as_opt("healthStatus")?,
             replicas: val.get_as_opt("replicas")?,
-            replica_sandboxes: val.get_as_opt("replicaSandboxes")?.or_else(|| val.get_as_opt("replica_sandboxes").ok().flatten()),
-            replica_details: val.get_as_opt("replicaDetails")?.or_else(|| val.get_as_opt("replica_details").ok().flatten()),
-            last_exit_code: val.get_as_opt("lastExitCode")?.or_else(|| val.get_as_opt("last_exit_code").ok().flatten()),
-            crash_diagnosis: val.get_as_opt("crashDiagnosis")?.or_else(|| val.get_as_opt("crash_diagnosis").ok().flatten()),
+            replica_sandboxes: val
+                .get_as_opt("replicaSandboxes")?
+                .or_else(|| val.get_as_opt("replica_sandboxes").ok().flatten()),
+            replica_details: val
+                .get_as_opt("replicaDetails")?
+                .or_else(|| val.get_as_opt("replica_details").ok().flatten()),
+            last_exit_code: val
+                .get_as_opt("lastExitCode")?
+                .or_else(|| val.get_as_opt("last_exit_code").ok().flatten()),
+            crash_diagnosis: val
+                .get_as_opt("crashDiagnosis")?
+                .or_else(|| val.get_as_opt("crash_diagnosis").ok().flatten()),
         })
     }
 }
@@ -226,7 +284,9 @@ pub async fn list_instances(processes: &[ProcessInfo]) -> Vec<InstanceInfo> {
 
     for (id, entry) in registry {
         let instance_dir = instances_path.join(&id);
-        if !instance_dir.exists() { continue; }
+        if !instance_dir.exists() {
+            continue;
+        }
 
         let name = Some(entry.name.clone());
         let package = Some(entry.package.clone());
@@ -244,19 +304,37 @@ pub async fn list_instances(processes: &[ProcessInfo]) -> Vec<InstanceInfo> {
                 }
             })
             .unwrap_or_else(|| vec!["bash".to_string()]);
-        let domains = entry.sandbox.as_ref().map(|s| s.allowed_domains.clone()).unwrap_or_default();
-        let ips = entry.sandbox.as_ref().map(|s| s.allowed_ips.clone()).unwrap_or_default();
+        let domains = entry
+            .sandbox
+            .as_ref()
+            .map(|s| s.allowed_domains.clone())
+            .unwrap_or_default();
+        let ips = entry
+            .sandbox
+            .as_ref()
+            .map(|s| s.allowed_ips.clone())
+            .unwrap_or_default();
         let vpn = entry.sandbox.as_ref().and_then(|s| s.vpn.clone());
         let sandbox_id = entry.sandbox.as_ref().map(|s| s.id);
 
-        let log_path = instance_dir.join("instance.log").to_string_lossy().to_string();
+        let log_path = instance_dir
+            .join("instance.log")
+            .to_string_lossy()
+            .to_string();
 
-        let mut matching_procs: Vec<&ProcessInfo> = proc_slice.iter().filter(|p| {
-            crate::system::container::matches_instance_process(&p.command, &id, None)
-        }).collect();
+        let mut matching_procs: Vec<&ProcessInfo> = proc_slice
+            .iter()
+            .filter(|p| crate::system::container::matches_instance_process(&p.command, &id, None))
+            .collect();
 
         // Prefer supervisor aether-sandbox first to prevent PID flapping between conmon and aether-sandbox
-        matching_procs.sort_by_key(|p| if p.command.contains("aether-sandbox") { 0 } else { 1 });
+        matching_procs.sort_by_key(|p| {
+            if p.command.contains("aether-sandbox") {
+                0
+            } else {
+                1
+            }
+        });
 
         let (status, pid) = if let Some(first_proc) = matching_procs.first() {
             ("RUNNING".to_string(), Some(first_proc.pid))
@@ -273,7 +351,8 @@ pub async fn list_instances(processes: &[ProcessInfo]) -> Vec<InstanceInfo> {
 
         if !matching_procs.is_empty() {
             let root_pids: Vec<u32> = matching_procs.iter().map(|p| p.pid).collect();
-            let usage = crate::system::metrics::get_pod_resource_usage_multiple(&root_pids, proc_slice);
+            let usage =
+                crate::system::metrics::get_pod_resource_usage_multiple(&root_pids, proc_slice);
             cpu = usage.0;
             mem = usage.1;
             rss = usage.2;
@@ -301,21 +380,32 @@ pub async fn list_instances(processes: &[ProcessInfo]) -> Vec<InstanceInfo> {
         };
 
         let replicas = entry.sandbox.as_ref().and_then(|s| s.replicas.clone());
-        let replica_sandboxes = entry.sandbox.as_ref().and_then(|s| s.replica_sandboxes.clone());
+        let replica_sandboxes = entry
+            .sandbox
+            .as_ref()
+            .and_then(|s| s.replica_sandboxes.clone());
         let replica_details = if let Some(ref rep) = replicas {
             let count = rep.count;
             let step = rep.port_step;
-            let base_port = entry.sandbox.as_ref().and_then(|s| {
-                s.health_check.as_ref().and_then(|hc| hc.port).or_else(|| {
-                    s.ports.keys().next().and_then(|k| k.parse::<u16>().ok())
+            let base_port = entry
+                .sandbox
+                .as_ref()
+                .and_then(|s| {
+                    s.health_check
+                        .as_ref()
+                        .and_then(|hc| hc.port)
+                        .or_else(|| s.ports.keys().next().and_then(|k| k.parse::<u16>().ok()))
                 })
-            }).unwrap_or(80);
+                .unwrap_or(80);
 
             let mut details = Vec::new();
             for idx in 0..count as usize {
                 let port = base_port + (idx as u16 * step);
                 let (slot, ip) = if rep.mode == "pod" {
-                    let s_id = replica_sandboxes.as_ref().and_then(|arr| arr.get(idx).copied()).unwrap_or(sandbox_id.unwrap_or(1) + idx as u32);
+                    let s_id = replica_sandboxes
+                        .as_ref()
+                        .and_then(|arr| arr.get(idx).copied())
+                        .unwrap_or(sandbox_id.unwrap_or(1) + idx as u32);
                     let (_, pod_ip) = crate::system::utils::get_sandbox_ips(s_id);
                     (Some(s_id), pod_ip)
                 } else {
@@ -390,7 +480,9 @@ pub async fn list_instances(processes: &[ProcessInfo]) -> Vec<InstanceInfo> {
                 let rep_health = if rep_status == "STOPPED" {
                     Some("UNHEALTHY".to_string())
                 } else {
-                    entry.replica_health.as_ref()
+                    entry
+                        .replica_health
+                        .as_ref()
                         .and_then(|m| m.get(&idx.to_string()).cloned())
                         .or_else(|| {
                             if rep.count <= 1 {
@@ -422,7 +514,8 @@ pub async fn list_instances(processes: &[ProcessInfo]) -> Vec<InstanceInfo> {
 
         let mut last_exit_code = entry.last_exit_code;
         let mut crash_diagnosis = entry.crash_diagnosis.clone();
-        if status != "RUNNING" && crash_diagnosis.is_none()
+        if status != "RUNNING"
+            && crash_diagnosis.is_none()
             && let Some(diag) = crate::system::container::inspect_container_exit_diagnosis(&id)
         {
             last_exit_code = Some(diag.exit_code);
@@ -496,21 +589,29 @@ pub fn start_enabled_instances() {
     // Second pass: start any enabled instances that are not currently running
     for (id, entry) in &registry {
         if entry.enabled {
-            let is_already_running = running_procs.iter().any(|p| {
-                crate::system::container::matches_instance_process(&p.command, id, None)
-            }) || crate::system::container::is_container_running(id);
+            let is_already_running = running_procs
+                .iter()
+                .any(|p| crate::system::container::matches_instance_process(&p.command, id, None))
+                || crate::system::container::is_container_running(id);
             if is_already_running {
                 continue;
             }
 
             if let Some(sandbox) = &entry.sandbox {
-                let image = format!("aether-{}:{}", sanitize_image_name(&entry.package), entry.version);
+                let image = format!(
+                    "aether-{}:{}",
+                    sanitize_image_name(&entry.package),
+                    entry.version
+                );
                 let command = if sandbox.command.is_empty() {
                     vec!["bash".to_string()]
                 } else {
                     sandbox.command.clone()
                 };
-                println!("[DAEMON BOOT] Auto-starting enabled instance '{}' ({}:{})...", id, entry.package, entry.version);
+                println!(
+                    "[DAEMON BOOT] Auto-starting enabled instance '{}' ({}:{})...",
+                    id, entry.package, entry.version
+                );
                 start_pod(id, &image, &command);
             }
         }
@@ -522,42 +623,57 @@ pub fn startup_cleanup() {
     let active_ids: Vec<String> = registry.keys().cloned().collect();
 
     // Clean up dead/orphaned network namespaces
-    if let Ok(output) = std::process::Command::new("ip").args(["netns", "list"]).output() {
+    if let Ok(output) = std::process::Command::new("ip")
+        .args(["netns", "list"])
+        .output()
+    {
         let text = String::from_utf8_lossy(&output.stdout);
         for line in text.lines() {
             let ns_name = line.split_whitespace().next().unwrap_or("");
             if let Some(id) = ns_name.strip_prefix("aether_ns_")
-                && !active_ids.iter().any(|active_id| active_id == id) {
-                    let _ = std::process::Command::new("ip").args(["netns", "delete", ns_name]).status();
-                }
+                && !active_ids.iter().any(|active_id| active_id == id)
+            {
+                let _ = std::process::Command::new("ip")
+                    .args(["netns", "delete", ns_name])
+                    .status();
+            }
         }
     }
 
     // Clean up dead/orphaned veth interfaces on host
-    if let Ok(output) = std::process::Command::new("ip").args(["link", "show"]).output() {
+    if let Ok(output) = std::process::Command::new("ip")
+        .args(["link", "show"])
+        .output()
+    {
         let text = String::from_utf8_lossy(&output.stdout);
         for line in text.lines() {
             if line.contains("veth_h")
-                && let Some(pos) = line.find("veth_h") {
-                    let rest = &line[pos..];
-                    let veth_name = rest.split([':', '@', ' ']).next().unwrap_or("");
-                    if !veth_name.is_empty() {
-                        let is_active = active_ids.iter().any(|active_id| veth_name.contains(active_id.as_str()));
-                        if !is_active {
-                            let _ = std::process::Command::new("ip").args(["link", "delete", veth_name]).status();
-                        }
+                && let Some(pos) = line.find("veth_h")
+            {
+                let rest = &line[pos..];
+                let veth_name = rest.split([':', '@', ' ']).next().unwrap_or("");
+                if !veth_name.is_empty() {
+                    let is_active = active_ids
+                        .iter()
+                        .any(|active_id| veth_name.contains(active_id.as_str()));
+                    if !is_active {
+                        let _ = std::process::Command::new("ip")
+                            .args(["link", "delete", veth_name])
+                            .status();
                     }
                 }
+            }
         }
     }
 
     // Clean up orphaned nftables tables
-    if let Ok( tables ) = crate::system::nftables::list_aether_nft_tables() {
+    if let Ok(tables) = crate::system::nftables::list_aether_nft_tables() {
         for table in tables {
-            if let Some( id ) = table.strip_prefix( "aether_pod_" )
-                && !active_ids.iter().any( |active_id| active_id == id ) {
-                    let _ = crate::system::nftables::teardown_nftables_pod( id );
-                }
+            if let Some(id) = table.strip_prefix("aether_pod_")
+                && !active_ids.iter().any(|active_id| active_id == id)
+            {
+                let _ = crate::system::nftables::teardown_nftables_pod(id);
+            }
         }
     }
 }
@@ -577,13 +693,14 @@ pub fn setup_system_logrotate() {
 
     let target = std::path::Path::new("/etc/logrotate.d/aether");
     if let Some(parent) = target.parent()
-        && parent.exists() {
-            if let Err(e) = std::fs::write(target, logrotate_conf) {
-                eprintln!("Warning: Failed to write /etc/logrotate.d/aether: {}", e);
-            } else {
-                println!("Host logrotate configured at /etc/logrotate.d/aether");
-            }
+        && parent.exists()
+    {
+        if let Err(e) = std::fs::write(target, logrotate_conf) {
+            eprintln!("Warning: Failed to write /etc/logrotate.d/aether: {}", e);
+        } else {
+            println!("Host logrotate configured at /etc/logrotate.d/aether");
         }
+    }
 }
 
 /// True once `elapsed_secs` has reached the 12-hour certificate renewal interval.
@@ -603,11 +720,15 @@ pub fn renew_certificates_and_reload() -> Result<bool, String> {
             if out.status.success() {
                 // If certificates were renewed, reload nginx after nginx -t
                 if stdout.contains("Congratulations") || stdout.contains("renewed") {
-                    println!("[TLS RENEWAL] Certificates renewed successfully. Testing Nginx config...");
+                    println!(
+                        "[TLS RENEWAL] Certificates renewed successfully. Testing Nginx config..."
+                    );
                     let test = std::process::Command::new("nginx").args(["-t"]).output();
                     if let Ok(test_out) = test {
                         if test_out.status.success() {
-                            let _ = std::process::Command::new("nginx").args(["-s", "reload"]).status();
+                            let _ = std::process::Command::new("nginx")
+                                .args(["-s", "reload"])
+                                .status();
                             println!("[TLS RENEWAL] Nginx reloaded successfully.");
                             return Ok(true);
                         } else {
@@ -631,7 +752,7 @@ pub async fn get_pod_connections(pid: u32, processes: &[ProcessInfo]) -> Vec<Con
     // Sandbox pid connections + children connections
     let _pids = [pid];
     for _p in processes {
-        // We lack ppid in ProcessInfo, but `get_process_connections` will pull what we need natively 
+        // We lack ppid in ProcessInfo, but `get_process_connections` will pull what we need natively
         // if we just check the main pid, or we can just fetch all and filter by sandbox pid later.
         // For now, let's just get the main process connections.
     }
@@ -665,10 +786,11 @@ impl FromJson for CertificateInfo {
     }
 }
 
-type CertCacheEntry = ( std::time::SystemTime, String, Vec<String> );
+type CertCacheEntry = (std::time::SystemTime, String, Vec<String>);
 type CertCacheMap = std::collections::HashMap<String, CertCacheEntry>;
 
-static CERT_PARSE_CACHE: std::sync::OnceLock<std::sync::Mutex<CertCacheMap>> = std::sync::OnceLock::new();
+static CERT_PARSE_CACHE: std::sync::OnceLock<std::sync::Mutex<CertCacheMap>> =
+    std::sync::OnceLock::new();
 
 fn get_cert_cache() -> &'static std::sync::Mutex<CertCacheMap> {
     CERT_PARSE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
@@ -685,118 +807,124 @@ pub fn list_certificates() -> Vec<CertificateInfo> {
         for entry in entries.flatten() {
             if let Ok(file_type) = entry.file_type()
                 && file_type.is_dir()
-                    && let Some(dir_name) = entry.file_name().to_str() {
-                        if dir_name == "README" {
-                            continue;
+                && let Some(dir_name) = entry.file_name().to_str()
+            {
+                if dir_name == "README" {
+                    continue;
+                }
+                let cert_path = live_dir.join(dir_name).join("cert.pem");
+                if cert_path.exists() {
+                    let mtime = std::fs::metadata(&cert_path)
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    let cert_path_str = cert_path.to_string_lossy().to_string();
+
+                    let cached = {
+                        if let Ok(guard) = get_cert_cache().lock() {
+                            guard
+                                .get(&cert_path_str)
+                                .filter(|(cached_mtime, _, _)| *cached_mtime == mtime)
+                                .cloned()
+                        } else {
+                            None
                         }
-                        let cert_path = live_dir.join(dir_name).join("cert.pem");
-                        if cert_path.exists() {
-                            let mtime = std::fs::metadata(&cert_path).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
-                            let cert_path_str = cert_path.to_string_lossy().to_string();
+                    };
 
-                            let cached = {
-                                if let Ok(guard) = get_cert_cache().lock() {
-                                    guard.get(&cert_path_str).filter(|(cached_mtime, _, _)| *cached_mtime == mtime).cloned()
-                                } else {
-                                    None
-                                }
-                            };
-
-                            let (expiration, domains) = if let Some((_, exp, doms)) = cached {
-                                (exp, doms)
-                            } else if let Some((exp, doms)) = parse_cert_info(&cert_path_str) {
-                                if let Ok(mut guard) = get_cert_cache().lock() {
-                                    guard.insert(cert_path_str, (mtime, exp.clone(), doms.clone()));
-                                }
-                                (exp, doms)
-                            } else {
-                                continue;
-                            };
-
-                            certs.push(CertificateInfo {
-                                name: dir_name.to_string(),
-                                expiration,
-                                domains,
-                            });
+                    let (expiration, domains) = if let Some((_, exp, doms)) = cached {
+                        (exp, doms)
+                    } else if let Some((exp, doms)) = parse_cert_info(&cert_path_str) {
+                        if let Ok(mut guard) = get_cert_cache().lock() {
+                            guard.insert(cert_path_str, (mtime, exp.clone(), doms.clone()));
                         }
-                    }
+                        (exp, doms)
+                    } else {
+                        continue;
+                    };
+
+                    certs.push(CertificateInfo {
+                        name: dir_name.to_string(),
+                        expiration,
+                        domains,
+                    });
+                }
+            }
         }
     }
     certs
 }
 
 fn parse_cert_info(cert_path: &str) -> Option<(String, Vec<String>)> {
-    let output = std::process::Command::new("openssl")
-        .args(["x509", "-in", cert_path, "-text", "-noout"])
-        .output();
-    
-    if let Ok(out) = output {
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut expiration = String::new();
-        let mut domains = Vec::new();
-        
-        let mut lines = text.lines();
-        while let Some(line) = lines.next() {
-            let line_trimmed = line.trim();
-            if line_trimmed.contains("Not After :") {
-                if let Some(pos) = line_trimmed.find("Not After :") {
-                    expiration = line_trimmed[pos + 11..].trim().to_string();
-                }
-            } else if line_trimmed.contains("Not After:")
-                && let Some(pos) = line_trimmed.find("Not After:") {
-                    expiration = line_trimmed[pos + 10..].trim().to_string();
-                }
-            
-            if line_trimmed.contains("X509v3 Subject Alternative Name")
-                && let Some(next_line) = lines.next() {
-                    let nl_trimmed = next_line.trim();
-                    for part in nl_trimmed.split(',') {
-                        let p = part.trim();
-                        if p.to_lowercase().starts_with("dns:") {
-                            domains.push(p[4..].trim().to_string());
-                        }
-                    }
-                }
+    let pem = std::fs::read_to_string(cert_path).ok()?;
+    let certs =
+        webergency_stack_core::security::crypto::x509::X509Certificate::from_pem_bundle(&pem)
+            .ok()?;
+    let cert = certs.first()?;
+
+    let mut domains = cert.san_dns_names.clone();
+    for ip in &cert.san_ip_addresses {
+        let ip_str = ip.to_string();
+        if !domains.contains(&ip_str) {
+            domains.push(ip_str);
         }
-        
-        if domains.is_empty() {
-            for line in text.lines() {
-                let line_trimmed = line.trim();
-                if line_trimmed.starts_with("Subject:") {
-                    let subject_lower = line_trimmed.to_lowercase();
-                    if let Some(pos) = subject_lower.find("cn =") {
-                        let cn = line_trimmed[pos + 4..].split(',').next().unwrap_or("").trim().to_string();
-                        if !cn.is_empty() {
-                            domains.push(cn);
-                        }
-                    } else if let Some(pos) = subject_lower.find("cn=") {
-                        let cn = line_trimmed[pos + 3..].split(',').next().unwrap_or("").trim().to_string();
-                        if !cn.is_empty() {
-                            domains.push(cn);
-                        }
-                    }
-                }
-            }
-        }
-        
-        let expiration_cleaned = if !expiration.is_empty() {
-            let mut cleaned_date = expiration.clone();
-            while cleaned_date.contains("  ") {
-                cleaned_date = cleaned_date.replace("  ", " ");
-            }
-            let raw = cleaned_date.replace("GMT", "").replace("UTC", "");
-            if let Some(dt) = webergency_stack_core::rt::time::UtcDateTime::parse_any_date(raw.trim()) {
-                format!("{:04}-{:02}-{:02} {:02}:{:02}", dt.year, dt.month, dt.day, dt.hour, dt.minute)
-            } else {
-                expiration
-            }
-        } else {
-            "Unknown".to_string()
-        };
-        
-        return Some((expiration_cleaned, domains));
     }
-    None
+    if domains.is_empty()
+        && let Some(ref cn) = cert.common_name
+        && !cn.trim().is_empty()
+    {
+        domains.push(cn.trim().to_string());
+    }
+
+    let dt = webergency_stack_core::rt::time::UtcDateTime::from_unix_secs(cert.not_after);
+    let expiration = format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        dt.year, dt.month, dt.day, dt.hour, dt.minute
+    );
+
+    Some((expiration, domains))
+}
+
+/// Generates a pure-Rust self-signed Ed25519 TLS certificate and PKCS#8 private key PEM,
+/// persisting the private key atomically with `0o600` permissions on Unix.
+pub fn generate_self_signed_tls_cert(
+    common_name: &str,
+    san_entries: &[&str],
+    cert_path: &std::path::Path,
+    key_path: &std::path::Path,
+) -> Result<webergency_stack_core::security::crypto::x509::X509Certificate, String> {
+    use webergency_stack_core::security::crypto::ed25519::Keypair as Ed25519Keypair;
+    use webergency_stack_core::security::crypto::x509::{
+        X509Certificate, generate_self_signed_ed25519_cert, keypair_to_pkcs8_pem,
+    };
+
+    let keypair = Ed25519Keypair::generate()
+        .map_err(|e| format!("Failed to generate Ed25519 keypair: {}", e))?;
+    let (_cert_der, cert_pem) =
+        generate_self_signed_ed25519_cert(common_name, san_entries, &keypair);
+    let key_pem = keypair_to_pkcs8_pem(&keypair);
+
+    crate::system::config::write_secret_config_atomic(key_path, &key_pem)
+        .map_err(|e| format!("Failed to write TLS private key {:?}: {}", key_path, e))?;
+
+    if let Some(parent) = cert_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create certificate directory {:?}: {}", parent, e))?;
+    }
+    std::fs::write(cert_path, cert_pem.as_bytes())
+        .map_err(|e| format!("Failed to write TLS certificate {:?}: {}", cert_path, e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(cert_path, std::fs::Permissions::from_mode(0o644));
+    }
+
+    let parsed = X509Certificate::from_pem_bundle(&cert_pem)
+        .map_err(|e| format!("Failed to verify generated X.509 certificate: {}", e))?;
+    parsed
+        .into_iter()
+        .next()
+        .ok_or_else(|| "Generated PEM bundle contained no X.509 certificates".to_string())
 }
 
 pub fn parse_cert_domains(cert_path: &str) -> Option<Vec<String>> {
@@ -810,8 +938,9 @@ pub fn check_cert_in_use_by_enabled_instance(cert_domains: &[String]) -> Option<
             let inst_domains = crate::system::utils::get_instance_https_domains(&id);
             for inst_d in &inst_domains {
                 for cert_d in cert_domains {
-                    if crate::system::utils::match_domain_pattern(inst_d, cert_d) 
-                        || crate::system::utils::match_domain_pattern(cert_d, inst_d) {
+                    if crate::system::utils::match_domain_pattern(inst_d, cert_d)
+                        || crate::system::utils::match_domain_pattern(cert_d, inst_d)
+                    {
                         return Some((entry.name.clone(), inst_d.clone()));
                     }
                 }
@@ -826,7 +955,7 @@ pub fn delete_certificate(cert_name: &str) -> Result<(), String> {
     let output = std::process::Command::new("certbot")
         .args(["delete", "--cert-name", cert_name, "--non-interactive"])
         .output();
-        
+
     match output {
         Ok(out) => {
             if out.status.success() {
@@ -1061,11 +1190,83 @@ mod tests {
     #[test]
     fn test_installer_pulls_tls_tools_and_waits_for_nginx() {
         let installer = include_str!("../../../../dev/package-installer.sh");
-        assert!(installer.contains("podman nftables iproute2 tar gzip nginx certbot python3-certbot-nginx openssl logrotate"));
-        assert!(installer.contains("podman nftables iproute-tc tar gzip nginx certbot python3-certbot-nginx openssl logrotate"));
+        assert!(
+            installer
+                .contains("podman nftables iproute2 nginx certbot python3-certbot-nginx logrotate")
+        );
+        assert!(
+            installer.contains(
+                "podman nftables iproute-tc nginx certbot python3-certbot-nginx logrotate"
+            )
+        );
+        assert!(!installer.contains("openssl"));
+        assert!(!installer.contains("unzip"));
+        assert!(!installer.contains("curl"));
         assert!(installer.contains("After=network.target nginx.service"));
         assert!(installer.contains("Wants=nginx.service"));
     }
+
+    #[test]
+    fn test_pure_rust_ed25519_self_signed_cert_generation_and_san_inspection() {
+        let dir = std::env::temp_dir().join(format!("aether_x509_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cert_path = dir.join("fullchain.pem");
+        let key_path = dir.join("privkey.pem");
+
+        let cert = generate_self_signed_tls_cert(
+            "localhost",
+            &["localhost", "*.aether.local", "127.0.0.1"],
+            &cert_path,
+            &key_path,
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let key_mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(key_mode, 0o600);
+        }
+
+        // Verify round-trip via X509Certificate::from_pem_bundle & matches_hostname
+        let pem = std::fs::read_to_string(&cert_path).unwrap();
+        let parsed_bundle =
+            webergency_stack_core::security::crypto::x509::X509Certificate::from_pem_bundle(&pem)
+                .unwrap();
+        assert_eq!(parsed_bundle.len(), 1);
+        let parsed = &parsed_bundle[0];
+        assert_eq!(parsed.common_name, cert.common_name);
+        assert!(parsed.matches_hostname("localhost"));
+        assert!(parsed.matches_hostname("api.aether.local"));
+        assert!(parsed.matches_hostname("127.0.0.1"));
+        assert!(!parsed.matches_hostname("127.0.0.2"));
+        assert!(!parsed.matches_hostname("evil.example.com"));
+
+        // Verify parse_cert_info and cert_covers_domain without openssl CLI
+        let cert_path_str = cert_path.to_str().unwrap();
+        let (exp, domains) = parse_cert_info(cert_path_str).unwrap();
+        assert!(exp.starts_with("2036-01-01"));
+        assert!(domains.contains(&"localhost".to_string()));
+        assert!(domains.contains(&"127.0.0.1".to_string()));
+        assert!(crate::system::utils::cert_covers_domain(
+            cert_path_str,
+            "localhost"
+        ));
+        assert!(crate::system::utils::cert_covers_domain(
+            cert_path_str,
+            "127.0.0.1"
+        ));
+        assert!(crate::system::utils::cert_covers_domain(
+            cert_path_str,
+            "app.aether.local"
+        ));
+        assert!(!crate::system::utils::cert_covers_domain(
+            cert_path_str,
+            "other.example.org"
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
-
-

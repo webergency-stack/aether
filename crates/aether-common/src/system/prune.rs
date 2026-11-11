@@ -3,11 +3,11 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use webergency_stack_core::codec::{ConfigValue, ToJson, FromJson};
-use crate::system::registry::load_instance_registry;
 use crate::system::config::get_instances_path;
+use crate::system::daemon_ext::{delete_certificate, list_certificates};
+use crate::system::registry::load_instance_registry;
 use crate::system::utils::match_domain_pattern;
-use crate::system::daemon_ext::{list_certificates, delete_certificate};
+use webergency_stack_core::codec::{ConfigValue, FromJson, ToJson};
 
 #[derive(Debug, Clone)]
 pub struct PruneOptions {
@@ -148,7 +148,13 @@ pub fn get_all_registered_domains() -> HashSet<String> {
                 } else {
                     url.as_str()
                 };
-                let host = without_proto.split('/').next().unwrap_or("").split(':').next().unwrap_or("");
+                let host = without_proto
+                    .split('/')
+                    .next()
+                    .unwrap_or("")
+                    .split(':')
+                    .next()
+                    .unwrap_or("");
                 if !host.is_empty() {
                     domains.insert(host.to_lowercase());
                 }
@@ -168,18 +174,23 @@ pub fn prune_orphaned_instances(options: &PruneOptions, result: &mut PruneResult
         for entry in entries.flatten() {
             if let Ok(ft) = entry.file_type()
                 && ft.is_dir()
-                    && let Some(dir_name) = entry.file_name().to_str()
-                        && !active_ids.contains(dir_name) {
-                            let dir_path = entry.path();
-                            let dir_size = get_dir_size(&dir_path);
-                            result.reclaimed_bytes += dir_size;
-                            result.removed_instances.push(dir_name.to_string());
+                && let Some(dir_name) = entry.file_name().to_str()
+                && !active_ids.contains(dir_name)
+            {
+                let dir_path = entry.path();
+                let dir_size = get_dir_size(&dir_path);
+                result.reclaimed_bytes += dir_size;
+                result.removed_instances.push(dir_name.to_string());
 
-                            if !options.dry_run
-                                && let Err(e) = fs::remove_dir_all(&dir_path) {
-                                    result.errors.push(format!("Failed to remove orphaned instance dir '{}': {}", dir_name, e));
-                                }
-                        }
+                if !options.dry_run
+                    && let Err(e) = fs::remove_dir_all(&dir_path)
+                {
+                    result.errors.push(format!(
+                        "Failed to remove orphaned instance dir '{}': {}",
+                        dir_name, e
+                    ));
+                }
+            }
         }
     }
 }
@@ -199,7 +210,8 @@ pub fn prune_orphaned_nginx_configs(options: &PruneOptions, result: &mut PruneRe
     if let Ok(entries) = fs::read_dir(available_dir) {
         for entry in entries.flatten() {
             if let Some(fname) = entry.file_name().to_str() {
-                let should_remove = if fname.starts_with("aether-temp-") && fname.ends_with(".conf") {
+                let should_remove = if fname.starts_with("aether-temp-") && fname.ends_with(".conf")
+                {
                     // Stale temporary config from past provisioning/ACME challenge
                     true
                 } else if fname.starts_with("aether-") && fname.ends_with(".conf") {
@@ -219,7 +231,8 @@ pub fn prune_orphaned_nginx_configs(options: &PruneOptions, result: &mut PruneRe
                             let _ = fs::remove_file(&enabled_path);
                             nginx_changed = true;
                         }
-                        if available_path.exists() || fs::symlink_metadata(&available_path).is_ok() {
+                        if available_path.exists() || fs::symlink_metadata(&available_path).is_ok()
+                        {
                             let _ = fs::remove_file(&available_path);
                             nginx_changed = true;
                         }
@@ -231,26 +244,29 @@ pub fn prune_orphaned_nginx_configs(options: &PruneOptions, result: &mut PruneRe
 
     // Also check for broken or orphaned symlinks in sites-enabled
     if enabled_dir.exists()
-        && let Ok(entries) = fs::read_dir(enabled_dir) {
-            for entry in entries.flatten() {
-                if let Some(fname) = entry.file_name().to_str()
-                    && (fname.starts_with("aether-") || fname.starts_with("aether-temp-")) && fname.ends_with(".conf")
-                        && !result.removed_nginx_configs.contains(&fname.to_string()) {
-                            let id_part = if fname.starts_with("aether-temp-") {
-                                ""
-                            } else {
-                                &fname["aether-".len()..fname.len() - ".conf".len()]
-                            };
-                            if id_part.is_empty() || !active_ids.contains(id_part) {
-                                result.removed_nginx_configs.push(fname.to_string());
-                                if !options.dry_run {
-                                    let _ = fs::remove_file(entry.path());
-                                    nginx_changed = true;
-                                }
-                            }
-                        }
+        && let Ok(entries) = fs::read_dir(enabled_dir)
+    {
+        for entry in entries.flatten() {
+            if let Some(fname) = entry.file_name().to_str()
+                && (fname.starts_with("aether-") || fname.starts_with("aether-temp-"))
+                && fname.ends_with(".conf")
+                && !result.removed_nginx_configs.contains(&fname.to_string())
+            {
+                let id_part = if fname.starts_with("aether-temp-") {
+                    ""
+                } else {
+                    &fname["aether-".len()..fname.len() - ".conf".len()]
+                };
+                if id_part.is_empty() || !active_ids.contains(id_part) {
+                    result.removed_nginx_configs.push(fname.to_string());
+                    if !options.dry_run {
+                        let _ = fs::remove_file(entry.path());
+                        nginx_changed = true;
+                    }
+                }
             }
         }
+    }
 
     if nginx_changed && !options.dry_run {
         let test_status = Command::new("nginx").args(["-t"]).status();
@@ -258,7 +274,9 @@ pub fn prune_orphaned_nginx_configs(options: &PruneOptions, result: &mut PruneRe
             if status.success() {
                 let _ = Command::new("nginx").args(["-s", "reload"]).status();
             } else {
-                result.errors.push("Nginx config test failed after pruning; skipped reload".to_string());
+                result
+                    .errors
+                    .push("Nginx config test failed after pruning; skipped reload".to_string());
             }
         }
     }
@@ -287,7 +305,9 @@ pub fn prune_orphaned_certificates(options: &PruneOptions, result: &mut PruneRes
         for cert_domain in &cert.domains {
             let cd_lower = cert_domain.to_lowercase();
             for active_d in &active_domains {
-                if match_domain_pattern(active_d, &cd_lower) || match_domain_pattern(&cd_lower, active_d) {
+                if match_domain_pattern(active_d, &cd_lower)
+                    || match_domain_pattern(&cd_lower, active_d)
+                {
                     in_use = true;
                     break;
                 }
@@ -300,9 +320,13 @@ pub fn prune_orphaned_certificates(options: &PruneOptions, result: &mut PruneRes
         if !in_use {
             result.removed_certs.push(cert.name.clone());
             if !options.dry_run
-                && let Err(e) = delete_certificate(&cert.name) {
-                    result.errors.push(format!("Failed to delete certificate '{}': {}", cert.name, e));
-                }
+                && let Err(e) = delete_certificate(&cert.name)
+            {
+                result.errors.push(format!(
+                    "Failed to delete certificate '{}': {}",
+                    cert.name, e
+                ));
+            }
         }
     }
 }
@@ -311,41 +335,46 @@ pub fn prune_orphaned_certificates(options: &PruneOptions, result: &mut PruneRes
 pub fn prune_orphaned_containers_and_images(options: &PruneOptions, result: &mut PruneResult) {
     let active_ids = get_active_instance_ids();
     let config = crate::system::load_daemon_config();
-    let container_tool = if config.runtime == "docker" { "docker" } else { "podman" };
+    let container_tool = if config.runtime == "docker" {
+        "docker"
+    } else {
+        "podman"
+    };
 
     // 1. Containers
     if options.prune_containers
         && let Ok(output) = Command::new(container_tool)
             .args(["ps", "-a", "--format", "{{.ID}}|{{.Names}}|{{.Status}}"])
             .output()
-        {
-            let text = String::from_utf8_lossy(&output.stdout);
-            for line in text.lines() {
-                let parts: Vec<&str> = line.split('|').collect();
-                if parts.len() >= 3 {
-                    let _c_id = parts[0].trim();
-                    let c_name = parts[1].trim();
-                    let c_status = parts[2].trim();
+    {
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split('|').collect();
+            if parts.len() >= 3 {
+                let _c_id = parts[0].trim();
+                let c_name = parts[1].trim();
+                let c_status = parts[2].trim();
 
-                    if let Some(id_part) = c_name.strip_prefix("aether-") {
-                        let base_id = id_part.split('_').next().unwrap_or(id_part);
+                if let Some(id_part) = c_name.strip_prefix("aether-") {
+                    let base_id = id_part.split('_').next().unwrap_or(id_part);
 
-                        // If not active, or if exited/stopped
-                        let is_orphaned = !active_ids.contains(base_id);
-                        let is_exited = c_status.starts_with("Exited") || c_status.starts_with("Created");
+                    // If not active, or if exited/stopped
+                    let is_orphaned = !active_ids.contains(base_id);
+                    let is_exited =
+                        c_status.starts_with("Exited") || c_status.starts_with("Created");
 
-                        if is_orphaned || is_exited {
-                            result.removed_containers.push(c_name.to_string());
-                            if !options.dry_run {
-                                let _ = Command::new(container_tool)
-                                    .args(["rm", "-f", c_name])
-                                    .status();
-                            }
+                    if is_orphaned || is_exited {
+                        result.removed_containers.push(c_name.to_string());
+                        if !options.dry_run {
+                            let _ = Command::new(container_tool)
+                                .args(["rm", "-f", c_name])
+                                .status();
                         }
                     }
                 }
             }
         }
+    }
 
     // 2. Images
     if options.prune_images {
@@ -353,7 +382,10 @@ pub fn prune_orphaned_containers_and_images(options: &PruneOptions, result: &mut
         let mut active_images = HashSet::new();
 
         // 2a. Gather images currently in use by running containers
-        if let Ok(output) = Command::new(container_tool).args(["ps", "--format", "{{.Image}}"]).output() {
+        if let Ok(output) = Command::new(container_tool)
+            .args(["ps", "--format", "{{.Image}}"])
+            .output()
+        {
             let text = String::from_utf8_lossy(&output.stdout);
             for line in text.lines() {
                 let img = line.trim();
@@ -369,7 +401,10 @@ pub fn prune_orphaned_containers_and_images(options: &PruneOptions, result: &mut
         // 2b. Gather images configured in registered instances
         for entry in registry.values() {
             let clean_pkg = entry.package.trim_start_matches('@');
-            let safe_pkg: String = clean_pkg.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
+            let safe_pkg: String = clean_pkg
+                .chars()
+                .map(|c| if c.is_alphanumeric() { c } else { '-' })
+                .collect();
             active_images.insert(format!("aether-{}:{}", safe_pkg, entry.version));
             active_images.insert(format!("localhost/aether-{}:{}", safe_pkg, entry.version));
             active_images.insert(format!("aether-{}:latest", safe_pkg));
@@ -392,9 +427,7 @@ pub fn prune_orphaned_containers_and_images(options: &PruneOptions, result: &mut
                         if !is_active {
                             result.removed_images.push(repo_tag.to_string());
                             if !options.dry_run {
-                                let _ = Command::new(container_tool)
-                                    .args(["rmi", img_id])
-                                    .status();
+                                let _ = Command::new(container_tool).args(["rmi", img_id]).status();
                             }
                         }
                     }
@@ -427,9 +460,13 @@ pub fn prune_orphaned_netns(options: &PruneOptions, result: &mut PruneResult) {
                 if !active_ids.contains(base_id) {
                     result.removed_netns.push(ns_name.to_string());
                     if !options.dry_run {
-                        let _ = Command::new("ip").args(["netns", "delete", ns_name]).status();
+                        let _ = Command::new("ip")
+                            .args(["netns", "delete", ns_name])
+                            .status();
                         let veth_name = format!("veth_h_{}", id_part);
-                        let _ = Command::new("ip").args(["link", "delete", &veth_name]).status();
+                        let _ = Command::new("ip")
+                            .args(["link", "delete", &veth_name])
+                            .status();
                     }
                 }
             }
@@ -483,7 +520,8 @@ mod tests {
     fn test_prune_result_serialization() {
         let mut res = PruneResult::default();
         res.removed_instances.push("inst1".to_string());
-        res.removed_nginx_configs.push("aether-inst1.conf".to_string());
+        res.removed_nginx_configs
+            .push("aether-inst1.conf".to_string());
         res.reclaimed_bytes = 1048576;
 
         let json = webergency_stack_core::codec::json::to_string(&res);
@@ -510,9 +548,18 @@ mod tests {
 
     #[test]
     fn test_protected_certificate_uses_configured_domain() {
-        assert!(is_protected_certificate("apps.example.com", Some("apps.example.com")));
-        assert!(is_protected_certificate("APPS.EXAMPLE.COM", Some("apps.example.com")));
-        assert!(!is_protected_certificate("demo.ramp.global", Some("apps.example.com")));
+        assert!(is_protected_certificate(
+            "apps.example.com",
+            Some("apps.example.com")
+        ));
+        assert!(is_protected_certificate(
+            "APPS.EXAMPLE.COM",
+            Some("apps.example.com")
+        ));
+        assert!(!is_protected_certificate(
+            "demo.ramp.global",
+            Some("apps.example.com")
+        ));
         assert!(!is_protected_certificate("demo.ramp.global", None));
     }
 }

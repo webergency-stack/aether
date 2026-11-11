@@ -41,10 +41,10 @@ echo "=== Aether System Installer ==="
 echo "--> Checking system dependencies..."
 if command -v apt-get &> /dev/null; then
     apt-get update -y
-    apt-get install -y podman nftables iproute2 tar gzip nginx certbot python3-certbot-nginx openssl logrotate
+    apt-get install -y podman nftables iproute2 nginx certbot python3-certbot-nginx logrotate
 elif command -v yum &> /dev/null || command -v dnf &> /dev/null; then
     PKG_MAN=$(command -v dnf || command -v yum)
-    $PKG_MAN install -y podman nftables iproute-tc tar gzip nginx certbot python3-certbot-nginx openssl logrotate
+    $PKG_MAN install -y podman nftables iproute-tc nginx certbot python3-certbot-nginx logrotate
 else
     echo "Warning: Could not detect apt, yum, or dnf. Please ensure podman, nftables, iproute2, and nginx are installed manually."
 fi
@@ -95,11 +95,7 @@ mkdir -p /var/log/aether
 MASTER_KEY="/etc/aether/master.key"
 if [ ! -f "$MASTER_KEY" ]; then
     echo "--> Initializing 256-bit host master encryption key..."
-    if command -v openssl &> /dev/null; then
-        openssl rand 32 > "$MASTER_KEY"
-    else
-        head -c 32 /dev/urandom > "$MASTER_KEY"
-    fi
+    head -c 32 /dev/urandom > "$MASTER_KEY"
     chmod 600 "$MASTER_KEY"
 fi
 
@@ -107,11 +103,7 @@ fi
 AUTH_TOKEN_FILE="/etc/aether/auth.token"
 if [ ! -f "$AUTH_TOKEN_FILE" ]; then
     echo "--> Generating secure API bearer token..."
-    if command -v openssl &> /dev/null; then
-        openssl rand -hex 32 > "$AUTH_TOKEN_FILE"
-    else
-        head -c 32 /dev/urandom | od -A n -v -t x1 | tr -d ' \n' > "$AUTH_TOKEN_FILE"
-    fi
+    head -c 32 /dev/urandom | od -A n -v -t x1 | tr -d ' \n' > "$AUTH_TOKEN_FILE"
     chmod 600 "$AUTH_TOKEN_FILE"
     echo "Generated API bearer token at $AUTH_TOKEN_FILE"
 fi

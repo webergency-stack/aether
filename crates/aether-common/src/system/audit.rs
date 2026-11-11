@@ -1,8 +1,8 @@
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use webergency_stack_core::codec::{ConfigValue, FromJson, ToJson};
 use webergency_stack_core::rt::time::UtcDateTime;
-use webergency_stack_core::codec::{ConfigValue, ToJson, FromJson};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuditEntry {
@@ -51,9 +51,10 @@ fn get_audit_log_path() -> PathBuf {
 
     let inst_path = crate::system::get_instances_path();
     if let Some(parent) = inst_path.parent()
-        && (parent.exists() || std::fs::create_dir_all(parent).is_ok()) {
-            return parent.join("audit.log");
-        }
+        && (parent.exists() || std::fs::create_dir_all(parent).is_ok())
+    {
+        return parent.join("audit.log");
+    }
 
     let fallback_dir = std::env::temp_dir().join("aether");
     let _ = std::fs::create_dir_all(&fallback_dir);

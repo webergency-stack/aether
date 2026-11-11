@@ -1,9 +1,11 @@
+use super::spawn::log_aether_event;
+use crate::system::config::get_instances_path;
+use crate::system::registry::{
+    SandboxRegistryConfig, load_instance_registry, save_instance_registry,
+};
+use crate::system::utils::allocate_sandbox_id;
 use std::fs;
 use webergency_stack_core::codec::ConfigValue;
-use crate::system::config::get_instances_path;
-use crate::system::registry::{load_instance_registry, save_instance_registry, SandboxRegistryConfig};
-use crate::system::utils::allocate_sandbox_id;
-use super::spawn::log_aether_event;
 
 pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> {
     crate::system::utils::validate_safe_identifier(instance_id)?;
@@ -35,15 +37,33 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
     let config_path = instances_path.join(instance_id).join("config.json");
     if config_path.exists()
         && let Ok(content) = fs::read_to_string(&config_path)
-            && let Ok(config_json) = webergency_stack_core::codec::json::from_str::<ConfigValue>(&content) {
-                if let Some(doms) = config_json.get("allowedDomains").or_else(|| config_json.get("domains")).and_then(|v| v.as_array()) {
-                    config_domains_override = Some(doms.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect());
-                }
+        && let Ok(config_json) =
+            webergency_stack_core::codec::json::from_str::<ConfigValue>(&content)
+    {
+        if let Some(doms) = config_json
+            .get("allowedDomains")
+            .or_else(|| config_json.get("domains"))
+            .and_then(|v| v.as_array())
+        {
+            config_domains_override = Some(
+                doms.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect(),
+            );
+        }
 
-                if let Some(ips) = config_json.get("allowedIPs").or_else(|| config_json.get("ips")).and_then(|v| v.as_array()) {
-                    config_ips_override = Some(ips.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect());
-                }
-            }
+        if let Some(ips) = config_json
+            .get("allowedIPs")
+            .or_else(|| config_json.get("ips"))
+            .and_then(|v| v.as_array())
+        {
+            config_ips_override = Some(
+                ips.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect(),
+            );
+        }
+    }
 
     if let Some(ips) = config_ips_override {
         allowed_ips = ips;
@@ -68,18 +88,20 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
 
     if let Some(ref ypath) = yaml_file {
         if let Ok(content) = fs::read_to_string(ypath)
-            && let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<ConfigValue>(&content) {
-                let container = crate::system::manifest::container_section(&yaml_val);
-                raw_ports = crate::system::manifest::extract_ports_map(&container);
-                raw_domains = crate::system::manifest::extract_domains_list(&container);
-            }
+            && let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<ConfigValue>(&content)
+        {
+            let container = crate::system::manifest::container_section(&yaml_val);
+            raw_ports = crate::system::manifest::extract_ports_map(&container);
+            raw_domains = crate::system::manifest::extract_domains_list(&container);
+        }
     } else if pkg_path.exists()
         && let Ok(content) = fs::read_to_string(&pkg_path)
-            && let Ok(pkg_json) = webergency_stack_core::codec::json::from_str::<ConfigValue>(&content)
-                && let Some(container) = pkg_json.get("container") {
-                    raw_ports = crate::system::manifest::extract_ports_map(container);
-                    raw_domains = crate::system::manifest::extract_domains_list(container);
-                }
+        && let Ok(pkg_json) = webergency_stack_core::codec::json::from_str::<ConfigValue>(&content)
+        && let Some(container) = pkg_json.get("container")
+    {
+        raw_ports = crate::system::manifest::extract_ports_map(container);
+        raw_domains = crate::system::manifest::extract_domains_list(container);
+    }
 
     // Prefer config.json domain override if explicitly specified
     if let Some(c_doms) = config_domains_override {
@@ -104,13 +126,19 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
     let mut resolved_ports = std::collections::HashMap::new();
     for (raw_key, raw_val) in &raw_ports {
         let resolved_key = if let Some(stripped) = raw_key.strip_prefix('$') {
-            variables.get(stripped).cloned().unwrap_or_else(|| raw_key.clone())
+            variables
+                .get(stripped)
+                .cloned()
+                .unwrap_or_else(|| raw_key.clone())
         } else {
             raw_key.clone()
         };
 
         let resolved_val = if let Some(stripped) = raw_val.strip_prefix('$') {
-            variables.get(stripped).cloned().unwrap_or_else(|| raw_val.clone())
+            variables
+                .get(stripped)
+                .cloned()
+                .unwrap_or_else(|| raw_val.clone())
         } else {
             raw_val.clone()
         };
@@ -137,127 +165,169 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
 
     if config_path.exists()
         && let Ok(content) = fs::read_to_string(&config_path)
-            && let Ok(config_json) = webergency_stack_core::codec::json::from_str::<ConfigValue>(&content)
-                && let Some(limits_obj) = config_json.get("limits").or_else(|| config_json.get("resources")) {
-                    let cpu = limits_obj.get("cpu").and_then(|v| v.as_f64());
-                    let memory = limits_obj.get("memory").and_then(|v| v.as_str()).map(|s| s.to_string());
-                    if cpu.is_some() || memory.is_some() {
-                        resolved_limits = Some(crate::system::registry::PodLimits { cpu, memory });
-                    }
-                }
+        && let Ok(config_json) =
+            webergency_stack_core::codec::json::from_str::<ConfigValue>(&content)
+        && let Some(limits_obj) = config_json
+            .get("limits")
+            .or_else(|| config_json.get("resources"))
+    {
+        let cpu = limits_obj.get("cpu").and_then(|v| v.as_f64());
+        let memory = limits_obj
+            .get("memory")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        if cpu.is_some() || memory.is_some() {
+            resolved_limits = Some(crate::system::registry::PodLimits { cpu, memory });
+        }
+    }
 
     if let Some(ref ypath) = yaml_file
         && resolved_limits.is_none()
-            && let Ok(content) = fs::read_to_string(ypath)
-                && let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<ConfigValue>(&content) {
-                    let container = yaml_val.get("container").cloned().unwrap_or(yaml_val);
-                    if let Some(limits_obj) = container.get("limits").or_else(|| container.get("resources")) {
-                        let cpu = limits_obj.get("cpu").and_then(|v| v.as_f64());
-                        let memory = limits_obj.get("memory").and_then(|v| v.as_str()).map(|s| s.to_string());
-                        if cpu.is_some() || memory.is_some() {
-                            resolved_limits = Some(crate::system::registry::PodLimits { cpu, memory });
-                        }
-                    }
-                }
+        && let Ok(content) = fs::read_to_string(ypath)
+        && let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<ConfigValue>(&content)
+    {
+        let container = yaml_val.get("container").cloned().unwrap_or(yaml_val);
+        if let Some(limits_obj) = container
+            .get("limits")
+            .or_else(|| container.get("resources"))
+        {
+            let cpu = limits_obj.get("cpu").and_then(|v| v.as_f64());
+            let memory = limits_obj
+                .get("memory")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            if cpu.is_some() || memory.is_some() {
+                resolved_limits = Some(crate::system::registry::PodLimits { cpu, memory });
+            }
+        }
+    }
 
-    if pkg_path.exists() && resolved_limits.is_none()
+    if pkg_path.exists()
+        && resolved_limits.is_none()
         && let Ok(content) = fs::read_to_string(&pkg_path)
-            && let Ok(pkg_json) = webergency_stack_core::codec::json::from_str::<ConfigValue>(&content)
-                && let Some(container) = pkg_json.get("container").and_then(|c| c.as_object())
-                    && let Some(limits_obj) = container.get("limits").or_else(|| container.get("resources")) {
-                        let cpu = limits_obj.get("cpu").and_then(|v| v.as_f64());
-                        let memory = limits_obj.get("memory").and_then(|v| v.as_str()).map(|s| s.to_string());
-                        if cpu.is_some() || memory.is_some() {
-                            resolved_limits = Some(crate::system::registry::PodLimits { cpu, memory });
-                        }
-                    }
+        && let Ok(pkg_json) = webergency_stack_core::codec::json::from_str::<ConfigValue>(&content)
+        && let Some(container) = pkg_json.get("container").and_then(|c| c.as_object())
+        && let Some(limits_obj) = container
+            .get("limits")
+            .or_else(|| container.get("resources"))
+    {
+        let cpu = limits_obj.get("cpu").and_then(|v| v.as_f64());
+        let memory = limits_obj
+            .get("memory")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        if cpu.is_some() || memory.is_some() {
+            resolved_limits = Some(crate::system::registry::PodLimits { cpu, memory });
+        }
+    }
 
     // Extract health check and restart policy
-    let mut resolved_health_check = existing_sandbox.as_ref().and_then(|s| s.health_check.clone());
-    let mut resolved_restart_policy = registry.get(instance_id).and_then(|e| e.restart_policy.clone());
+    let mut resolved_health_check = existing_sandbox
+        .as_ref()
+        .and_then(|s| s.health_check.clone());
+    let mut resolved_restart_policy = registry
+        .get(instance_id)
+        .and_then(|e| e.restart_policy.clone());
 
     if config_path.exists()
         && let Ok(content) = fs::read_to_string(&config_path)
-            && let Ok(config_json) = webergency_stack_core::codec::json::from_str::<ConfigValue>(&content) {
-                if let Some(hc) = crate::system::manifest::extract_health_check(&config_json) {
-                    resolved_health_check = Some(hc);
-                }
-                if let Some(rp) = crate::system::manifest::extract_restart_policy(&config_json) {
-                    resolved_restart_policy = Some(rp);
-                }
-            }
+        && let Ok(config_json) =
+            webergency_stack_core::codec::json::from_str::<ConfigValue>(&content)
+    {
+        if let Some(hc) = crate::system::manifest::extract_health_check(&config_json) {
+            resolved_health_check = Some(hc);
+        }
+        if let Some(rp) = crate::system::manifest::extract_restart_policy(&config_json) {
+            resolved_restart_policy = Some(rp);
+        }
+    }
 
     if let Some(ref ypath) = yaml_file
         && let Ok(content) = fs::read_to_string(ypath)
-            && let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<ConfigValue>(&content) {
-                let container = yaml_val.get("container").cloned().unwrap_or(yaml_val);
-                if resolved_health_check.is_none() {
-                    resolved_health_check = crate::system::manifest::extract_health_check(&container);
-                }
-                if resolved_restart_policy.is_none() {
-                    resolved_restart_policy = crate::system::manifest::extract_restart_policy(&container);
-                }
-            }
+        && let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<ConfigValue>(&content)
+    {
+        let container = yaml_val.get("container").cloned().unwrap_or(yaml_val);
+        if resolved_health_check.is_none() {
+            resolved_health_check = crate::system::manifest::extract_health_check(&container);
+        }
+        if resolved_restart_policy.is_none() {
+            resolved_restart_policy = crate::system::manifest::extract_restart_policy(&container);
+        }
+    }
 
     if pkg_path.exists()
         && let Ok(content) = fs::read_to_string(&pkg_path)
-            && let Ok(pkg_json) = webergency_stack_core::codec::json::from_str::<ConfigValue>(&content)
-                && let Some(container) = pkg_json.get("container") {
-                    if resolved_health_check.is_none() {
-                        resolved_health_check = crate::system::manifest::extract_health_check(container);
-                    }
-                    if resolved_restart_policy.is_none() {
-                        resolved_restart_policy = crate::system::manifest::extract_restart_policy(container);
-                    }
-                }
+        && let Ok(pkg_json) = webergency_stack_core::codec::json::from_str::<ConfigValue>(&content)
+        && let Some(container) = pkg_json.get("container")
+    {
+        if resolved_health_check.is_none() {
+            resolved_health_check = crate::system::manifest::extract_health_check(container);
+        }
+        if resolved_restart_policy.is_none() {
+            resolved_restart_policy = crate::system::manifest::extract_restart_policy(container);
+        }
+    }
 
     // Extract ingress config
     let mut resolved_ingress = existing_sandbox.as_ref().and_then(|s| s.ingress.clone());
     if config_path.exists()
         && let Ok(content) = fs::read_to_string(&config_path)
-            && let Ok(config_json) = webergency_stack_core::codec::json::from_str::<ConfigValue>(&content)
-                && let Some(ing) = crate::system::manifest::extract_ingress_config(&config_json) {
-                    resolved_ingress = Some(ing);
-                }
+        && let Ok(config_json) =
+            webergency_stack_core::codec::json::from_str::<ConfigValue>(&content)
+        && let Some(ing) = crate::system::manifest::extract_ingress_config(&config_json)
+    {
+        resolved_ingress = Some(ing);
+    }
     if let Some(ref ypath) = yaml_file
         && let Ok(content) = fs::read_to_string(ypath)
-            && let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<ConfigValue>(&content) {
-                let container = yaml_val.get("container").cloned().unwrap_or(yaml_val);
-                if resolved_ingress.is_none() {
-                    resolved_ingress = crate::system::manifest::extract_ingress_config(&container);
-                }
-            }
-    if pkg_path.exists() && resolved_ingress.is_none()
+        && let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<ConfigValue>(&content)
+    {
+        let container = yaml_val.get("container").cloned().unwrap_or(yaml_val);
+        if resolved_ingress.is_none() {
+            resolved_ingress = crate::system::manifest::extract_ingress_config(&container);
+        }
+    }
+    if pkg_path.exists()
+        && resolved_ingress.is_none()
         && let Ok(content) = fs::read_to_string(&pkg_path)
-            && let Ok(pkg_json) = webergency_stack_core::codec::json::from_str::<ConfigValue>(&content)
-                && let Some(container) = pkg_json.get("container") {
-                    resolved_ingress = crate::system::manifest::extract_ingress_config(container);
-                }
+        && let Ok(pkg_json) = webergency_stack_core::codec::json::from_str::<ConfigValue>(&content)
+        && let Some(container) = pkg_json.get("container")
+    {
+        resolved_ingress = crate::system::manifest::extract_ingress_config(container);
+    }
 
     // Extract replicas config
     let mut resolved_replicas = existing_sandbox.as_ref().and_then(|s| s.replicas.clone());
-    if resolved_replicas.is_none() && config_path.exists()
+    if resolved_replicas.is_none()
+        && config_path.exists()
         && let Ok(content) = fs::read_to_string(&config_path)
-            && let Ok(config_json) = webergency_stack_core::codec::json::from_str::<ConfigValue>(&content)
-                && let Some(rep) = crate::system::manifest::extract_replicas_config(&config_json) {
-                    resolved_replicas = Some(rep);
-                }
+        && let Ok(config_json) =
+            webergency_stack_core::codec::json::from_str::<ConfigValue>(&content)
+        && let Some(rep) = crate::system::manifest::extract_replicas_config(&config_json)
+    {
+        resolved_replicas = Some(rep);
+    }
     if let Some(ref ypath) = yaml_file
         && let Ok(content) = fs::read_to_string(ypath)
-            && let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<ConfigValue>(&content) {
-                let container = yaml_val.get("container").cloned().unwrap_or(yaml_val);
-                if resolved_replicas.is_none() {
-                    resolved_replicas = crate::system::manifest::extract_replicas_config(&container);
-                }
-            }
-    if pkg_path.exists() && resolved_replicas.is_none()
+        && let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<ConfigValue>(&content)
+    {
+        let container = yaml_val.get("container").cloned().unwrap_or(yaml_val);
+        if resolved_replicas.is_none() {
+            resolved_replicas = crate::system::manifest::extract_replicas_config(&container);
+        }
+    }
+    if pkg_path.exists()
+        && resolved_replicas.is_none()
         && let Ok(content) = fs::read_to_string(&pkg_path)
-            && let Ok(pkg_json) = webergency_stack_core::codec::json::from_str::<ConfigValue>(&content)
-                && let Some(container) = pkg_json.get("container") {
-                    resolved_replicas = crate::system::manifest::extract_replicas_config(container);
-                }
+        && let Ok(pkg_json) = webergency_stack_core::codec::json::from_str::<ConfigValue>(&content)
+        && let Some(container) = pkg_json.get("container")
+    {
+        resolved_replicas = crate::system::manifest::extract_replicas_config(container);
+    }
 
-    let existing_replica_sandboxes = existing_sandbox.as_ref().and_then(|s| s.replica_sandboxes.clone());
+    let existing_replica_sandboxes = existing_sandbox
+        .as_ref()
+        .and_then(|s| s.replica_sandboxes.clone());
 
     if let Some(entry) = registry.get_mut(instance_id) {
         if resolved_restart_policy.is_some() {
@@ -288,8 +358,7 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
 
 /// Generate SSL certificates for all HTTPS domains configured on an instance.
 /// Returns true if all certs are available (already existed or newly generated).
-pub fn generate_instance_certs( instance_id: &str ) -> bool
-{
+pub fn generate_instance_certs(instance_id: &str) -> bool {
     // Re-resolve ports from package.json + config.json
     let _ = resolve_instance_sandbox_config(instance_id);
 
@@ -304,19 +373,25 @@ pub fn generate_instance_certs( instance_id: &str ) -> bool
             || crate::system::nginx::validate_nginx_server_name(domain).is_err()
             || domain.contains('*')
         {
-            log_aether_event(instance_id, &format!("Skipping cert generation for invalid domain: '{}'", domain));
+            log_aether_event(
+                instance_id,
+                &format!("Skipping cert generation for invalid domain: '{}'", domain),
+            );
             continue;
         }
 
         if crate::system::utils::find_cert_dir_for_domain(domain).is_none() {
-            log_aether_event(instance_id, &format!("Certificate missing for domain '{}', generating...", domain));
+            log_aether_event(
+                instance_id,
+                &format!("Certificate missing for domain '{}', generating...", domain),
+            );
 
             let has_nginx_plugin = std::process::Command::new("certbot")
                 .args(["plugins"])
                 .output()
                 .map(|o| String::from_utf8_lossy(&o.stdout).contains("nginx"))
                 .unwrap_or(false);
-            
+
             let mut args = vec![
                 "certonly".to_string(),
                 "--non-interactive".to_string(),
@@ -325,33 +400,47 @@ pub fn generate_instance_certs( instance_id: &str ) -> bool
             ];
             if has_nginx_plugin {
                 args.push("--nginx".to_string());
-                
+
                 // Create a temporary nginx server block so certbot --nginx can find it
-                let temp_conf_path = format!("/etc/nginx/sites-available/aether-temp-{}.conf", domain);
-                let temp_link_path = format!("/etc/nginx/sites-enabled/aether-temp-{}.conf", domain);
-                let temp_conf_content = format!("server {{\n    listen 80;\n    server_name {};\n    root /var/www/html;\n}}\n", domain);
-                
+                let temp_conf_path =
+                    format!("/etc/nginx/sites-available/aether-temp-{}.conf", domain);
+                let temp_link_path =
+                    format!("/etc/nginx/sites-enabled/aether-temp-{}.conf", domain);
+                let temp_conf_content = format!(
+                    "server {{\n    listen 80;\n    server_name {};\n    root /var/www/html;\n}}\n",
+                    domain
+                );
+
                 // Ensure old symlink is removed before creating a new one
                 let _ = std::fs::remove_file(&temp_link_path);
-                
+
                 if let Err(e) = std::fs::write(&temp_conf_path, &temp_conf_content) {
-                    log_aether_event(instance_id, &format!("Failed to write temp nginx config: {}", e));
+                    log_aether_event(
+                        instance_id,
+                        &format!("Failed to write temp nginx config: {}", e),
+                    );
                     all_ok = false;
                     continue;
                 }
                 if let Err(e) = std::os::unix::fs::symlink(&temp_conf_path, &temp_link_path) {
-                    log_aether_event(instance_id, &format!("Failed to create symlink for temp nginx config: {}", e));
+                    log_aether_event(
+                        instance_id,
+                        &format!("Failed to create symlink for temp nginx config: {}", e),
+                    );
                     let _ = std::fs::remove_file(&temp_conf_path);
                     all_ok = false;
                     continue;
                 }
-                
+
                 // Test nginx config before reloading
                 let nginx_test = std::process::Command::new("nginx").args(["-t"]).output();
                 match nginx_test {
                     Ok(ref output) if !output.status.success() => {
                         let stderr = String::from_utf8_lossy(&output.stderr);
-                        log_aether_event(instance_id, &format!("nginx -t failed for temp cert config: {}", stderr));
+                        log_aether_event(
+                            instance_id,
+                            &format!("nginx -t failed for temp cert config: {}", stderr),
+                        );
                         let _ = std::fs::remove_file(&temp_link_path);
                         let _ = std::fs::remove_file(&temp_conf_path);
                         all_ok = false;
@@ -366,14 +455,16 @@ pub fn generate_instance_certs( instance_id: &str ) -> bool
                     }
                     _ => {}
                 }
-                
-                let _ = std::process::Command::new("nginx").args(["-s", "reload"]).status();
+
+                let _ = std::process::Command::new("nginx")
+                    .args(["-s", "reload"])
+                    .status();
                 // Give nginx a moment to reload
                 std::thread::sleep(std::time::Duration::from_millis(500));
-                
+
                 args.push("-d".to_string());
                 args.push(domain.clone());
-                
+
                 log_aether_event(instance_id, &format!("Running certbot: {:?}", args));
                 let certbot_output = std::process::Command::new("certbot").args(&args).output();
                 match certbot_output {
@@ -381,56 +472,82 @@ pub fn generate_instance_certs( instance_id: &str ) -> bool
                         let stdout = String::from_utf8_lossy(&output.stdout);
                         let stderr = String::from_utf8_lossy(&output.stderr);
                         if output.status.success() {
-                            log_aether_event(instance_id, &format!("Certificate generated successfully for '{}'", domain));
+                            log_aether_event(
+                                instance_id,
+                                &format!("Certificate generated successfully for '{}'", domain),
+                            );
                         } else {
-                            log_aether_event(instance_id, &format!("Certbot failed for '{}': {}{}", domain, stdout, stderr));
+                            log_aether_event(
+                                instance_id,
+                                &format!("Certbot failed for '{}': {}{}", domain, stdout, stderr),
+                            );
                             all_ok = false;
                         }
-                    },
+                    }
                     Err(e) => {
                         log_aether_event(instance_id, &format!("Failed to execute certbot: {}", e));
                         all_ok = false;
-                    },
+                    }
                 }
-                
+
                 // Cleanup temporary nginx server block
                 let _ = std::fs::remove_file(&temp_link_path);
                 let _ = std::fs::remove_file(&temp_conf_path);
                 let nginx_test_cleanup = std::process::Command::new("nginx").args(["-t"]).output();
                 if let Ok(ref output) = nginx_test_cleanup {
                     if output.status.success() {
-                        let _ = std::process::Command::new("nginx").args(["-s", "reload"]).status();
+                        let _ = std::process::Command::new("nginx")
+                            .args(["-s", "reload"])
+                            .status();
                     } else {
                         let stderr = String::from_utf8_lossy(&output.stderr);
-                        log_aether_event(instance_id, &format!("Warning: nginx -t failed after temp cert cleanup: {}", stderr));
+                        log_aether_event(
+                            instance_id,
+                            &format!(
+                                "Warning: nginx -t failed after temp cert cleanup: {}",
+                                stderr
+                            ),
+                        );
                     }
                 }
             } else {
                 args.push("--standalone".to_string());
                 args.push("-d".to_string());
                 args.push(domain.clone());
-                
-                log_aether_event(instance_id, &format!("Running certbot (standalone): {:?}", args));
+
+                log_aether_event(
+                    instance_id,
+                    &format!("Running certbot (standalone): {:?}", args),
+                );
                 let certbot_output = std::process::Command::new("certbot").args(&args).output();
                 match certbot_output {
                     Ok(output) => {
                         let stdout = String::from_utf8_lossy(&output.stdout);
                         let stderr = String::from_utf8_lossy(&output.stderr);
                         if output.status.success() {
-                            log_aether_event(instance_id, &format!("Certificate generated successfully for '{}'", domain));
+                            log_aether_event(
+                                instance_id,
+                                &format!("Certificate generated successfully for '{}'", domain),
+                            );
                         } else {
-                            log_aether_event(instance_id, &format!("Certbot failed for '{}': {}{}", domain, stdout, stderr));
+                            log_aether_event(
+                                instance_id,
+                                &format!("Certbot failed for '{}': {}{}", domain, stdout, stderr),
+                            );
                             all_ok = false;
                         }
-                    },
+                    }
                     Err(e) => {
                         log_aether_event(instance_id, &format!("Failed to execute certbot: {}", e));
                         all_ok = false;
-                    },
+                    }
                 }
             }
         } else {
-            log_aether_event(instance_id, &format!("Certificate already exists for domain '{}'", domain));
+            log_aether_event(
+                instance_id,
+                &format!("Certificate already exists for domain '{}'", domain),
+            );
         }
     }
     all_ok

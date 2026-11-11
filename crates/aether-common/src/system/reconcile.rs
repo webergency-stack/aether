@@ -3,11 +3,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use webergency_stack_core::codec::{ConfigValue, ToJson, FromJson};
-pub use webergency_stack_core::storage::migration::{VariableChangeType, VariableDiff};
 use crate::system::config::get_instances_path;
 use crate::system::crypto::load_instance_env;
 use crate::system::registry::load_instance_registry;
+use webergency_stack_core::codec::{ConfigValue, FromJson, ToJson};
+pub use webergency_stack_core::storage::migration::{VariableChangeType, VariableDiff};
 
 #[derive(Debug, Clone, Default)]
 pub struct PortDiff {
@@ -153,34 +153,36 @@ pub fn extract_manifest_template_vars(dir: &Path) -> (HashSet<String>, HashMap<S
 
     if let Some(ypath) = yaml_file {
         if let Ok(content) = fs::read_to_string(ypath)
-            && let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<ConfigValue>(&content) {
-                let container = crate::system::manifest::container_section(&yaml_val);
-                raw_ports = crate::system::manifest::extract_ports_map(&container);
-                let domains = crate::system::manifest::extract_domains_list(&container);
+            && let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<ConfigValue>(&content)
+        {
+            let container = crate::system::manifest::container_section(&yaml_val);
+            raw_ports = crate::system::manifest::extract_ports_map(&container);
+            let domains = crate::system::manifest::extract_domains_list(&container);
 
-                for d in domains {
-                    extract_template_vars_from_str(&d, &mut detected_vars);
-                }
-                for (k, v) in &raw_ports {
-                    extract_template_vars_from_str(k, &mut detected_vars);
-                    extract_template_vars_from_str(v, &mut detected_vars);
-                }
+            for d in domains {
+                extract_template_vars_from_str(&d, &mut detected_vars);
             }
+            for (k, v) in &raw_ports {
+                extract_template_vars_from_str(k, &mut detected_vars);
+                extract_template_vars_from_str(v, &mut detected_vars);
+            }
+        }
     } else if pkg_path.exists()
         && let Ok(content) = fs::read_to_string(&pkg_path)
-            && let Ok(pkg_json) = webergency_stack_core::codec::json::from_str::<ConfigValue>(&content)
-                && let Some(container) = pkg_json.get("container") {
-                    raw_ports = crate::system::manifest::extract_ports_map(container);
-                    let domains = crate::system::manifest::extract_domains_list(container);
+        && let Ok(pkg_json) = webergency_stack_core::codec::json::from_str::<ConfigValue>(&content)
+        && let Some(container) = pkg_json.get("container")
+    {
+        raw_ports = crate::system::manifest::extract_ports_map(container);
+        let domains = crate::system::manifest::extract_domains_list(container);
 
-                    for d in domains {
-                        extract_template_vars_from_str(&d, &mut detected_vars);
-                    }
-                    for (k, v) in &raw_ports {
-                        extract_template_vars_from_str(k, &mut detected_vars);
-                        extract_template_vars_from_str(v, &mut detected_vars);
-                    }
-                }
+        for d in domains {
+            extract_template_vars_from_str(&d, &mut detected_vars);
+        }
+        for (k, v) in &raw_ports {
+            extract_template_vars_from_str(k, &mut detected_vars);
+            extract_template_vars_from_str(v, &mut detected_vars);
+        }
+    }
 
     (detected_vars, raw_ports)
 }
@@ -229,16 +231,17 @@ pub fn compute_preview_diff(
             // Key is in current running instance.
             // If historical value exists and differs from current value, mark as Modified.
             if let Some(ref h_val) = hist_val
-                && h_val != curr_val {
-                    variable_diffs.push(VariableDiff {
-                        key: target_key.clone(),
-                        change_type: VariableChangeType::Modified,
-                        current_value: Some(curr_val.clone()),
-                        default_value: default_val,
-                        historical_value: Some(h_val.clone()),
-                        is_required,
-                    });
-                }
+                && h_val != curr_val
+            {
+                variable_diffs.push(VariableDiff {
+                    key: target_key.clone(),
+                    change_type: VariableChangeType::Modified,
+                    current_value: Some(curr_val.clone()),
+                    default_value: default_val,
+                    historical_value: Some(h_val.clone()),
+                    is_required,
+                });
+            }
         } else {
             // Key is absent in current running instance -> New variable
             variable_diffs.push(VariableDiff {
@@ -289,7 +292,10 @@ pub fn compute_preview_diff(
             resolved_port_key = resolved_port_key.replace(&pat_b, vv).replace(&pat, vv);
         }
         if resolved_port_key.starts_with('$') {
-            if let Some(port_val) = current_vars.get("PORT").or_else(|| target_env_example.get("PORT")) {
+            if let Some(port_val) = current_vars
+                .get("PORT")
+                .or_else(|| target_env_example.get("PORT"))
+            {
                 if !port_val.is_empty() {
                     resolved_port_key = port_val.clone();
                 } else {
@@ -359,18 +365,27 @@ pub fn is_downgrade_version(current: &str, target: &str) -> bool {
 }
 
 /// Compute preview for an actual instance on the system
-pub fn compute_migration_preview(instance_id: &str, target_version: &str) -> Result<MigrationPreview, String> {
+pub fn compute_migration_preview(
+    instance_id: &str,
+    target_version: &str,
+) -> Result<MigrationPreview, String> {
     let registry = load_instance_registry();
-    let entry = registry.get(instance_id)
+    let entry = registry
+        .get(instance_id)
         .or_else(|| registry.values().find(|e| e.name == instance_id))
         .ok_or_else(|| format!("Instance {} not found in registry", instance_id))?;
 
-    let resolved_target_version = crate::system::container::resolve_instance_target_version(instance_id, target_version)?;
+    let resolved_target_version =
+        crate::system::container::resolve_instance_target_version(instance_id, target_version)?;
     let target_version = resolved_target_version.as_str();
 
     let current_version = entry.version.clone();
     let package = entry.package.clone();
-    let old_ports = entry.sandbox.as_ref().map(|s| s.ports.clone()).unwrap_or_default();
+    let old_ports = entry
+        .sandbox
+        .as_ref()
+        .map(|s| s.ports.clone())
+        .unwrap_or_default();
 
     let instances_path = get_instances_path();
     let inst_dir = instances_path.join(instance_id);
@@ -394,7 +409,11 @@ pub fn compute_migration_preview(instance_id: &str, target_version: &str) -> Res
         (env_example, vars, ports)
     } else {
         // Fetch/unpack package to a temporary directory using bundler --no-build
-        let temp_dir = std::env::temp_dir().join(format!("aether_preview_{}_{}", instance_id, std::process::id()));
+        let temp_dir = std::env::temp_dir().join(format!(
+            "aether_preview_{}_{}",
+            instance_id,
+            std::process::id()
+        ));
         let _ = fs::create_dir_all(&temp_dir);
 
         let mut exe_dir = std::env::current_exe().unwrap_or_default();
@@ -415,9 +434,12 @@ pub fn compute_migration_preview(instance_id: &str, target_version: &str) -> Res
         let _output = Command::new(bundler_path)
             .args([
                 &target_pkg,
-                "--instances-path", &temp_dir.to_string_lossy(),
-                "--id", "inspect",
-                "--name", &entry.name,
+                "--instances-path",
+                &temp_dir.to_string_lossy(),
+                "--id",
+                "inspect",
+                "--name",
+                &entry.name,
                 "--no-build",
             ])
             .output();
@@ -487,9 +509,10 @@ pub fn reconcile_variables_headless(
             VariableChangeType::Obsolete => {
                 // In headless mode, keep obsolete variables unless explicit override purges it
                 if let Some(val) = explicit_overrides.get(&diff.key)
-                    && val.is_empty() {
-                        reconciled.remove(&diff.key);
-                    }
+                    && val.is_empty()
+                {
+                    reconciled.remove(&diff.key);
+                }
             }
         }
     }
@@ -556,15 +579,26 @@ mod tests {
 
         assert_eq!(preview.variable_diffs.len(), 2);
 
-        let new_diff = preview.variable_diffs.iter().find(|d| d.key == "NEW_VAR").unwrap();
+        let new_diff = preview
+            .variable_diffs
+            .iter()
+            .find(|d| d.key == "NEW_VAR")
+            .unwrap();
         assert_eq!(new_diff.change_type, VariableChangeType::New);
         assert_eq!(new_diff.default_value.as_deref(), Some("def_val"));
 
-        let obs_diff = preview.variable_diffs.iter().find(|d| d.key == "OLD_TOKEN").unwrap();
+        let obs_diff = preview
+            .variable_diffs
+            .iter()
+            .find(|d| d.key == "OLD_TOKEN")
+            .unwrap();
         assert_eq!(obs_diff.change_type, VariableChangeType::Obsolete);
 
         assert!(preview.port_diff.auto_migrated);
-        assert_eq!(preview.port_diff.auto_migrated_ports.get("8080").unwrap(), "https://app.demo");
+        assert_eq!(
+            preview.port_diff.auto_migrated_ports.get("8080").unwrap(),
+            "https://app.demo"
+        );
     }
 
     #[test]
@@ -636,7 +670,10 @@ mod tests {
         assert!(preview.has_history);
         assert!(preview.is_downgrade);
         assert_eq!(preview.variable_diffs.len(), 1);
-        assert_eq!(preview.variable_diffs[0].change_type, VariableChangeType::Modified);
+        assert_eq!(
+            preview.variable_diffs[0].change_type,
+            VariableChangeType::Modified
+        );
         assert_eq!(
             preview.variable_diffs[0].historical_value.as_deref(),
             Some("https://v1.example.com")

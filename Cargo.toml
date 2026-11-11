@@ -16,5 +16,5 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/webergency-stack/aether"
 
 [workspace.dependencies]
-webergency-stack-core = { path = "../core" }
+webergency-stack-core = { path = "../core", default-features = false }
 aether-common = { path = "crates/aether-common" }

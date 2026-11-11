@@ -1,71 +1,76 @@
+use crate::system::manifest::IngressConfig;
+use crate::system::utils::{find_cert_dir_for_domain, get_sandbox_ips};
 use std::collections::HashMap;
 use std::fs;
 use std::process::Command;
-use crate::system::manifest::IngressConfig;
-use crate::system::utils::{get_sandbox_ips, find_cert_dir_for_domain};
 
-pub fn format_hash_directive( hash: Option<&str> ) -> Option<String>
-{
+pub fn format_hash_directive(hash: Option<&str>) -> Option<String> {
     let hash_raw = hash?.trim();
 
-    if( hash_raw.is_empty() || hash_raw.eq_ignore_ascii_case( "round-robin" ) || hash_raw.eq_ignore_ascii_case( "none" ) )
+    if (hash_raw.is_empty()
+        || hash_raw.eq_ignore_ascii_case("round-robin")
+        || hash_raw.eq_ignore_ascii_case("none"))
     {
         return None;
     }
 
     let lower = hash_raw.to_lowercase();
 
-    if( lower == "ip" || lower == "remote_addr" || lower == "binary_remote_addr" )
-    {
-        return Some( "    hash $binary_remote_addr consistent;\n".to_string() );
+    if (lower == "ip" || lower == "remote_addr" || lower == "binary_remote_addr") {
+        return Some("    hash $binary_remote_addr consistent;\n".to_string());
     }
 
-    if( lower == "uri" || lower == "request_uri" || lower == "url" || lower == "path" )
-    {
-        return Some( "    hash $request_uri consistent;\n".to_string() );
+    if (lower == "uri" || lower == "request_uri" || lower == "url" || lower == "path") {
+        return Some("    hash $request_uri consistent;\n".to_string());
     }
 
-    if( lower.starts_with( "header:" ) )
-    {
+    if (lower.starts_with("header:")) {
         let header_name = &hash_raw[7..].trim();
-        let sanitized: String = header_name.chars()
-            .map( |c| if( c == '-' ){ '_' } else { c } )
-            .filter( |c| c.is_ascii_alphanumeric() || *c == '_' )
+        let sanitized: String = header_name
+            .chars()
+            .map(|c| if (c == '-') { '_' } else { c })
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
             .collect::<String>()
             .to_lowercase();
 
-        if( !sanitized.is_empty() )
-        {
-            return Some( format!( "    hash $http_{} consistent;\n", sanitized ) );
+        if (!sanitized.is_empty()) {
+            return Some(format!("    hash $http_{} consistent;\n", sanitized));
         }
     }
 
-    if( lower.starts_with( "cookie:" ) )
-    {
+    if (lower.starts_with("cookie:")) {
         let cookie_name = &hash_raw[7..].trim();
-        let sanitized: String = cookie_name.chars()
-            .map( |c| if( c == '-' ){ '_' } else { c } )
-            .filter( |c| c.is_ascii_alphanumeric() || *c == '_' )
+        let sanitized: String = cookie_name
+            .chars()
+            .map(|c| if (c == '-') { '_' } else { c })
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
             .collect::<String>()
             .to_lowercase();
 
-        if( !sanitized.is_empty() )
-        {
-            return Some( format!( "    hash $cookie_{} consistent;\n", sanitized ) );
+        if (!sanitized.is_empty()) {
+            return Some(format!("    hash $cookie_{} consistent;\n", sanitized));
         }
     }
 
-    if let Some( stripped ) = hash_raw.strip_prefix( '$' )
-    {
-        let var_clean: String = stripped.chars().filter( |c| c.is_ascii_alphanumeric() || *c == '_' ).collect();
+    if let Some(stripped) = hash_raw.strip_prefix('$') {
+        let var_clean: String = stripped
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
 
-        return Some( format!( "    hash ${} consistent;\n", var_clean ) );
+        return Some(format!("    hash ${} consistent;\n", var_clean));
     }
 
     None
 }
 
-fn upstream_server_line(ip: &str, port: u16, index: usize, down_replicas: &[usize], backup: bool) -> String {
+fn upstream_server_line(
+    ip: &str,
+    port: u16,
+    index: usize,
+    down_replicas: &[usize],
+    backup: bool,
+) -> String {
     let mut line = format!("    server {}:{}", ip, port);
     if down_replicas.contains(&index) {
         line.push_str(" down");
@@ -79,7 +84,11 @@ fn upstream_server_line(ip: &str, port: u16, index: usize, down_replicas: &[usiz
 
 /// Replica indexes that failed a health probe and must not receive traffic.
 pub fn down_indexes_from_probe(results: &[(usize, bool)]) -> Vec<usize> {
-    let mut down: Vec<usize> = results.iter().filter(|(_, ok)| !ok).map(|(idx, _)| *idx).collect();
+    let mut down: Vec<usize> = results
+        .iter()
+        .filter(|(_, ok)| !ok)
+        .map(|(idx, _)| *idx)
+        .collect();
     down.sort_unstable();
     down
 }
@@ -93,9 +102,17 @@ pub fn validate_nginx_rate_limit(rate: &str) -> Result<(), String> {
     let digits = rate
         .strip_suffix("r/s")
         .or_else(|| rate.strip_suffix("r/m"))
-        .ok_or_else(|| format!("Invalid Nginx rate_limit '{}': must match ^\\d+r/[sm]$", rate))?;
+        .ok_or_else(|| {
+            format!(
+                "Invalid Nginx rate_limit '{}': must match ^\\d+r/[sm]$",
+                rate
+            )
+        })?;
     if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
-        return Err(format!("Invalid Nginx rate_limit '{}': must match ^\\d+r/[sm]$", rate));
+        return Err(format!(
+            "Invalid Nginx rate_limit '{}': must match ^\\d+r/[sm]$",
+            rate
+        ));
     }
     Ok(())
 }
@@ -205,14 +222,20 @@ pub fn generate_nginx_config_with_health(
     down_replicas: &[usize],
 ) -> Option<String> {
     if let Err(e) = validate_nginx_parameters(instance_id, ports, ingress) {
-        eprintln!("Invalid Nginx configuration parameters for '{}': {}", instance_id, e);
+        eprintln!(
+            "Invalid Nginx configuration parameters for '{}': {}",
+            instance_id, e
+        );
         return None;
     }
 
     let (_, container_ip) = get_sandbox_ips(sandbox_id);
     let mut blocks = Vec::new();
 
-    let safe_instance_id: String = instance_id.chars().filter(|c| c.is_alphanumeric()).collect();
+    let safe_instance_id: String = instance_id
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect();
 
     // Prepare ingress-level directives
     let mut rate_limit_zones = Vec::new();
@@ -223,8 +246,14 @@ pub fn generate_nginx_config_with_health(
         if let Some(ref rate) = ing.rate_limit {
             let burst = ing.burst.unwrap_or(10);
             let zone_name = format!("rate_{}", safe_instance_id);
-            rate_limit_zones.push(format!("limit_req_zone $binary_remote_addr zone={}:10m rate={};", zone_name, rate));
-            location_extra.push_str(&format!("        limit_req zone={} burst={} nodelay;\n", zone_name, burst));
+            rate_limit_zones.push(format!(
+                "limit_req_zone $binary_remote_addr zone={}:10m rate={};",
+                zone_name, rate
+            ));
+            location_extra.push_str(&format!(
+                "        limit_req zone={} burst={} nodelay;\n",
+                zone_name, burst
+            ));
         }
 
         if ing.websocket == Some(true) {
@@ -298,37 +327,56 @@ pub fn generate_nginx_config_with_health(
         let hash_line = replicas.and_then(|r| format_hash_directive(r.hash.as_deref()));
         let is_two_tier = hash_line.is_some() || endpoints.len() > 1;
 
-        let (upstream_block, primary_upstream_name, fallback_location_block, error_page_line) = if is_two_tier {
-            let tier1_name = format!("aether_up_{}_{}", safe_instance_id, resolved_port);
-            let tier2_name = format!("aether_retry_{}_{}", safe_instance_id, resolved_port);
+        let (upstream_block, primary_upstream_name, fallback_location_block, error_page_line) =
+            if is_two_tier {
+                let tier1_name = format!("aether_up_{}_{}", safe_instance_id, resolved_port);
+                let tier2_name = format!("aether_retry_{}_{}", safe_instance_id, resolved_port);
 
-            let mut t1_servers = String::new();
-            if let Some(ref h) = hash_line {
-                t1_servers.push_str(h);
-            }
-            for (index, (ip, port)) in endpoints.iter().enumerate() {
-                t1_servers.push_str(&upstream_server_line(ip, *port, index, down_replicas, false));
-            }
-
-            let mut t2_servers = String::new();
-            for (index, (ip, port)) in endpoints.iter().enumerate() {
-                t2_servers.push_str(&upstream_server_line(ip, *port, index, down_replicas, false));
-            }
-            for _ in 0..3 {
-                t2_servers.push_str("    server 127.0.0.9:9 backup;\n");
-                for (index, (ip, port)) in endpoints.iter().enumerate() {
-                    t2_servers.push_str(&upstream_server_line(ip, *port, index, down_replicas, true));
+                let mut t1_servers = String::new();
+                if let Some(ref h) = hash_line {
+                    t1_servers.push_str(h);
                 }
-            }
-            t2_servers.push_str("    server 127.0.0.9:9 backup;\n");
+                for (index, (ip, port)) in endpoints.iter().enumerate() {
+                    t1_servers.push_str(&upstream_server_line(
+                        ip,
+                        *port,
+                        index,
+                        down_replicas,
+                        false,
+                    ));
+                }
 
-            let upstreams = format!(
-                "upstream {} {{\n{}}}\n\nupstream {} {{\n{}}}",
-                tier1_name, t1_servers, tier2_name, t2_servers
-            );
+                let mut t2_servers = String::new();
+                for (index, (ip, port)) in endpoints.iter().enumerate() {
+                    t2_servers.push_str(&upstream_server_line(
+                        ip,
+                        *port,
+                        index,
+                        down_replicas,
+                        false,
+                    ));
+                }
+                for _ in 0..3 {
+                    t2_servers.push_str("    server 127.0.0.9:9 backup;\n");
+                    for (index, (ip, port)) in endpoints.iter().enumerate() {
+                        t2_servers.push_str(&upstream_server_line(
+                            ip,
+                            *port,
+                            index,
+                            down_replicas,
+                            true,
+                        ));
+                    }
+                }
+                t2_servers.push_str("    server 127.0.0.9:9 backup;\n");
 
-            let fallback_loc = format!(
-                "    location @retry_fallback {{\n\
+                let upstreams = format!(
+                    "upstream {} {{\n{}}}\n\nupstream {} {{\n{}}}",
+                    tier1_name, t1_servers, tier2_name, t2_servers
+                );
+
+                let fallback_loc = format!(
+                    "    location @retry_fallback {{\n\
                 \x20       proxy_pass http://{};\n\
                 \x20       proxy_connect_timeout 1s;\n\
                 \x20       proxy_next_upstream error timeout invalid_header http_502 http_503 http_504;\n\
@@ -342,34 +390,46 @@ pub fn generate_nginx_config_with_health(
                 \x20       proxy_set_header X-Forwarded-Proto $scheme;\n\
                 {}\
                 \x20   }}\n",
-                tier2_name, location_extra
-            );
+                    tier2_name, location_extra
+                );
 
-            let err_line = "        proxy_intercept_errors on;\n        error_page 502 503 504 = @retry_fallback;\n";
+                let err_line = "        proxy_intercept_errors on;\n        error_page 502 503 504 = @retry_fallback;\n";
 
-            (upstreams, tier1_name, fallback_loc, err_line)
-        } else {
-            let upstream_name = format!("aether_up_{}_{}", safe_instance_id, resolved_port);
-            let mut upstream_servers = String::new();
-            upstream_servers.push_str(&upstream_server_line(&container_ip, base_port_num, 0, down_replicas, false));
+                (upstreams, tier1_name, fallback_loc, err_line)
+            } else {
+                let upstream_name = format!("aether_up_{}_{}", safe_instance_id, resolved_port);
+                let mut upstream_servers = String::new();
+                upstream_servers.push_str(&upstream_server_line(
+                    &container_ip,
+                    base_port_num,
+                    0,
+                    down_replicas,
+                    false,
+                ));
 
-            for _ in 0..9 {
+                for _ in 0..9 {
+                    upstream_servers.push_str("    server 127.0.0.9:9 backup;\n");
+                    upstream_servers.push_str(&upstream_server_line(
+                        &container_ip,
+                        base_port_num,
+                        0,
+                        down_replicas,
+                        true,
+                    ));
+                }
                 upstream_servers.push_str("    server 127.0.0.9:9 backup;\n");
-                upstream_servers.push_str(&upstream_server_line(&container_ip, base_port_num, 0, down_replicas, true));
-            }
-            upstream_servers.push_str("    server 127.0.0.9:9 backup;\n");
 
-            let upstream_block = format!(
-                "upstream {} {{\n\
+                let upstream_block = format!(
+                    "upstream {} {{\n\
                 {}\
                 }}",
-                upstream_name, upstream_servers
-            );
+                    upstream_name, upstream_servers
+                );
 
-            let err_line = "        proxy_intercept_errors on;\n        error_page 502 503 504 =503 @service_unavailable;\n";
+                let err_line = "        proxy_intercept_errors on;\n        error_page 502 503 504 =503 @service_unavailable;\n";
 
-            (upstream_block, upstream_name, String::new(), err_line)
-        };
+                (upstream_block, upstream_name, String::new(), err_line)
+            };
 
         let is_https = domain_url.starts_with("https://");
         if is_https {
@@ -430,7 +490,10 @@ pub fn generate_nginx_config_with_health(
                     upstream_block, server_name, server_name, server_extra, cert_path, key_path, primary_upstream_name, error_page_line, location_extra, fallback_location_block
                 ));
             } else {
-                eprintln!("Warning: No certificate found for '{}', falling back to HTTP-only proxy", server_name);
+                eprintln!(
+                    "Warning: No certificate found for '{}', falling back to HTTP-only proxy",
+                    server_name
+                );
                 blocks.push(format!(
                     "{}\n\
                     \n\
@@ -528,13 +591,19 @@ pub fn generate_nginx_config_with_health(
 
     Some(format!(
         "# Auto-generated by Aether for pod: {} (sandbox_id: {})\n# DO NOT EDIT — this file is overwritten on every pod start.\n\n{}{}\n",
-        instance_id, sandbox_id, rate_limit_zones_header, blocks.join("\n\n")
+        instance_id,
+        sandbox_id,
+        rate_limit_zones_header,
+        blocks.join("\n\n")
     ))
 }
 
 pub fn setup_nginx_proxy(instance_id: &str, config_content: &str) -> bool {
     if crate::system::utils::validate_safe_identifier(instance_id).is_err() {
-        eprintln!("Warning: Refusing to write nginx config for unsafe instance_id '{}'", instance_id);
+        eprintln!(
+            "Warning: Refusing to write nginx config for unsafe instance_id '{}'",
+            instance_id
+        );
         return false;
     }
     let available_path = format!("/etc/nginx/sites-available/aether-{}.conf", instance_id);
@@ -547,13 +616,19 @@ pub fn setup_nginx_proxy(instance_id: &str, config_content: &str) -> bool {
     }
 
     if fs::write(&available_path, config_content).is_err() {
-        eprintln!("Warning: Failed to write nginx config to {}", available_path);
+        eprintln!(
+            "Warning: Failed to write nginx config to {}",
+            available_path
+        );
         return false;
     }
 
     let _ = fs::remove_file(&enabled_path);
     if std::os::unix::fs::symlink(&available_path, &enabled_path).is_err() {
-        eprintln!("Warning: Failed to create symlink {} -> {}", enabled_path, available_path);
+        eprintln!(
+            "Warning: Failed to create symlink {} -> {}",
+            enabled_path, available_path
+        );
         return false;
     }
 
@@ -564,7 +639,10 @@ pub fn setup_nginx_proxy(instance_id: &str, config_content: &str) -> bool {
                 true
             } else {
                 let stderr = String::from_utf8_lossy(&output.stderr);
-                eprintln!("Warning: nginx -t failed for instance '{}': {}", instance_id, stderr);
+                eprintln!(
+                    "Warning: nginx -t failed for instance '{}': {}",
+                    instance_id, stderr
+                );
                 false
             }
         }
@@ -600,12 +678,15 @@ mod tests {
         let mut ports = HashMap::new();
         ports.insert("3000".to_string(), "app.example.com".to_string());
 
-        let conf = generate_nginx_config("mytest", 2, &ports, None, None, None).expect("Nginx config should be generated");
+        let conf = generate_nginx_config("mytest", 2, &ports, None, None, None)
+            .expect("Nginx config should be generated");
         assert!(conf.contains("upstream aether_up_mytest_3000 {"));
         assert!(conf.contains("server 10.200.2.2:3000;"));
         assert!(conf.contains("server_name app.example.com;"));
         assert!(conf.contains("proxy_pass http://aether_up_mytest_3000;"));
-        assert!(conf.contains("proxy_next_upstream error timeout invalid_header http_502 http_503 http_504;"));
+        assert!(conf.contains(
+            "proxy_next_upstream error timeout invalid_header http_502 http_503 http_504;"
+        ));
         assert!(conf.contains("proxy_next_upstream_tries 2;"));
         assert!(conf.contains("proxy_next_upstream_timeout 500ms;"));
     }
@@ -624,8 +705,11 @@ mod tests {
             drain_timeout_seconds: Some(10),
         };
 
-        let conf = generate_nginx_config("myapi", 3, &ports, Some(&ingress), None, None).expect("Nginx config should be generated");
-        assert!(conf.contains("limit_req_zone $binary_remote_addr zone=rate_myapi:10m rate=50r/s;"));
+        let conf = generate_nginx_config("myapi", 3, &ports, Some(&ingress), None, None)
+            .expect("Nginx config should be generated");
+        assert!(
+            conf.contains("limit_req_zone $binary_remote_addr zone=rate_myapi:10m rate=50r/s;")
+        );
         assert!(conf.contains("limit_req zone=rate_myapi burst=15 nodelay;"));
         assert!(conf.contains("proxy_http_version 1.1;"));
         assert!(conf.contains("proxy_set_header Upgrade $http_upgrade;"));
@@ -640,10 +724,13 @@ mod tests {
         let mut ports = HashMap::new();
         ports.insert("80".to_string(), "https://secure.example.com".to_string());
 
-        let conf = generate_nginx_config("secureapp", 4, &ports, None, None, None).expect("Nginx config should be generated");
+        let conf = generate_nginx_config("secureapp", 4, &ports, None, None, None)
+            .expect("Nginx config should be generated");
         assert!(conf.contains("add_header X-Content-Type-Options \"nosniff\" always;"));
         assert!(conf.contains("add_header X-Frame-Options \"SAMEORIGIN\" always;"));
-        assert!(conf.contains("add_header Referrer-Policy \"strict-origin-when-cross-origin\" always;"));
+        assert!(
+            conf.contains("add_header Referrer-Policy \"strict-origin-when-cross-origin\" always;")
+        );
         assert!(conf.contains("gzip on;"));
         assert!(conf.contains("gzip_types"));
     }
@@ -660,7 +747,8 @@ mod tests {
             hash: Some("ip".to_string()),
         };
 
-        let conf = generate_nginx_config("mytest", 2, &ports, None, Some(&rep), None).expect("Config generated");
+        let conf = generate_nginx_config("mytest", 2, &ports, None, Some(&rep), None)
+            .expect("Config generated");
         // Tier 1 has hash directive and all endpoints
         assert!(conf.contains("upstream aether_up_mytest_3000 {"));
         assert!(conf.contains("hash $binary_remote_addr consistent;"));
@@ -689,7 +777,9 @@ mod tests {
         };
 
         let replica_sbxs = vec![10, 11, 12];
-        let conf = generate_nginx_config("myapi", 10, &ports, None, Some(&rep), Some(&replica_sbxs)).expect("Config generated");
+        let conf =
+            generate_nginx_config("myapi", 10, &ports, None, Some(&rep), Some(&replica_sbxs))
+                .expect("Config generated");
         assert!(conf.contains("hash $http_x_user_id consistent;"));
         assert!(conf.contains("server 10.200.10.2:3000;"));
         assert!(conf.contains("server 10.200.11.2:3001;"));
@@ -699,10 +789,22 @@ mod tests {
 
     #[test]
     fn test_format_hash_directive() {
-        assert_eq!(format_hash_directive(Some("ip")), Some("    hash $binary_remote_addr consistent;\n".to_string()));
-        assert_eq!(format_hash_directive(Some("uri")), Some("    hash $request_uri consistent;\n".to_string()));
-        assert_eq!(format_hash_directive(Some("header:X-Customer-ID")), Some("    hash $http_x_customer_id consistent;\n".to_string()));
-        assert_eq!(format_hash_directive(Some("cookie:session_token")), Some("    hash $cookie_session_token consistent;\n".to_string()));
+        assert_eq!(
+            format_hash_directive(Some("ip")),
+            Some("    hash $binary_remote_addr consistent;\n".to_string())
+        );
+        assert_eq!(
+            format_hash_directive(Some("uri")),
+            Some("    hash $request_uri consistent;\n".to_string())
+        );
+        assert_eq!(
+            format_hash_directive(Some("header:X-Customer-ID")),
+            Some("    hash $http_x_customer_id consistent;\n".to_string())
+        );
+        assert_eq!(
+            format_hash_directive(Some("cookie:session_token")),
+            Some("    hash $cookie_session_token consistent;\n".to_string())
+        );
         assert_eq!(format_hash_directive(Some("round-robin")), None);
         assert_eq!(format_hash_directive(None), None);
     }
@@ -717,8 +819,9 @@ mod tests {
             port_step: 1,
             hash: None,
         };
-        let conf = generate_nginx_config_with_health("mytest", 2, &ports, None, Some(&rep), None, &[1])
-            .expect("Config generated");
+        let conf =
+            generate_nginx_config_with_health("mytest", 2, &ports, None, Some(&rep), None, &[1])
+                .expect("Config generated");
         assert!(conf.contains("server 10.200.2.2:3000;"));
         assert!(conf.contains("server 10.200.2.2:3001 down;"));
         assert!(conf.contains("location @service_unavailable {"));
@@ -734,8 +837,9 @@ mod tests {
             port_step: 1,
             hash: None,
         };
-        let conf = generate_nginx_config_with_health("mytest", 2, &ports, None, Some(&rep), None, &[0, 1])
-            .expect("Config generated");
+        let conf =
+            generate_nginx_config_with_health("mytest", 2, &ports, None, Some(&rep), None, &[0, 1])
+                .expect("Config generated");
         assert!(conf.contains("server 10.200.2.2:3000 down;"));
         assert!(conf.contains("server 10.200.2.2:3001 down;"));
         assert!(conf.contains("location @service_unavailable {"));
@@ -789,13 +893,19 @@ mod tests {
 
         // Malformed domain injection
         let mut bad_ports = HashMap::new();
-        bad_ports.insert("3000".to_string(), "app.example.com; return 200 pwned;".to_string());
+        bad_ports.insert(
+            "3000".to_string(),
+            "app.example.com; return 200 pwned;".to_string(),
+        );
         assert!(validate_nginx_parameters("myapi", &bad_ports, None).is_err());
         assert!(generate_nginx_config("myapi", 1, &bad_ports, None, None, None).is_none());
 
         // Malformed $-prefixed port key rejected, valid "$PORT" allowed and skipped when unresolved
         let mut bad_var_ports = HashMap::new();
-        bad_var_ports.insert("$p { server 1.2.3.4:80; }".to_string(), "app.example.com".to_string());
+        bad_var_ports.insert(
+            "$p { server 1.2.3.4:80; }".to_string(),
+            "app.example.com".to_string(),
+        );
         assert!(validate_nginx_parameters("myapi", &bad_var_ports, None).is_err());
         assert!(generate_nginx_config("myapi", 1, &bad_var_ports, None, None, None).is_none());
 
@@ -803,12 +913,29 @@ mod tests {
         unresolved_var_ports.insert("$PORT".to_string(), "app.example.com".to_string());
         assert!(validate_nginx_parameters("myapi", &unresolved_var_ports, None).is_ok());
         assert!(
-            generate_nginx_config_with_health("myapi", 1, &unresolved_var_ports, None, None, None, &[]).is_none()
+            generate_nginx_config_with_health(
+                "myapi",
+                1,
+                &unresolved_var_ports,
+                None,
+                None,
+                None,
+                &[]
+            )
+            .is_none()
         );
 
         unresolved_var_ports.insert("3000".to_string(), "api.example.com".to_string());
-        let mixed_conf = generate_nginx_config_with_health("myapi", 1, &unresolved_var_ports, None, None, None, &[])
-            .expect("Valid port should still generate config");
+        let mixed_conf = generate_nginx_config_with_health(
+            "myapi",
+            1,
+            &unresolved_var_ports,
+            None,
+            None,
+            None,
+            &[],
+        )
+        .expect("Valid port should still generate config");
         assert!(mixed_conf.contains("upstream aether_up_myapi_3000 {"));
         assert!(!mixed_conf.contains("$PORT"));
     }

@@ -1,7 +1,31 @@
-use webergency_stack_core::codec::{ConfigValue, ToJson, FromJson};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 #[cfg(not(test))]
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use webergency_stack_core::codec::{ConfigValue, FromJson, ToJson};
+
+static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn redact_opt(secret: &Option<String>) -> Option<&'static str> {
+    secret.as_ref().map(|_| "[REDACTED]")
+}
+
+fn redact_str(secret: &str) -> &'static str {
+    if secret.is_empty() { "" } else { "[REDACTED]" }
+}
+
+fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("authorization")
+        || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("cookie")
+        || lower.contains("key")
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct VpnSandboxConfig {
@@ -27,11 +51,19 @@ impl FromJson for VpnSandboxConfig {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct NpmRegistryConfig
-{
+#[derive(Clone, PartialEq, Eq)]
+pub struct NpmRegistryConfig {
     pub url: String,
     pub token: Option<String>,
+}
+
+impl fmt::Debug for NpmRegistryConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NpmRegistryConfig")
+            .field("url", &self.url)
+            .field("token", &redact_opt(&self.token))
+            .finish()
+    }
 }
 
 impl ToJson for NpmRegistryConfig {
@@ -52,58 +84,399 @@ impl FromJson for NpmRegistryConfig {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct NpmConfig
-{
-    pub registries: std::collections::HashMap<String, NpmRegistryConfig>,
-    pub organizations: std::collections::HashMap<String, String>,
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct NpmConfig {
+    pub registries: HashMap<String, NpmRegistryConfig>,
+    pub organizations: HashMap<String, String>,
+    pub registry: Option<String>,
+    pub token: Option<String>,
+    pub scoped_registries: HashMap<String, String>,
+    pub scoped_tokens: HashMap<String, String>,
+}
+
+impl fmt::Debug for NpmConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_scoped_tokens: BTreeMap<&str, &'static str> = self
+            .scoped_tokens
+            .iter()
+            .map(|(k, v)| (k.as_str(), redact_str(v)))
+            .collect();
+        f.debug_struct("NpmConfig")
+            .field("registries", &self.registries)
+            .field("organizations", &self.organizations)
+            .field("registry", &self.registry)
+            .field("token", &redact_opt(&self.token))
+            .field("scoped_registries", &self.scoped_registries)
+            .field("scoped_tokens", &redacted_scoped_tokens)
+            .finish()
+    }
 }
 
 impl ToJson for NpmConfig {
     fn to_json(&self) -> ConfigValue {
-        webergency_stack_core::json!({
-            "registries": self.registries,
-            "organizations": self.organizations
-        })
+        let mut map = BTreeMap::new();
+        map.insert("registries".to_string(), self.registries.to_json());
+        map.insert("organizations".to_string(), self.organizations.to_json());
+        if let Some(ref reg) = self.registry {
+            map.insert("registry".to_string(), reg.to_json());
+        }
+        if let Some(ref tok) = self.token {
+            map.insert("token".to_string(), tok.to_json());
+        }
+        if !self.scoped_registries.is_empty() {
+            map.insert(
+                "scoped_registries".to_string(),
+                self.scoped_registries.to_json(),
+            );
+        }
+        if !self.scoped_tokens.is_empty() {
+            map.insert("scoped_tokens".to_string(), self.scoped_tokens.to_json());
+        }
+        ConfigValue::Object(map)
     }
 }
 
 impl FromJson for NpmConfig {
     fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
+        let scoped_registries = val.get_as_or(
+            "scoped_registries",
+            val.get_as_or("scopedRegistries", HashMap::new()),
+        );
+        let scoped_tokens = val.get_as_or(
+            "scoped_tokens",
+            val.get_as_or("scopedTokens", HashMap::new()),
+        );
         Ok(Self {
-            registries: val.get_as_or("registries", std::collections::HashMap::new()),
-            organizations: val.get_as_or("organizations", std::collections::HashMap::new()),
+            registries: val.get_as_or("registries", HashMap::new()),
+            organizations: val.get_as_or("organizations", HashMap::new()),
+            registry: val.get_as_opt("registry")?,
+            token: val.get_as_opt("token")?,
+            scoped_registries,
+            scoped_tokens,
         })
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct AetherConfig
-{
+#[derive(Clone, PartialEq, Eq)]
+pub struct S3StorageConfig {
+    pub endpoint: String,
+    pub bucket: String,
+    pub region: String,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub path_style: bool,
+}
+
+impl fmt::Debug for S3StorageConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3StorageConfig")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("access_key_id", &redact_str(&self.access_key_id))
+            .field("secret_access_key", &redact_str(&self.secret_access_key))
+            .field("path_style", &self.path_style)
+            .finish()
+    }
+}
+
+impl ToJson for S3StorageConfig {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "type": "s3",
+            "endpoint": self.endpoint,
+            "bucket": self.bucket,
+            "region": self.region,
+            "access_key_id": self.access_key_id,
+            "secret_access_key": self.secret_access_key,
+            "path_style": self.path_style
+        })
+    }
+}
+
+impl FromJson for S3StorageConfig {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
+        let access_key_id = val
+            .get_as_opt::<String>("access_key_id")?
+            .or_else(|| val.get_as_opt::<String>("accessKeyId").ok().flatten())
+            .or_else(|| val.get_as_opt::<String>("access_key").ok().flatten())
+            .or_else(|| val.get_as_opt::<String>("accessKey").ok().flatten())
+            .unwrap_or_default();
+        let secret_access_key = val
+            .get_as_opt::<String>("secret_access_key")?
+            .or_else(|| val.get_as_opt::<String>("secretAccessKey").ok().flatten())
+            .or_else(|| val.get_as_opt::<String>("secret_key").ok().flatten())
+            .or_else(|| val.get_as_opt::<String>("secretKey").ok().flatten())
+            .unwrap_or_default();
+        let path_style = val
+            .get_as_opt::<bool>("path_style")?
+            .or_else(|| val.get_as_opt::<bool>("pathStyle").ok().flatten())
+            .unwrap_or(true);
+        Ok(Self {
+            endpoint: val.get_as("endpoint")?,
+            bucket: val.get_as("bucket")?,
+            region: val.get_as_or("region", "us-east-1".to_string()),
+            access_key_id,
+            secret_access_key,
+            path_style,
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct HttpStorageConfig {
+    pub url: String,
+    pub method: Option<String>,
+    pub headers: Option<HashMap<String, String>>,
+    pub token: Option<String>,
+}
+
+impl fmt::Debug for HttpStorageConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_headers: Option<BTreeMap<&str, &str>> = self.headers.as_ref().map(|hdrs| {
+            hdrs.iter()
+                .map(|(k, v)| {
+                    if is_sensitive_header_name(k) {
+                        (k.as_str(), "[REDACTED]")
+                    } else {
+                        (k.as_str(), v.as_str())
+                    }
+                })
+                .collect()
+        });
+        f.debug_struct("HttpStorageConfig")
+            .field("url", &self.url)
+            .field("method", &self.method)
+            .field("headers", &redacted_headers)
+            .field("token", &redact_opt(&self.token))
+            .finish()
+    }
+}
+
+impl ToJson for HttpStorageConfig {
+    fn to_json(&self) -> ConfigValue {
+        let mut map = BTreeMap::new();
+        map.insert("type".to_string(), "http".to_json());
+        map.insert("url".to_string(), self.url.to_json());
+        if let Some(ref method) = self.method {
+            map.insert("method".to_string(), method.to_json());
+        }
+        if let Some(ref headers) = self.headers {
+            map.insert("headers".to_string(), headers.to_json());
+        }
+        if let Some(ref token) = self.token {
+            map.insert("token".to_string(), token.to_json());
+        }
+        ConfigValue::Object(map)
+    }
+}
+
+impl FromJson for HttpStorageConfig {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
+        Ok(Self {
+            url: val.get_as("url")?,
+            method: val.get_as_opt("method")?,
+            headers: val.get_as_opt("headers")?,
+            token: val.get_as_opt("token")?,
+        })
+    }
+}
+
+/// Retired legacy SFTP target parsed only so callers can emit an explicit,
+/// actionable retirement error instead of silently falling back to defaults.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SftpStorageConfig {
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub path: Option<String>,
+    pub url: Option<String>,
+}
+
+impl fmt::Debug for SftpStorageConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SftpStorageConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &redact_opt(&self.password))
+            .field("path", &self.path)
+            .field("url", &self.url)
+            .finish()
+    }
+}
+
+impl ToJson for SftpStorageConfig {
+    fn to_json(&self) -> ConfigValue {
+        let mut map = BTreeMap::new();
+        map.insert("type".to_string(), "sftp".to_json());
+        if let Some(ref host) = self.host {
+            map.insert("host".to_string(), host.to_json());
+        }
+        if let Some(port) = self.port {
+            map.insert("port".to_string(), port.to_json());
+        }
+        if let Some(ref username) = self.username {
+            map.insert("username".to_string(), username.to_json());
+        }
+        if let Some(ref password) = self.password {
+            map.insert("password".to_string(), password.to_json());
+        }
+        if let Some(ref path) = self.path {
+            map.insert("path".to_string(), path.to_json());
+        }
+        if let Some(ref url) = self.url {
+            map.insert("url".to_string(), url.to_json());
+        }
+        ConfigValue::Object(map)
+    }
+}
+
+impl FromJson for SftpStorageConfig {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
+        Ok(Self {
+            host: val.get_as_opt("host")?,
+            port: val.get_as_opt("port")?,
+            username: val.get_as_opt("username")?,
+            password: val.get_as_opt("password")?,
+            path: val.get_as_opt("path")?,
+            url: val.get_as_opt("url")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StorageTarget {
+    S3(S3StorageConfig),
+    Http(HttpStorageConfig),
+    Sftp(SftpStorageConfig),
+}
+
+impl ToJson for StorageTarget {
+    fn to_json(&self) -> ConfigValue {
+        match self {
+            StorageTarget::S3(s3) => s3.to_json(),
+            StorageTarget::Http(http) => http.to_json(),
+            StorageTarget::Sftp(sftp) => sftp.to_json(),
+        }
+    }
+}
+
+impl FromJson for StorageTarget {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
+        let target_type = val.get_as_or("type", String::new()).to_ascii_lowercase();
+        match target_type.as_str() {
+            "s3" => S3StorageConfig::from_json(val).map(StorageTarget::S3),
+            "http" | "https" => HttpStorageConfig::from_json(val).map(StorageTarget::Http),
+            "sftp" => SftpStorageConfig::from_json(val).map(StorageTarget::Sftp),
+            "" => {
+                if let Some(url) = val.get_as_opt::<String>("url")?
+                    && url.trim().to_ascii_lowercase().starts_with("sftp://")
+                {
+                    return SftpStorageConfig::from_json(val).map(StorageTarget::Sftp);
+                }
+                Err("Missing storage target 'type' (supported: \"s3\", \"http\")".into())
+            }
+            other => Err(format!(
+                "Unknown storage target type '{}' (supported: \"s3\", \"http\")",
+                other
+            )
+            .into()),
+        }
+    }
+}
+
+pub fn sftp_retirement_error(target_name: &str) -> String {
+    format!(
+        "Storage upload target '{}' uses 'sftp', which has been retired. Supported upload target types are \"s3\" (S3-compatible object storage) and \"http\" (HTTPS PUT/POST).",
+        target_name
+    )
+}
+
+pub fn reject_sftp_upload_arg(upload_arg: &str) -> Result<(), String> {
+    let trimmed = upload_arg.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "sftp" || lower.starts_with("sftp://") {
+        return Err(sftp_retirement_error(trimmed));
+    }
+    Ok(())
+}
+
+pub fn validate_storage_target_supported(
+    target_name: &str,
+    target: &StorageTarget,
+) -> Result<(), String> {
+    reject_sftp_upload_arg(target_name)?;
+    match target {
+        StorageTarget::Sftp(_) => Err(sftp_retirement_error(target_name)),
+        StorageTarget::Http(http) => {
+            if http.url.trim().to_ascii_lowercase().starts_with("sftp://") {
+                return Err(sftp_retirement_error(target_name));
+            }
+            Ok(())
+        }
+        StorageTarget::S3(s3) => {
+            if s3
+                .endpoint
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with("sftp://")
+            {
+                return Err(sftp_retirement_error(target_name));
+            }
+            Ok(())
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct AetherConfig {
     pub runtime: String,
     pub api_bind: String,
     pub instances_path: String,
     pub cpu_limit: Option<f64>,
     pub memory_limit: Option<String>,
     pub npm: NpmConfig,
+    pub storage: HashMap<String, StorageTarget>,
     pub vpn_interface: String,
     pub api_token: Option<String>,
     pub domain: Option<String>,
 }
 
+impl fmt::Debug for AetherConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AetherConfig")
+            .field("runtime", &self.runtime)
+            .field("api_bind", &self.api_bind)
+            .field("instances_path", &self.instances_path)
+            .field("cpu_limit", &self.cpu_limit)
+            .field("memory_limit", &self.memory_limit)
+            .field("npm", &self.npm)
+            .field("storage", &self.storage)
+            .field("vpn_interface", &self.vpn_interface)
+            .field("api_token", &redact_opt(&self.api_token))
+            .field("domain", &self.domain)
+            .finish()
+    }
+}
+
 impl ToJson for AetherConfig {
     fn to_json(&self) -> ConfigValue {
-        webergency_stack_core::json!({
-            "runtime": self.runtime,
-            "api_bind": self.api_bind,
-            "instances_path": self.instances_path,
-            "cpu_limit": self.cpu_limit,
-            "memory_limit": self.memory_limit,
-            "npm": self.npm,
-            "vpn_interface": self.vpn_interface,
-            "api_token": self.api_token,
-            "domain": self.domain
-        })
+        let mut map = BTreeMap::new();
+        map.insert("runtime".to_string(), self.runtime.to_json());
+        map.insert("api_bind".to_string(), self.api_bind.to_json());
+        map.insert("instances_path".to_string(), self.instances_path.to_json());
+        map.insert("cpu_limit".to_string(), self.cpu_limit.to_json());
+        map.insert("memory_limit".to_string(), self.memory_limit.to_json());
+        map.insert("npm".to_string(), self.npm.to_json());
+        if !self.storage.is_empty() {
+            map.insert("storage".to_string(), self.storage.to_json());
+        }
+        map.insert("vpn_interface".to_string(), self.vpn_interface.to_json());
+        map.insert("api_token".to_string(), self.api_token.to_json());
+        map.insert("domain".to_string(), self.domain.to_json());
+        ConfigValue::Object(map)
     }
 }
 
@@ -113,30 +486,57 @@ impl FromJson for AetherConfig {
         Ok(Self {
             runtime: val.get_as_or("runtime", def.runtime),
             api_bind: val.get_as_or("apiBind", val.get_as_or("api_bind", def.api_bind)),
-            instances_path: val.get_as_or("instancesPath", val.get_as_or("instances_path", def.instances_path)),
-            cpu_limit: if val.get_flexible("cpu_limit").map(|v| v.is_null()).unwrap_or(false) {
+            instances_path: val.get_as_or(
+                "instancesPath",
+                val.get_as_or("instances_path", def.instances_path),
+            ),
+            cpu_limit: if val
+                .get_flexible("cpu_limit")
+                .map(|v| v.is_null())
+                .unwrap_or(false)
+            {
                 None
             } else {
                 val.get_as_opt("cpu_limit")?.or(def.cpu_limit)
             },
-            memory_limit: if val.get_flexible("memory_limit").map(|v| v.is_null()).unwrap_or(false) {
+            memory_limit: if val
+                .get_flexible("memory_limit")
+                .map(|v| v.is_null())
+                .unwrap_or(false)
+            {
                 None
             } else {
                 val.get_as_opt("memory_limit")?.or(def.memory_limit)
             },
             npm: val.get_as_or("npm", def.npm),
-            vpn_interface: val.get_as_or("vpnInterface", val.get_as_or("vpn_interface", def.vpn_interface)),
-            api_token: val.get_as_opt("apiToken")?.or_else(|| val.get_as_opt("api_token").ok().flatten()),
+            storage: val.get_as_or("storage", def.storage),
+            vpn_interface: val.get_as_or(
+                "vpnInterface",
+                val.get_as_or("vpn_interface", def.vpn_interface),
+            ),
+            api_token: val
+                .get_as_opt("apiToken")?
+                .or_else(|| val.get_as_opt("api_token").ok().flatten()),
             domain: val.get_as_opt("domain")?,
         })
     }
 }
 
-fn default_runtime() -> String { "podman".to_string() }
-fn default_api_bind() -> String { "127.0.0.1:8585".to_string() }
-fn default_instances_path() -> String { "/var/lib/aether/instances".to_string() }
-fn default_cpu_limit() -> Option<f64> { Some(1.0) }
-fn default_memory_limit() -> Option<String> { Some("512m".to_string()) }
+fn default_runtime() -> String {
+    "podman".to_string()
+}
+fn default_api_bind() -> String {
+    "127.0.0.1:8585".to_string()
+}
+fn default_instances_path() -> String {
+    "/var/lib/aether/instances".to_string()
+}
+fn default_cpu_limit() -> Option<f64> {
+    Some(1.0)
+}
+fn default_memory_limit() -> Option<String> {
+    Some("512m".to_string())
+}
 
 /// Runtime flags for a resolved CPU and memory cap.
 /// `None` means that dimension is unlimited and emits no flag.
@@ -146,18 +546,19 @@ pub fn runtime_limit_args(cpu: Option<f64>, memory: Option<&str>) -> Vec<String>
         args.push(format!("--cpus={}", cpu));
     }
     if let Some(mem) = memory
-        && !mem.is_empty() {
-            args.push("-m".to_string());
-            args.push(mem.to_string());
-        }
+        && !mem.is_empty()
+    {
+        args.push("-m".to_string());
+        args.push(mem.to_string());
+    }
     args
 }
-fn default_vpn_interface() -> String { "wg0".to_string() }
+fn default_vpn_interface() -> String {
+    "wg0".to_string()
+}
 
-impl Default for AetherConfig
-{
-    fn default() -> Self
-    {
+impl Default for AetherConfig {
+    fn default() -> Self {
         AetherConfig {
             runtime: default_runtime(),
             api_bind: default_api_bind(),
@@ -165,6 +566,7 @@ impl Default for AetherConfig
             cpu_limit: default_cpu_limit(),
             memory_limit: default_memory_limit(),
             npm: NpmConfig::default(),
+            storage: HashMap::new(),
             vpn_interface: default_vpn_interface(),
             api_token: None,
             domain: None,
@@ -172,159 +574,188 @@ impl Default for AetherConfig
     }
 }
 
-pub fn get_config_path() -> std::path::PathBuf
-{
-    if let Ok( custom ) = std::env::var( "AETHER_CONFIG" )
+pub fn get_config_path() -> PathBuf {
+    if let Ok(custom) = std::env::var("AETHER_CONFIG")
         && !custom.trim().is_empty()
     {
-        return std::path::PathBuf::from( custom );
+        return PathBuf::from(custom);
     }
-    std::path::Path::new( "/etc/aether/aether.yml" ).to_path_buf()
+    Path::new("/etc/aether/aether.yml").to_path_buf()
+}
+
+/// Atomically writes `content` to `path` via a sibling temporary file with `0o600`
+/// permissions on Unix so secret tokens/keys in `aether.yml` are never world-readable.
+pub fn write_secret_config_atomic(path: &Path, content: &str) -> Result<(), std::io::Error> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    std::fs::create_dir_all(parent)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("aether.yml");
+    let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{}.tmp.{}.{}", file_name, std::process::id(), seq));
+
+    let write_res = (|| -> Result<(), std::io::Error> {
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)?;
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
+            f
+        };
+        #[cfg(not(unix))]
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+
+        std::fs::rename(&tmp_path, path)?;
+
+        #[cfg(unix)]
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
 }
 
 // In-process cache for daemon config — avoids YAML parse + disk read
 // on every call to load_daemon_config() and get_instances_path().
 #[cfg(test)]
 thread_local! {
-    static CONFIG_CACHE: std::cell::RefCell<Option<AetherConfig>> = const { std::cell::RefCell::new( None ) };
+    static CONFIG_CACHE: std::cell::RefCell<Option<AetherConfig>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(not(test))]
-static CONFIG_CACHE: Mutex<Option<AetherConfig>> = Mutex::new( None );
+static CONFIG_CACHE: Mutex<Option<AetherConfig>> = Mutex::new(None);
 
-pub fn load_daemon_config() -> AetherConfig
-{
+pub fn load_daemon_config() -> AetherConfig {
     #[cfg(test)]
     {
-        if let Some( cached ) = CONFIG_CACHE.with( |c| c.borrow().clone() )
-        {
+        if let Some(cached) = CONFIG_CACHE.with(|c| c.borrow().clone()) {
             return cached;
         }
 
         let path = get_config_path();
-        let config = if let Ok( content ) = std::fs::read_to_string( path )
-        {
-            crate::system::yaml::from_yaml_str::<AetherConfig>( &content ).unwrap_or_default()
-        }
-        else
-        {
+        let config = if let Ok(content) = std::fs::read_to_string(path) {
+            crate::system::yaml::from_yaml_str::<AetherConfig>(&content).unwrap_or_default()
+        } else {
             AetherConfig::default()
         };
 
-        CONFIG_CACHE.with( |c| *c.borrow_mut() = Some( config.clone() ) );
+        CONFIG_CACHE.with(|c| *c.borrow_mut() = Some(config.clone()));
         config
     }
     #[cfg(not(test))]
     {
         let cache = CONFIG_CACHE.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some( ref cached ) = *cache
-        {
+        if let Some(ref cached) = *cache {
             return cached.clone();
         }
-        drop( cache );
+        drop(cache);
 
         let path = get_config_path();
-        let config = if let Ok( content ) = std::fs::read_to_string( path )
-        {
-            crate::system::yaml::from_yaml_str::<AetherConfig>( &content ).unwrap_or_default()
-        }
-        else
-        {
+        let config = if let Ok(content) = std::fs::read_to_string(path) {
+            crate::system::yaml::from_yaml_str::<AetherConfig>(&content).unwrap_or_default()
+        } else {
             AetherConfig::default()
         };
 
         let mut cache = CONFIG_CACHE.lock().unwrap_or_else(|p| p.into_inner());
-        *cache = Some( config.clone() );
+        *cache = Some(config.clone());
         config
     }
 }
 
-pub fn save_daemon_config( config: &AetherConfig ) -> bool
-{
+pub fn save_daemon_config_to_path(config: &AetherConfig, path: &Path) -> Result<(), String> {
+    let serialized = crate::system::yaml::to_yaml_string(config)
+        .map_err(|e| format!("Failed to serialize daemon config: {}", e))?;
+    write_secret_config_atomic(path, &serialized)
+        .map_err(|e| format!("Failed to write daemon config to {:?}: {}", path, e))
+}
+
+pub fn save_daemon_config(config: &AetherConfig) -> bool {
     let path = get_config_path();
-    if let Some( parent ) = path.parent()
-    {
-        let _ = std::fs::create_dir_all( parent );
-    }
-    let result = if let Ok( serialized ) = crate::system::yaml::to_yaml_string( config )
-    {
-        std::fs::write( path, serialized ).is_ok()
-    }
-    else
-    {
-        false
-    };
+    let result = save_daemon_config_to_path(config, &path).is_ok();
 
     // Update the in-process cache
     #[cfg(test)]
     {
-        CONFIG_CACHE.with( |c| *c.borrow_mut() = Some( config.clone() ) );
+        CONFIG_CACHE.with(|c| *c.borrow_mut() = Some(config.clone()));
     }
     #[cfg(not(test))]
     {
         let mut cache = CONFIG_CACHE.lock().unwrap_or_else(|p| p.into_inner());
-        *cache = Some( config.clone() );
+        *cache = Some(config.clone());
     }
     result
 }
 
-pub fn save_daemon_config_raw_to_path( content: &str, path: &std::path::Path ) -> Result<(), String>
-{
-    let parsed = crate::system::yaml::from_yaml_str::<AetherConfig>( content )
-        .map_err( |e| format!( "Invalid daemon YAML configuration: {}", e ) )?;
+pub fn save_daemon_config_raw_to_path(content: &str, path: &Path) -> Result<(), String> {
+    let parsed = crate::system::yaml::from_yaml_str::<AetherConfig>(content)
+        .map_err(|e| format!("Invalid daemon YAML configuration: {}", e))?;
 
-    if let Some( parent ) = path.parent()
-    {
-        let _ = std::fs::create_dir_all( parent );
-    }
-
-    std::fs::write( path, content )
-        .map_err( |e| format!( "Failed to write daemon config to {:?}: {}", path, e ) )?;
+    write_secret_config_atomic(path, content)
+        .map_err(|e| format!("Failed to write daemon config to {:?}: {}", path, e))?;
 
     #[cfg(test)]
     {
-        CONFIG_CACHE.with( |c| *c.borrow_mut() = Some( parsed ) );
+        CONFIG_CACHE.with(|c| *c.borrow_mut() = Some(parsed));
     }
     #[cfg(not(test))]
     {
         let mut cache = CONFIG_CACHE.lock().unwrap_or_else(|p| p.into_inner());
-        *cache = Some( parsed );
+        *cache = Some(parsed);
     }
     Ok(())
 }
 
-pub fn save_daemon_config_raw( content: &str ) -> Result<(), String>
-{
+pub fn save_daemon_config_raw(content: &str) -> Result<(), String> {
     let path = get_config_path();
-    save_daemon_config_raw_to_path( content, &path )
+    save_daemon_config_raw_to_path(content, &path)
 }
 
-pub fn get_instances_path() -> PathBuf
-{
+pub fn get_instances_path() -> PathBuf {
     let config = load_daemon_config();
-    let instances_path = PathBuf::from( config.instances_path );
-    if instances_path.exists()
-    {
+    let instances_path = PathBuf::from(config.instances_path);
+    if instances_path.exists() {
         return instances_path;
     }
-    
+
     // Fallback logic
-    let fallback = std::env::current_dir().unwrap_or_default().join( "sandbox" ).join( "instances" );
-    if fallback.exists()
-    {
+    let fallback = std::env::current_dir()
+        .unwrap_or_default()
+        .join("sandbox")
+        .join("instances");
+    if fallback.exists() {
         return fallback;
     }
-    
+
     // Try parent directory
-    if let Some( parent ) = std::env::current_dir().unwrap_or_default().parent()
-    {
-        let p_fallback = parent.join( "sandbox" ).join( "instances" );
-        if p_fallback.exists()
-        {
+    if let Some(parent) = std::env::current_dir().unwrap_or_default().parent() {
+        let p_fallback = parent.join("sandbox").join("instances");
+        if p_fallback.exists() {
             return p_fallback;
         }
     }
-    
+
     instances_path
 }
 
@@ -347,7 +778,7 @@ pub fn get_api_token() -> Option<String> {
     }
 
     // 3. Check /etc/aether/auth.token
-    let token_path = std::path::Path::new("/etc/aether/auth.token");
+    let token_path = Path::new("/etc/aether/auth.token");
     if let Ok(content) = std::fs::read_to_string(token_path) {
         let trimmed = content.trim().to_string();
         if !trimmed.is_empty() {
@@ -397,7 +828,9 @@ mod tests {
 
     #[test]
     fn save_daemon_config_raw_validates_yaml_and_updates_cache() {
-        let tmp_path = std::env::temp_dir().join(format!("aether_cfg_test_{}.yml", std::process::id()));
+        let tmp_path =
+            std::env::temp_dir().join(format!("aether_cfg_test_{}.yml", std::process::id()));
+        let _ = std::fs::remove_file(&tmp_path);
         // Malformed YAML is rejected before writing to disk
         assert!(save_daemon_config_raw_to_path("runtime: [unclosed\n", &tmp_path).is_err());
         assert!(!tmp_path.exists());
@@ -409,9 +842,114 @@ mod tests {
         assert_eq!(loaded.runtime, "docker");
         assert_eq!(loaded.domain.as_deref(), Some("platform.example.org"));
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&tmp_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
         // Restore default config in cache
         let _ = std::fs::remove_file(&tmp_path);
         CONFIG_CACHE.with(|c| *c.borrow_mut() = Some(AetherConfig::default()));
     }
-}
 
+    #[test]
+    fn save_daemon_config_preserves_storage_targets_and_sets_0600() {
+        let tmp_path =
+            std::env::temp_dir().join(format!("aether_cfg_roundtrip_{}.yml", std::process::id()));
+        let yaml = "\
+runtime: podman
+api_token: super-secret-api-token
+npm:
+  registry: https://npm.internal.example
+  token: npm-root-secret
+  scoped_registries:
+    \"@acme\": https://pkg.acme.example
+  scoped_tokens:
+    \"@acme\": acme-secret-token
+storage:
+  artifacts-s3:
+    type: s3
+    endpoint: https://s3.example.com
+    bucket: bundles
+    region: eu-central-1
+    access_key_id: AKIAIOSFODNN7EXAMPLE
+    secret_access_key: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+    path_style: false
+  artifacts-http:
+    type: http
+    url: https://uploads.example.com/bundles
+    method: PUT
+    token: http-upload-token
+    headers:
+      Authorization: Bearer hdr-secret
+      X-Release-Channel: rc
+";
+        let parsed: AetherConfig = crate::system::yaml::from_yaml_str(yaml).unwrap();
+        assert_eq!(parsed.storage.len(), 2);
+
+        // Debug output must redact every secret
+        let dbg = format!("{:?}", parsed);
+        assert!(!dbg.contains("super-secret-api-token"));
+        assert!(!dbg.contains("npm-root-secret"));
+        assert!(!dbg.contains("acme-secret-token"));
+        assert!(!dbg.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!dbg.contains("wJalrXUtnFEMI"));
+        assert!(!dbg.contains("http-upload-token"));
+        assert!(!dbg.contains("hdr-secret"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        save_daemon_config_to_path(&parsed, &tmp_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&tmp_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let disk_text = std::fs::read_to_string(&tmp_path).unwrap();
+        let reloaded: AetherConfig = crate::system::yaml::from_yaml_str(&disk_text).unwrap();
+        assert_eq!(reloaded.storage, parsed.storage);
+        assert_eq!(reloaded.npm, parsed.npm);
+
+        match reloaded.storage.get("artifacts-s3").unwrap() {
+            StorageTarget::S3(s3) => {
+                assert_eq!(s3.bucket, "bundles");
+                assert!(!s3.path_style);
+            }
+            other => panic!("expected s3 target, got {:?}", other),
+        }
+
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn sftp_targets_and_urls_are_retired_with_actionable_message() {
+        let yaml = "\
+storage:
+  legacy-box:
+    type: sftp
+    host: files.example.com
+    username: deploy
+    password: secret-sftp-password
+";
+        let cfg: AetherConfig = crate::system::yaml::from_yaml_str(yaml).unwrap();
+        let dbg = format!("{:?}", cfg);
+        assert!(!dbg.contains("secret-sftp-password"));
+
+        let target = cfg.storage.get("legacy-box").unwrap();
+        let err = validate_storage_target_supported("legacy-box", target).unwrap_err();
+        assert!(err.contains("sftp"));
+        assert!(err.contains("retired"));
+        assert!(err.contains("\"s3\""));
+        assert!(err.contains("\"http\""));
+
+        let url_err =
+            reject_sftp_upload_arg("sftp://deploy@files.example.com/bundles").unwrap_err();
+        assert!(url_err.contains("retired"));
+        assert!(url_err.contains("\"s3\""));
+        assert!(url_err.contains("\"http\""));
+    }
+}

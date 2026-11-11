@@ -4,5 +4,5 @@ version = "0.2.0"
 edition = "2024"
 
 [dependencies]
-webergency-stack-core = { workspace = true }
+webergency-stack-core = { workspace = true, features = ["storage", "sys"] }
 aether-common = { workspace = true }

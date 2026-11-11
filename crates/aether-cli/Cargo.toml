@@ -8,5 +8,5 @@ name = "aether-cli"
 path = "src/main.rs"
 
 [dependencies]
-webergency-stack-core = { workspace = true }
+webergency-stack-core = { workspace = true, features = ["cli", "tui", "storage", "sys"] }
 aether-common = { workspace = true }

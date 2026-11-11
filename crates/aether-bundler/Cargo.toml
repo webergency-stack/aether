@@ -8,6 +8,6 @@ name = "aether-bundler"
 path = "src/main.rs"
 
 [dependencies]
-webergency-stack-core = { workspace = true }
+webergency-stack-core = { workspace = true, features = ["storage", "cli"] }
 aether-common = { workspace = true }
 

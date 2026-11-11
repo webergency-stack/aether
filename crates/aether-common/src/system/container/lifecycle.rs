@@ -1,16 +1,18 @@
-use std::fs;
-use std::process::Command;
-use webergency_stack_core::obs::host::System;
-use crate::system::config::{get_instances_path, load_daemon_config};
-use crate::system::registry::{load_instance_registry, save_instance_registry, InstanceEntry, InstanceEvents};
-use crate::system::metrics::get_process_list;
-use crate::system::utils::{get_current_iso_time, generate_instance_id, get_veth_names};
 use super::certs::resolve_instance_sandbox_config;
 use super::scale::rollout_pod_blue_green;
 use super::spawn::{
-    container_image_exists, extract_variables, log_aether_event,
-    matches_instance_process, run_bundler_cmd, sanitize_image_name, start_pod, stop_pod,
+    container_image_exists, extract_variables, log_aether_event, matches_instance_process,
+    run_bundler_cmd, sanitize_image_name, start_pod, stop_pod,
 };
+use crate::system::config::{get_instances_path, load_daemon_config};
+use crate::system::metrics::get_process_list;
+use crate::system::registry::{
+    InstanceEntry, InstanceEvents, load_instance_registry, save_instance_registry,
+};
+use crate::system::utils::{generate_instance_id, get_current_iso_time, get_veth_names};
+use std::fs;
+use std::process::Command;
+use webergency_stack_core::obs::host::System;
 
 pub fn resolve_package_latest_version(package: &str) -> Result<String, String> {
     let config = load_daemon_config();
@@ -32,13 +34,19 @@ pub fn resolve_instance_target_version(instance_id: &str, version: &str) -> Resu
     }
 
     let registry = load_instance_registry();
-    let entry = registry.get(instance_id)
+    let entry = registry
+        .get(instance_id)
         .or_else(|| registry.values().find(|e| e.name == instance_id))
         .ok_or_else(|| format!("Instance '{}' not found in registry", instance_id))?;
     resolve_package_latest_version(&entry.package)
 }
 
-pub fn create_instance(package: &str, instance_name: &str, version: Option<&str>, start: bool) -> Result<String, String> {
+pub fn create_instance(
+    package: &str,
+    instance_name: &str,
+    version: Option<&str>,
+    start: bool,
+) -> Result<String, String> {
     crate::system::utils::validate_safe_identifier(instance_name)?;
     let resolved_version = match version {
         Some(v) => {
@@ -53,7 +61,11 @@ pub fn create_instance(package: &str, instance_name: &str, version: Option<&str>
         None => resolve_package_latest_version(package).unwrap_or_else(|_| "1.0.0".to_string()),
     };
 
-    let image_name = format!("aether-{}:{}", sanitize_image_name(package), resolved_version);
+    let image_name = format!(
+        "aether-{}:{}",
+        sanitize_image_name(package),
+        resolved_version
+    );
 
     let has_image = container_image_exists(&image_name);
 
@@ -67,7 +79,14 @@ pub fn create_instance(package: &str, instance_name: &str, version: Option<&str>
         instance_id = generate_instance_id();
     }
 
-    run_bundler_cmd(package, &resolved_version, instance_name, &instance_id, &image_name, has_image)?;
+    run_bundler_cmd(
+        package,
+        &resolved_version,
+        instance_name,
+        &instance_id,
+        &image_name,
+        has_image,
+    )?;
 
     let mut registry = load_instance_registry();
     let current_time = get_current_iso_time();
@@ -95,9 +114,15 @@ pub fn create_instance(package: &str, instance_name: &str, version: Option<&str>
         last_exit_code: None,
         crash_diagnosis: None,
     };
-    registry.insert( instance_id.clone(), new_entry );
-    save_instance_registry( &registry );
-    log_aether_event(&instance_id, &format!("Instance {} (package {} version {}) created", instance_name, package, resolved_version));
+    registry.insert(instance_id.clone(), new_entry);
+    save_instance_registry(&registry);
+    log_aether_event(
+        &instance_id,
+        &format!(
+            "Instance {} (package {} version {}) created",
+            instance_name, package, resolved_version
+        ),
+    );
 
     // Parse variables from .env.example if copied by bundler, persist exclusively in .env.enc
     let instances_path = get_instances_path();
@@ -130,7 +155,10 @@ pub fn create_instance(package: &str, instance_name: &str, version: Option<&str>
 
     let config_json = webergency_stack_core::json!({});
     let config_path = instances_path.join(&instance_id).join("config.json");
-    let _ = fs::write(&config_path, webergency_stack_core::codec::json::to_string_pretty(&config_json));
+    let _ = fs::write(
+        &config_path,
+        webergency_stack_core::codec::json::to_string_pretty(&config_json),
+    );
 
     // Resolve the raw ports and other properties into the registry
     let _ = resolve_instance_sandbox_config(&instance_id);
@@ -139,7 +167,10 @@ pub fn create_instance(package: &str, instance_name: &str, version: Option<&str>
         // Don't start if there are empty variables that need user input
         let has_empty_vars = variables.values().any(|v| v.is_empty());
         if has_empty_vars {
-            log_aether_event(&instance_id, "Instance created but not started: port variables need configuration first.");
+            log_aether_event(
+                &instance_id,
+                "Instance created but not started: port variables need configuration first.",
+            );
             let mut reg = load_instance_registry();
             if let Some(entry) = reg.get_mut(&instance_id) {
                 entry.enabled = false;
@@ -148,15 +179,20 @@ pub fn create_instance(package: &str, instance_name: &str, version: Option<&str>
         } else {
             let registry_final = load_instance_registry();
             if let Some(entry) = registry_final.get(&instance_id)
-                && let Some(sandbox) = &entry.sandbox {
-                    let image = format!("aether-{}:{}", sanitize_image_name(&entry.package), entry.version);
-                    let command = if sandbox.command.is_empty() {
-                        vec!["bash".to_string()]
-                    } else {
-                        sandbox.command.clone()
-                    };
-                    start_pod(&instance_id, &image, &command);
-                }
+                && let Some(sandbox) = &entry.sandbox
+            {
+                let image = format!(
+                    "aether-{}:{}",
+                    sanitize_image_name(&entry.package),
+                    entry.version
+                );
+                let command = if sandbox.command.is_empty() {
+                    vec!["bash".to_string()]
+                } else {
+                    sandbox.command.clone()
+                };
+                start_pod(&instance_id, &image, &command);
+            }
         }
     }
 
@@ -165,7 +201,10 @@ pub fn create_instance(package: &str, instance_name: &str, version: Option<&str>
 
 pub fn remove_instance(instance_id: &str) -> Result<(), String> {
     crate::system::utils::validate_safe_identifier(instance_id)?;
-    log_aether_event(instance_id, "Removing instance and cleaning all associated resources...");
+    log_aether_event(
+        instance_id,
+        "Removing instance and cleaning all associated resources...",
+    );
 
     // 1. Gather configured domains before removing from registry
     let configured_domains = crate::system::utils::get_instance_https_domains(instance_id);
@@ -177,15 +216,20 @@ pub fn remove_instance(instance_id: &str) -> Result<(), String> {
     let mut sys = System::new_all();
     sys.refresh_all();
     let processes = get_process_list(&mut sys);
-    if let Some(running_proc) = processes.iter().find(|p| {
-        matches_instance_process(&p.command, instance_id, None)
-    }) {
+    if let Some(running_proc) = processes
+        .iter()
+        .find(|p| matches_instance_process(&p.command, instance_id, None))
+    {
         stop_pod(running_proc.pid, instance_id);
     }
 
     // 3. Force stop and remove container sandboxes
     let config = load_daemon_config();
-    let container_tool = if config.runtime == "docker" { "docker" } else { "podman" };
+    let container_tool = if config.runtime == "docker" {
+        "docker"
+    } else {
+        "podman"
+    };
     let mut remove_containers = vec![
         format!("aether-{}", instance_id),
         format!("aether-{}_next", instance_id),
@@ -201,17 +245,25 @@ pub fn remove_instance(instance_id: &str) -> Result<(), String> {
     rm_args.extend(name_refs);
     let _ = Command::new(container_tool).args(&rm_args).status();
 
-    let sb_id = registry.get(instance_id).and_then(|e| e.sandbox.as_ref()).map(|s| s.id).unwrap_or(1);
+    let sb_id = registry
+        .get(instance_id)
+        .and_then(|e| e.sandbox.as_ref())
+        .map(|s| s.id)
+        .unwrap_or(1);
 
     // 4. Clean up network namespace and veth interfaces
     let ns = format!("aether_ns_{}", instance_id);
     let _ = Command::new("ip").args(["netns", "delete", &ns]).status();
     let ns_next = format!("aether_ns_{}_next", instance_id);
-    let _ = Command::new("ip").args(["netns", "delete", &ns_next]).status();
+    let _ = Command::new("ip")
+        .args(["netns", "delete", &ns_next])
+        .status();
     let (veth, _) = get_veth_names(instance_id, sb_id);
     let _ = Command::new("ip").args(["link", "delete", &veth]).status();
     let old_veth = format!("veth_h_{}", instance_id);
-    let _ = Command::new("ip").args(["link", "delete", &old_veth]).status();
+    let _ = Command::new("ip")
+        .args(["link", "delete", &old_veth])
+        .status();
 
     // 5. Remove instance directory and persistent storage
     let instances_path = get_instances_path();
@@ -227,39 +279,53 @@ pub fn remove_instance(instance_id: &str) -> Result<(), String> {
     }
 
     // 7. Remove nginx config files for this instance
-    let available_path = format!( "/etc/nginx/sites-available/aether-{}.conf", instance_id );
-    let enabled_path = format!( "/etc/nginx/sites-enabled/aether-{}.conf", instance_id );
+    let available_path = format!("/etc/nginx/sites-available/aether-{}.conf", instance_id);
+    let enabled_path = format!("/etc/nginx/sites-enabled/aether-{}.conf", instance_id);
     let mut nginx_changed = false;
 
-    if std::fs::symlink_metadata( &enabled_path ).is_ok()
-    {
-        if let Err(e) = std::fs::remove_file( &enabled_path ) {
-            log_aether_event(instance_id, &format!("Failed to remove enabled nginx config: {}", e));
+    if std::fs::symlink_metadata(&enabled_path).is_ok() {
+        if let Err(e) = std::fs::remove_file(&enabled_path) {
+            log_aether_event(
+                instance_id,
+                &format!("Failed to remove enabled nginx config: {}", e),
+            );
         } else {
             nginx_changed = true;
         }
     }
-    if std::fs::symlink_metadata( &available_path ).is_ok()
-    {
-        if let Err(e) = std::fs::remove_file( &available_path ) {
-            log_aether_event(instance_id, &format!("Failed to remove available nginx config: {}", e));
+    if std::fs::symlink_metadata(&available_path).is_ok() {
+        if let Err(e) = std::fs::remove_file(&available_path) {
+            log_aether_event(
+                instance_id,
+                &format!("Failed to remove available nginx config: {}", e),
+            );
         } else {
             nginx_changed = true;
         }
     }
-    if nginx_changed
-    {
-        log_aether_event(instance_id, "Nginx config files deleted. Reloading Nginx...");
-        let reload_status = std::process::Command::new( "nginx" ).args( ["-s", "reload"] ).status();
+    if nginx_changed {
+        log_aether_event(
+            instance_id,
+            "Nginx config files deleted. Reloading Nginx...",
+        );
+        let reload_status = std::process::Command::new("nginx")
+            .args(["-s", "reload"])
+            .status();
         match reload_status {
             Ok(status) if status.success() => {
                 log_aether_event(instance_id, "Nginx reloaded successfully.");
             }
             Ok(status) => {
-                log_aether_event(instance_id, &format!("Nginx reload exited with error status: {}", status));
+                log_aether_event(
+                    instance_id,
+                    &format!("Nginx reload exited with error status: {}", status),
+                );
             }
             Err(e) => {
-                log_aether_event(instance_id, &format!("Failed to execute nginx reload command: {}", e));
+                log_aether_event(
+                    instance_id,
+                    &format!("Failed to execute nginx reload command: {}", e),
+                );
             }
         }
     }
@@ -278,7 +344,8 @@ pub fn remove_instance(instance_id: &str) -> Result<(), String> {
             let other_domains = crate::system::utils::get_instance_https_domains(other_id);
             for other_d in other_domains {
                 if crate::system::utils::match_domain_pattern(&domain, &other_d)
-                    || crate::system::utils::match_domain_pattern(&other_d, &domain) {
+                    || crate::system::utils::match_domain_pattern(&other_d, &domain)
+                {
                     domain_still_used = true;
                     break;
                 }
@@ -290,10 +357,20 @@ pub fn remove_instance(instance_id: &str) -> Result<(), String> {
 
         if !domain_still_used
             && let Some(cert_dir) = crate::system::utils::find_cert_dir_for_domain(&domain)
-                && !crate::system::prune::is_protected_certificate(&cert_dir, protected_domain.as_deref()) {
-                    log_aether_event(instance_id, &format!("Deleting unshared SSL certificate '{}' for domain '{}'...", cert_dir, domain));
-                    let _ = crate::system::daemon_ext::delete_certificate(&cert_dir);
-                }
+            && !crate::system::prune::is_protected_certificate(
+                &cert_dir,
+                protected_domain.as_deref(),
+            )
+        {
+            log_aether_event(
+                instance_id,
+                &format!(
+                    "Deleting unshared SSL certificate '{}' for domain '{}'...",
+                    cert_dir, domain
+                ),
+            );
+            let _ = crate::system::daemon_ext::delete_certificate(&cert_dir);
+        }
     }
 
     Ok(())
@@ -309,7 +386,13 @@ pub fn update_instance_reconciled(
     reconciled_vars: Option<std::collections::HashMap<String, String>>,
     custom_ports: Option<std::collections::HashMap<String, String>>,
 ) -> Result<(), String> {
-    update_instance_reconciled_with_progress(instance_id, new_version, reconciled_vars, custom_ports, None)
+    update_instance_reconciled_with_progress(
+        instance_id,
+        new_version,
+        reconciled_vars,
+        custom_ports,
+        None,
+    )
 }
 
 pub type ProgressCallback<'a> = &'a (dyn Fn(&str, &str, Option<u8>) + Send + Sync);
@@ -332,15 +415,25 @@ pub fn update_instance_reconciled_with_progress(
         }
     };
 
-    report("Starting", &format!("Updating instance to version {} with configuration reconciliation...", new_version), Some(10));
+    report(
+        "Starting",
+        &format!(
+            "Updating instance to version {} with configuration reconciliation...",
+            new_version
+        ),
+        Some(10),
+    );
 
     let registry = load_instance_registry();
     let (package, old_version, _command, instance_name) = match registry.get(instance_id) {
         Some(e) => (
             e.package.clone(),
             e.version.clone(),
-            e.sandbox.as_ref().map(|s| s.command.clone()).unwrap_or_else(|| vec!["bash".to_string()]),
-            e.name.clone()
+            e.sandbox
+                .as_ref()
+                .map(|s| s.command.clone())
+                .unwrap_or_else(|| vec!["bash".to_string()]),
+            e.name.clone(),
         ),
         None => return Err(format!("Instance {} not found in registry", instance_id)),
     };
@@ -359,25 +452,40 @@ pub fn update_instance_reconciled_with_progress(
     let _ = crate::system::crypto::save_env_to_dir(&history_dir, &current_vars);
     if old_config_path.exists()
         && let Ok(content) = fs::read_to_string(&old_config_path)
-            && let Ok(mut json_val) = webergency_stack_core::codec::json::from_str::<webergency_stack_core::codec::ConfigValue>(&content) {
-                if let Some(obj) = json_val.as_object_mut() {
-                    obj.remove("variables");
-                }
-                let _ = fs::write(
-                    history_dir.join("config.json"),
-                    webergency_stack_core::codec::json::to_string_pretty(&json_val),
-                );
-            }
+        && let Ok(mut json_val) = webergency_stack_core::codec::json::from_str::<
+            webergency_stack_core::codec::ConfigValue,
+        >(&content)
+    {
+        if let Some(obj) = json_val.as_object_mut() {
+            obj.remove("variables");
+        }
+        let _ = fs::write(
+            history_dir.join("config.json"),
+            webergency_stack_core::codec::json::to_string_pretty(&json_val),
+        );
+    }
     if instance_dir.join(".env.example").exists() {
-        let _ = fs::copy(instance_dir.join(".env.example"), history_dir.join(".env.example"));
+        let _ = fs::copy(
+            instance_dir.join(".env.example"),
+            history_dir.join(".env.example"),
+        );
     }
     if instance_dir.join("aether.yaml").exists() {
-        let _ = fs::copy(instance_dir.join("aether.yaml"), history_dir.join("aether.yaml"));
+        let _ = fs::copy(
+            instance_dir.join("aether.yaml"),
+            history_dir.join("aether.yaml"),
+        );
     } else if instance_dir.join("aether.yml").exists() {
-        let _ = fs::copy(instance_dir.join("aether.yml"), history_dir.join("aether.yml"));
+        let _ = fs::copy(
+            instance_dir.join("aether.yml"),
+            history_dir.join("aether.yml"),
+        );
     }
     if instance_dir.join("package.json").exists() {
-        let _ = fs::copy(instance_dir.join("package.json"), history_dir.join("package.json"));
+        let _ = fs::copy(
+            instance_dir.join("package.json"),
+            history_dir.join("package.json"),
+        );
     }
 
     // 2. Resolve variables and ports through reconciliation
@@ -393,12 +501,20 @@ pub fn update_instance_reconciled_with_progress(
         }
         None => {
             // Headless / non-interactive update: run preview diff and headless reconciliation
-            let preview = crate::system::reconcile::compute_migration_preview(instance_id, new_version)?;
-            if resolved_ports_override.is_none() && preview.port_diff.auto_migrated && !preview.port_diff.auto_migrated_ports.is_empty() {
+            let preview =
+                crate::system::reconcile::compute_migration_preview(instance_id, new_version)?;
+            if resolved_ports_override.is_none()
+                && preview.port_diff.auto_migrated
+                && !preview.port_diff.auto_migrated_ports.is_empty()
+            {
                 resolved_ports_override = Some(preview.port_diff.auto_migrated_ports.clone());
             }
 
-            match crate::system::reconcile::reconcile_variables_headless(&preview, &current_vars, &std::collections::HashMap::new()) {
+            match crate::system::reconcile::reconcile_variables_headless(
+                &preview,
+                &current_vars,
+                &std::collections::HashMap::new(),
+            ) {
                 Ok(vars) => vars,
                 Err(missing) => {
                     return Err(format!(
@@ -415,16 +531,30 @@ pub fn update_instance_reconciled_with_progress(
     let mut sys = System::new_all();
     sys.refresh_all();
     let processes = get_process_list(&mut sys);
-    let running_proc = processes.iter().find(|p| {
-        matches_instance_process(&p.command, instance_id, None)
-    });
+    let running_proc = processes
+        .iter()
+        .find(|p| matches_instance_process(&p.command, instance_id, None));
     let was_running = running_proc.is_some();
 
     let has_image = container_image_exists(&image_name);
 
     // 3. Run bundler to get the new package and build the image
-    report("Building", &format!("Downloading package '{}@{}' and building container image...", package, new_version), Some(20));
-    run_bundler_cmd(&package, new_version, &instance_name, instance_id, &image_name, has_image)?;
+    report(
+        "Building",
+        &format!(
+            "Downloading package '{}@{}' and building container image...",
+            package, new_version
+        ),
+        Some(20),
+    );
+    run_bundler_cmd(
+        &package,
+        new_version,
+        &instance_name,
+        instance_id,
+        &image_name,
+        has_image,
+    )?;
 
     // 4. Update the registry with new version
     let mut registry = load_instance_registry();
@@ -436,17 +566,21 @@ pub fn update_instance_reconciled_with_progress(
 
     // 5. Write reconciled variables exclusively to encrypted .env.enc and strip any variables from config.json
     let mut config_obj = if let Ok(content) = fs::read_to_string(&old_config_path) {
-        webergency_stack_core::codec::json::from_str::<webergency_stack_core::codec::ConfigValue>(&content)
-            .ok()
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default()
+        webergency_stack_core::codec::json::from_str::<webergency_stack_core::codec::ConfigValue>(
+            &content,
+        )
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
     } else {
         std::collections::BTreeMap::new()
     };
     config_obj.remove("variables");
     let _ = fs::write(
         &old_config_path,
-        webergency_stack_core::codec::json::to_string_pretty(&webergency_stack_core::codec::ConfigValue::Object(config_obj)),
+        webergency_stack_core::codec::json::to_string_pretty(
+            &webergency_stack_core::codec::ConfigValue::Object(config_obj),
+        ),
     );
 
     crate::system::crypto::save_instance_env(instance_id, &final_variables)?;
@@ -489,10 +623,21 @@ pub fn update_instance_reconciled_with_progress(
     if was_running {
         match rollout_pod_blue_green(instance_id, &image_name, progress) {
             Ok(()) => {
-                report("Completed", &format!("Rollout completed successfully (Zero Downtime)! Version {} is now live.", new_version), Some(100));
+                report(
+                    "Completed",
+                    &format!(
+                        "Rollout completed successfully (Zero Downtime)! Version {} is now live.",
+                        new_version
+                    ),
+                    Some(100),
+                );
             }
             Err(e) => {
-                report("Failed", "[Blue-Green] Rollout aborted: Candidate failed health checks. Safely rolling back...", None);
+                report(
+                    "Failed",
+                    "[Blue-Green] Rollout aborted: Candidate failed health checks. Safely rolling back...",
+                    None,
+                );
 
                 // Revert registry version back to old_version
                 let mut reg_revert = load_instance_registry();
@@ -510,7 +655,10 @@ pub fn update_instance_reconciled_with_progress(
                     let _ = fs::copy(history_dir.join(".env.enc"), &old_env_path);
                 }
 
-                return Err(format!("Update aborted: {}. Previous version {} remains active.", e, old_version));
+                return Err(format!(
+                    "Update aborted: {}. Previous version {} remains active.",
+                    e, old_version
+                ));
             }
         }
     } else {
@@ -527,12 +675,19 @@ pub fn update_instance_reconciled_with_progress(
                         }
                     })
                     .unwrap_or_else(|| vec!["bash".to_string()]),
-                format!("aether-{}:{}", sanitize_image_name(&package), new_version)
+                format!("aether-{}:{}", sanitize_image_name(&package), new_version),
             ),
             None => return Err(format!("Instance {} not found in registry", instance_id)),
         };
         start_pod(instance_id, &image, &command);
-        report("Completed", &format!("Updated configuration and image for instance '{}' to version {}.", instance_id, new_version), Some(100));
+        report(
+            "Completed",
+            &format!(
+                "Updated configuration and image for instance '{}' to version {}.",
+                instance_id, new_version
+            ),
+            Some(100),
+        );
     }
 
     Ok(())

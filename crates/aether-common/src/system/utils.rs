@@ -1,15 +1,20 @@
 use std::fs;
 
-pub fn get_sandbox_ips( sandbox_id: u32 ) -> (String, String)
-{
+pub fn get_sandbox_ips(sandbox_id: u32) -> (String, String) {
     let id = if sandbox_id == 0 { 1 } else { sandbox_id };
-    let octet_2 = 200 + ( (id - 1) / 254 );
-    let octet_3 = ( (id - 1) % 254 ) + 1;
-    ( format!( "10.{}.{}.1", octet_2, octet_3 ), format!( "10.{}.{}.2", octet_2, octet_3 ) )
+    let octet_2 = 200 + ((id - 1) / 254);
+    let octet_3 = ((id - 1) % 254) + 1;
+    (
+        format!("10.{}.{}.1", octet_2, octet_3),
+        format!("10.{}.{}.2", octet_2, octet_3),
+    )
 }
 pub const MAX_SANDBOX_ID: u32 = 10_000;
 
-pub fn allocate_sandbox_id(assigned_ids: &std::collections::HashSet<u32>, excluded_id: Option<u32>) -> Result<u32, String> {
+pub fn allocate_sandbox_id(
+    assigned_ids: &std::collections::HashSet<u32>,
+    excluded_id: Option<u32>,
+) -> Result<u32, String> {
     for id in 1..=MAX_SANDBOX_ID {
         if !assigned_ids.contains(&id) && Some(id) != excluded_id {
             return Ok(id);
@@ -21,8 +26,7 @@ pub fn allocate_sandbox_id(assigned_ids: &std::collections::HashSet<u32>, exclud
 /// Returns the host-side and sandbox-side virtual ethernet interface names for a pod.
 /// Guaranteed to never exceed 15 characters (Linux IFNAMSIZ - 1 is 15 bytes + null terminator).
 /// Formats: `veth_h<sandbox_id>_<tag>` and `veth_s<sandbox_id>_<tag>`.
-pub fn get_veth_names( instance_id: &str, sandbox_id: u32 ) -> (String, String)
-{
+pub fn get_veth_names(instance_id: &str, sandbox_id: u32) -> (String, String) {
     let clean_id = instance_id.strip_suffix("_next").unwrap_or(instance_id);
     let prefix_h = format!("veth_h{}_", sandbox_id);
     let prefix_s = format!("veth_s{}_", sandbox_id);
@@ -32,7 +36,10 @@ pub fn get_veth_names( instance_id: &str, sandbox_id: u32 ) -> (String, String)
     } else {
         clean_id
     };
-    (format!("{}{}", prefix_h, tag), format!("{}{}", prefix_s, tag))
+    (
+        format!("{}{}", prefix_h, tag),
+        format!("{}{}", prefix_s, tag),
+    )
 }
 
 pub fn get_current_iso_time() -> String {
@@ -41,9 +48,13 @@ pub fn get_current_iso_time() -> String {
 
 /// Computes the elapsed duration in seconds from an ISO-8601 (RFC3339) or Unix timestamp string to now.
 pub fn calculate_uptime_secs(started_at: Option<&str>) -> u64 {
-    let Some(s) = started_at else { return 0; };
+    let Some(s) = started_at else {
+        return 0;
+    };
     let trimmed = s.trim();
-    if trimmed.is_empty() { return 0; }
+    if trimmed.is_empty() {
+        return 0;
+    }
 
     if let Ok(dt) = webergency_stack_core::rt::time::UtcDateTime::parse_rfc3339(trimmed) {
         let now = webergency_stack_core::rt::time::UtcDateTime::now();
@@ -51,8 +62,15 @@ pub fn calculate_uptime_secs(started_at: Option<&str>) -> u64 {
     }
 
     if let Ok(ts) = trimmed.parse::<u64>() {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-        let ts_secs = if ts > 1_000_000_000_000 { ts / 1000 } else { ts };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let ts_secs = if ts > 1_000_000_000_000 {
+            ts / 1000
+        } else {
+            ts
+        };
         return now.saturating_sub(ts_secs);
     }
 
@@ -81,7 +99,9 @@ pub fn format_uptime(secs: u64) -> String {
 }
 
 pub fn format_duration_from_timestamp(started_at: Option<&str>) -> String {
-    let Some(s) = started_at else { return "-".to_string(); };
+    let Some(s) = started_at else {
+        return "-".to_string();
+    };
     if s.trim().is_empty() {
         return "-".to_string();
     }
@@ -138,7 +158,10 @@ pub fn validate_safe_identifier(value: &str) -> Result<(), String> {
         return Err("Identifier exceeds maximum length of 128 characters".to_string());
     }
     if value.starts_with('.') || value.starts_with('-') {
-        return Err(format!("Identifier '{}' cannot start with '.' or '-'", value));
+        return Err(format!(
+            "Identifier '{}' cannot start with '.' or '-'",
+            value
+        ));
     }
     if value.contains("..") {
         return Err(format!("Identifier '{}' cannot contain '..'", value));
@@ -147,7 +170,10 @@ pub fn validate_safe_identifier(value: &str) -> Result<(), String> {
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
     {
-        return Err(format!("Identifier '{}' contains invalid characters", value));
+        return Err(format!(
+            "Identifier '{}' contains invalid characters",
+            value
+        ));
     }
     Ok(())
 }
@@ -170,14 +196,22 @@ pub fn resolve_registered_instance_id(id_or_name: &str) -> Result<String, String
 /// Confines a backup output or restore input path strictly to `/var/lib/aether/backups/`.
 /// Accepts either a safe `.tar.gz` basename or a path directly inside the managed backup directory.
 pub fn resolve_managed_backup_path(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
-    let raw = path.to_str().ok_or_else(|| "Backup path is not valid UTF-8".to_string())?;
+    let raw = path
+        .to_str()
+        .ok_or_else(|| "Backup path is not valid UTF-8".to_string())?;
     if raw.is_empty() || raw.contains('\0') || raw.contains('\\') {
         return Err("Invalid backup path".to_string());
     }
 
     for comp in path.components() {
-        if matches!(comp, std::path::Component::ParentDir | std::path::Component::CurDir) {
-            return Err(format!("Path traversal component not allowed in backup path '{}'", raw));
+        if matches!(
+            comp,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        ) {
+            return Err(format!(
+                "Path traversal component not allowed in backup path '{}'",
+                raw
+            ));
         }
     }
 
@@ -223,20 +257,23 @@ pub fn resolve_managed_backup_path(path: &std::path::Path) -> Result<std::path::
 
     let resolved = managed_dir.join(file_name);
     if let Ok(meta) = fs::symlink_metadata(&resolved)
-        && meta.file_type().is_symlink() {
-            return Err(format!("Backup path '{}' cannot be a symlink", raw));
-        }
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!("Backup path '{}' cannot be a symlink", raw));
+    }
 
     Ok(resolved)
 }
 
 pub fn generate_instance_id() -> String {
     const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
-    let bytes = webergency_stack_core::security::crypto::random_bytes(6).unwrap_or_else(|_| vec![1, 2, 3, 4, 5, 6]);
-    bytes.iter().map(|&b| CHARS[(b as usize) % CHARS.len()] as char).collect()
+    let bytes = webergency_stack_core::security::crypto::random_bytes(6)
+        .unwrap_or_else(|_| vec![1, 2, 3, 4, 5, 6]);
+    bytes
+        .iter()
+        .map(|&b| CHARS[(b as usize) % CHARS.len()] as char)
+        .collect()
 }
-
-
 
 pub fn match_domain_pattern(domain: &str, pattern: &str) -> bool {
     if pattern == domain {
@@ -245,52 +282,27 @@ pub fn match_domain_pattern(domain: &str, pattern: &str) -> bool {
     if pattern.starts_with("*.") {
         let suffix = &pattern[1..];
         if let Some(domain_prefix) = domain.strip_suffix(suffix)
-            && !domain_prefix.contains('.') {
-                return true;
-            }
+            && !domain_prefix.contains('.')
+        {
+            return true;
+        }
     }
     false
 }
 
 pub fn cert_covers_domain(cert_path: &str, target_domain: &str) -> bool {
-    let output = std::process::Command::new("openssl")
-        .args(["x509", "-in", cert_path, "-text", "-noout"])
-        .output();
-    if let Ok(out) = output {
-        let text = String::from_utf8_lossy(&out.stdout);
-        let target_lower = target_domain.to_lowercase();
-        for line in text.lines() {
-            let line_trimmed = line.trim();
-            let line_lower = line_trimmed.to_lowercase();
-            if line_lower.contains("dns:") {
-                let parts = line_trimmed.split(',');
-                for part in parts {
-                    let p_trimmed = part.trim();
-                    if p_trimmed.to_lowercase().starts_with("dns:") {
-                        let p = p_trimmed[4..].trim().to_lowercase();
-                        if match_domain_pattern(&target_lower, &p) {
-                            return true;
-                        }
-                    }
-                }
-            }
-            if line_trimmed.starts_with("Subject:") {
-                let subject_lower = line_trimmed.to_lowercase();
-                if let Some(pos) = subject_lower.find("cn =") {
-                    let cn = line_trimmed[pos + 4..].split(',').next().unwrap_or("").trim().to_lowercase();
-                    if match_domain_pattern(&target_lower, &cn) {
-                        return true;
-                    }
-                } else if let Some(pos) = subject_lower.find("cn=") {
-                    let cn = line_trimmed[pos + 3..].split(',').next().unwrap_or("").trim().to_lowercase();
-                    if match_domain_pattern(&target_lower, &cn) {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
+    let Ok(pem) = std::fs::read_to_string(cert_path) else {
+        return false;
+    };
+    let Ok(certs) =
+        webergency_stack_core::security::crypto::x509::X509Certificate::from_pem_bundle(&pem)
+    else {
+        return false;
+    };
+    certs
+        .first()
+        .map(|cert| cert.matches_hostname(target_domain.trim()))
+        .unwrap_or(false)
 }
 
 pub fn find_cert_dir_for_domain(domain: &str) -> Option<String> {
@@ -303,17 +315,20 @@ pub fn find_cert_dir_for_domain(domain: &str) -> Option<String> {
         for entry in entries.flatten() {
             if let Ok(file_type) = entry.file_type()
                 && file_type.is_dir()
-                    && let Some(dir_name) = entry.file_name().to_str() {
-                        if dir_name == "README" {
-                            continue;
-                        }
-                        let cert_path = format!("/etc/letsencrypt/live/{}/cert.pem", dir_name);
-                        let fullchain_path = format!("/etc/letsencrypt/live/{}/fullchain.pem", dir_name);
-                        if std::path::Path::new(&cert_path).exists() && std::path::Path::new(&fullchain_path).exists()
-                            && cert_covers_domain(&cert_path, domain) {
-                                return Some(dir_name.to_string());
-                            }
-                    }
+                && let Some(dir_name) = entry.file_name().to_str()
+            {
+                if dir_name == "README" {
+                    continue;
+                }
+                let cert_path = format!("/etc/letsencrypt/live/{}/cert.pem", dir_name);
+                let fullchain_path = format!("/etc/letsencrypt/live/{}/fullchain.pem", dir_name);
+                if std::path::Path::new(&cert_path).exists()
+                    && std::path::Path::new(&fullchain_path).exists()
+                    && cert_covers_domain(&cert_path, domain)
+                {
+                    return Some(dir_name.to_string());
+                }
+            }
         }
     }
     None
@@ -332,7 +347,9 @@ fn resolve_variables(s: &str, variables: &std::collections::HashMap<String, Stri
 pub fn get_instance_https_domains(name: &str) -> Vec<String> {
     use crate::system::registry::load_instance_registry;
     let registry = load_instance_registry();
-    let found = registry.iter().find(|(id, e)| e.name == name || *id == name);
+    let found = registry
+        .iter()
+        .find(|(id, e)| e.name == name || *id == name);
     let mut domains = Vec::new();
 
     if let Some((instance_id, entry)) = found {
@@ -342,7 +359,10 @@ pub fn get_instance_https_domains(name: &str) -> Vec<String> {
             for d in &sb.allowed_domains {
                 let resolved_d = resolve_variables(d, &variables);
                 if resolved_d.starts_with("https://") {
-                    let clean = resolved_d.trim_start_matches("https://").trim_end_matches('/').to_string();
+                    let clean = resolved_d
+                        .trim_start_matches("https://")
+                        .trim_end_matches('/')
+                        .to_string();
                     if !clean.contains('$') && !domains.contains(&clean) && !clean.is_empty() {
                         domains.push(clean);
                     }
@@ -351,7 +371,10 @@ pub fn get_instance_https_domains(name: &str) -> Vec<String> {
             for v in sb.ports.values() {
                 let resolved_v = resolve_variables(v, &variables);
                 if resolved_v.starts_with("https://") {
-                    let clean = resolved_v.trim_start_matches("https://").trim_end_matches('/').to_string();
+                    let clean = resolved_v
+                        .trim_start_matches("https://")
+                        .trim_end_matches('/')
+                        .to_string();
                     if !clean.contains('$') && !domains.contains(&clean) && !clean.is_empty() {
                         domains.push(clean);
                     }
@@ -362,7 +385,11 @@ pub fn get_instance_https_domains(name: &str) -> Vec<String> {
     domains
 }
 
-pub fn rotate_log_if_needed(log_path: &std::path::Path, max_bytes: u64, max_backups: usize) -> bool {
+pub fn rotate_log_if_needed(
+    log_path: &std::path::Path,
+    max_bytes: u64,
+    max_backups: usize,
+) -> bool {
     if !log_path.exists() {
         return false;
     }
@@ -453,7 +480,10 @@ fn is_error_content(s: &str) -> bool {
 
 fn is_warning_content(s: &str) -> bool {
     let lower = s.to_lowercase();
-    lower.contains("[warn]") || lower.contains("[warning]") || lower.contains("warn:") || lower.contains("warning:")
+    lower.contains("[warn]")
+        || lower.contains("[warning]")
+        || lower.contains("warn:")
+        || lower.contains("warning:")
 }
 
 /// Formats a log line for terminal display.
@@ -475,13 +505,22 @@ pub fn format_log_line(line: &str, colorize: bool) -> String {
         let rest = line[21..].trim_start();
 
         if let Some(msg) = rest.strip_prefix("[stderr] ") {
-            format!("\x1b[90m{}\x1b[0m \x1b[1m\x1b[31m[stderr]\x1b[0m \x1b[31m{}\x1b[0m", ts, msg)
+            format!(
+                "\x1b[90m{}\x1b[0m \x1b[1m\x1b[31m[stderr]\x1b[0m \x1b[31m{}\x1b[0m",
+                ts, msg
+            )
         } else if rest == "[stderr]" {
             format!("\x1b[90m{}\x1b[0m \x1b[1m\x1b[31m[stderr]\x1b[0m", ts)
         } else if rest == "Instance started" {
-            format!("\x1b[90m{}\x1b[0m \x1b[1m\x1b[32mInstance started\x1b[0m", ts)
+            format!(
+                "\x1b[90m{}\x1b[0m \x1b[1m\x1b[32mInstance started\x1b[0m",
+                ts
+            )
         } else if rest == "Instance stopped" {
-            format!("\x1b[90m{}\x1b[0m \x1b[1m\x1b[33mInstance stopped\x1b[0m", ts)
+            format!(
+                "\x1b[90m{}\x1b[0m \x1b[1m\x1b[33mInstance stopped\x1b[0m",
+                ts
+            )
         } else if rest.starts_with("---") {
             format!("\x1b[90m{}\x1b[0m \x1b[90m{}\x1b[0m", ts, rest)
         } else if is_error_content(rest) {
@@ -530,7 +569,9 @@ impl webergency_stack_core::codec::ToJson for EgressEntry {
 }
 
 impl webergency_stack_core::codec::FromJson for EgressEntry {
-    fn from_json(val: &webergency_stack_core::codec::ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
+    fn from_json(
+        val: &webergency_stack_core::codec::ConfigValue,
+    ) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             timestamp: val.get_as("timestamp")?,
             event_type: val.get_as_or("eventType", val.get_as_or("event_type", String::new())),
@@ -570,7 +611,9 @@ pub fn parse_egress_line(line: &str) -> Option<EgressEntry> {
         Some(rem2[start..start + end].to_string())
     };
 
-    let target = extract_val("domain").or_else(|| extract_val("dst")).unwrap_or_default();
+    let target = extract_val("domain")
+        .or_else(|| extract_val("dst"))
+        .unwrap_or_default();
     let client = extract_val("client").unwrap_or_default();
 
     let mut details_parts = Vec::new();
@@ -756,14 +799,14 @@ pub fn diagnose_exit_code(exit_code: i32, oom_killed: bool) -> CrashDiagnosis {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn test_rotate_log_if_needed() {
-        let tmp_dir = std::env::temp_dir().join(format!("aether_test_log_rot_{}", generate_instance_id()));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("aether_test_log_rot_{}", generate_instance_id()));
         let _ = fs::create_dir_all(&tmp_dir);
         let log_file = tmp_dir.join("test.log");
 
@@ -872,14 +915,15 @@ mod tests {
         assert_eq!(allocate_sandbox_id(&assigned, None).unwrap(), 1);
     }
 
-
     #[test]
     fn test_has_bracketed_timestamp() {
         assert!(has_bracketed_timestamp("[2026-09-04 11:09:16] message"));
         assert!(has_bracketed_timestamp("[2026-09-04 11:09:16]"));
         assert!(!has_bracketed_timestamp("[2026-09-04] short"));
         assert!(!has_bracketed_timestamp("2026-09-04 11:09:16 no brackets"));
-        assert!(!has_bracketed_timestamp("[2026/09/04 11:09:16] wrong delimiter"));
+        assert!(!has_bracketed_timestamp(
+            "[2026/09/04 11:09:16] wrong delimiter"
+        ));
         assert!(!has_bracketed_timestamp(""));
     }
 
@@ -918,13 +962,17 @@ mod tests {
         assert_eq!(calculate_uptime_secs(Some("")), 0);
 
         // 30 seconds ago
-        let past = webergency_stack_core::rt::time::UtcDateTime::now() - std::time::Duration::from_secs(30);
+        let past = webergency_stack_core::rt::time::UtcDateTime::now()
+            - std::time::Duration::from_secs(30);
         let past_iso = past.to_rfc3339();
         let secs = calculate_uptime_secs(Some(&past_iso));
         assert!((29..=32).contains(&secs));
 
         // Numeric timestamp (seconds)
-        let now_epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let now_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         let past_epoch = (now_epoch - 45).to_string();
         let secs_epoch = calculate_uptime_secs(Some(&past_epoch));
         assert!((44..=47).contains(&secs_epoch));
@@ -1003,10 +1051,16 @@ mod tests {
         for _ in 0..64 {
             let id = generate_instance_id();
             assert_eq!(id.len(), 6);
-            assert!(id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
+            assert!(
+                id.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            );
             seen.insert(id);
         }
-        assert!(seen.len() > 60, "CSPRNG IDs should not collide across rapid calls");
+        assert!(
+            seen.len() > 60,
+            "CSPRNG IDs should not collide across rapid calls"
+        );
     }
 
     #[test]
@@ -1050,15 +1104,24 @@ mod tests {
         assert!(resolve_registered_instance_id_from_registry(&reg, "../../etc/nginx").is_err());
 
         // Managed backup path containment (Covers AE2)
-        let ok_basename = resolve_managed_backup_path(std::path::Path::new("sbkfkv_backup_2026.tar.gz")).unwrap();
+        let ok_basename =
+            resolve_managed_backup_path(std::path::Path::new("sbkfkv_backup_2026.tar.gz")).unwrap();
         assert!(ok_basename.ends_with("sbkfkv_backup_2026.tar.gz"));
-        let ok_full = resolve_managed_backup_path(std::path::Path::new("/var/lib/aether/backups/sbkfkv_backup_2026.tar.gz")).unwrap();
+        let ok_full = resolve_managed_backup_path(std::path::Path::new(
+            "/var/lib/aether/backups/sbkfkv_backup_2026.tar.gz",
+        ))
+        .unwrap();
         assert!(ok_full.ends_with("sbkfkv_backup_2026.tar.gz"));
 
         assert!(resolve_managed_backup_path(std::path::Path::new("/etc/cron.d/pwn")).is_err());
         assert!(resolve_managed_backup_path(std::path::Path::new("/root/.ssh/id_rsa")).is_err());
         assert!(resolve_managed_backup_path(std::path::Path::new("../outside.tar.gz")).is_err());
-        assert!(resolve_managed_backup_path(std::path::Path::new("/var/lib/aether/backups/../outside.tar.gz")).is_err());
+        assert!(
+            resolve_managed_backup_path(std::path::Path::new(
+                "/var/lib/aether/backups/../outside.tar.gz"
+            ))
+            .is_err()
+        );
         assert!(resolve_managed_backup_path(std::path::Path::new("sub/nested.tar.gz")).is_err());
         assert!(resolve_managed_backup_path(std::path::Path::new("-flag.tar.gz")).is_err());
         assert!(resolve_managed_backup_path(std::path::Path::new("not_tar_gz.txt")).is_err());
@@ -1094,7 +1157,10 @@ mod tests {
         assert_eq!(not_exec.summary, "Command Not Executable (Exit 126)");
 
         let not_found = diagnose_exit_code(127, false);
-        assert_eq!(not_found.summary, "Command / Entrypoint Not Found (Exit 127)");
+        assert_eq!(
+            not_found.summary,
+            "Command / Entrypoint Not Found (Exit 127)"
+        );
 
         let err1 = diagnose_exit_code(1, false);
         assert_eq!(err1.summary, "Unhandled Application Exception (Exit 1)");
@@ -1106,4 +1172,3 @@ mod tests {
         assert_eq!(other.summary, "Exited with Code 42");
     }
 }
-

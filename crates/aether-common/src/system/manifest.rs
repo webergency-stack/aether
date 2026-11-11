@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use webergency_stack_core::codec::{ConfigValue, ToJson, FromJson};
+use webergency_stack_core::codec::{ConfigValue, FromJson, ToJson};
 
 fn default_health_interval() -> u32 {
     5
@@ -99,7 +99,9 @@ pub fn extract_domains_list(container: &ConfigValue) -> Vec<String> {
 /// Resolve the container config object from a root manifest value.
 /// Prefers nested `container` when present; otherwise uses top-level fields.
 pub fn container_section(root: &ConfigValue) -> ConfigValue {
-    root.get("container").cloned().unwrap_or_else(|| root.clone())
+    root.get("container")
+        .cloned()
+        .unwrap_or_else(|| root.clone())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -156,10 +158,7 @@ pub fn extract_ingress_config(container: &ConfigValue) -> Option<IngressConfig> 
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
-        let burst = obj
-            .get("burst")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u32);
+        let burst = obj.get("burst").and_then(|v| v.as_u64()).map(|v| v as u32);
 
         let client_max_body_size = obj
             .get("clientMaxBodySize")
@@ -204,29 +203,24 @@ pub fn extract_ingress_config(container: &ConfigValue) -> Option<IngressConfig> 
     None
 }
 
-fn default_replica_mode() -> String
-{
+fn default_replica_mode() -> String {
     "pod".to_string()
 }
 
-fn default_port_step() -> u16
-{
+fn default_port_step() -> u16 {
     1
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReplicasConfig
-{
+pub struct ReplicasConfig {
     pub count: u32,
     pub mode: String,
     pub port_step: u16,
     pub hash: Option<String>,
 }
 
-impl ToJson for ReplicasConfig
-{
-    fn to_json(&self) -> ConfigValue
-    {
+impl ToJson for ReplicasConfig {
+    fn to_json(&self) -> ConfigValue {
         webergency_stack_core::json!({
             "count": self.count,
             "mode": self.mode,
@@ -236,10 +230,8 @@ impl ToJson for ReplicasConfig
     }
 }
 
-impl FromJson for ReplicasConfig
-{
-    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError>
-    {
+impl FromJson for ReplicasConfig {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             count: val.get_or_default("count"),
             mode: val.get_as_or("mode", default_replica_mode()),
@@ -249,14 +241,13 @@ impl FromJson for ReplicasConfig
     }
 }
 
-pub fn extract_replicas_config( container: &ConfigValue ) -> Option<ReplicasConfig>
-{
-    let rep_val = container.get( "replicas" ).or_else( || container.get( "replica" ) )?;
+pub fn extract_replicas_config(container: &ConfigValue) -> Option<ReplicasConfig> {
+    let rep_val = container
+        .get("replicas")
+        .or_else(|| container.get("replica"))?;
 
-    if let Some( n ) = rep_val.as_u64()
-    {
-        return Some( ReplicasConfig
-        {
+    if let Some(n) = rep_val.as_u64() {
+        return Some(ReplicasConfig {
             count: n as u32,
             mode: default_replica_mode(),
             port_step: default_port_step(),
@@ -264,38 +255,40 @@ pub fn extract_replicas_config( container: &ConfigValue ) -> Option<ReplicasConf
         });
     }
 
-    if let Some( obj ) = rep_val.as_object()
-    {
-        let count = obj.get( "count" )
-            .or_else( || obj.get( "num" ) )
-            .or_else( || obj.get( "replicas" ) )
-            .and_then( |v| v.as_u64() )
-            .map( |v| v as u32 )
-            .unwrap_or( 1 );
+    if let Some(obj) = rep_val.as_object() {
+        let count = obj
+            .get("count")
+            .or_else(|| obj.get("num"))
+            .or_else(|| obj.get("replicas"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32)
+            .unwrap_or(1);
 
-        let mode = obj.get( "mode" )
-            .and_then( |v| v.as_str() )
-            .map( |s| s.to_lowercase() )
-            .unwrap_or_else( default_replica_mode );
+        let mode = obj
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_lowercase())
+            .unwrap_or_else(default_replica_mode);
 
-        let port_step = obj.get( "portStep" )
-            .or_else( || obj.get( "port_step" ) )
-            .or_else( || obj.get( "portIncrement" ) )
-            .or_else( || obj.get( "port_increment" ) )
-            .or_else( || obj.get( "step" ) )
-            .and_then( |v| v.as_u64() )
-            .map( |v| v as u16 )
-            .unwrap_or_else( default_port_step );
+        let port_step = obj
+            .get("portStep")
+            .or_else(|| obj.get("port_step"))
+            .or_else(|| obj.get("portIncrement"))
+            .or_else(|| obj.get("port_increment"))
+            .or_else(|| obj.get("step"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u16)
+            .unwrap_or_else(default_port_step);
 
-        let hash = obj.get( "hash" )
-            .or_else( || obj.get( "routing" ) )
-            .or_else( || obj.get( "loadBalancing" ) )
-            .or_else( || obj.get( "load_balancing" ) )
-            .and_then( |v| v.as_str() )
-            .map( |s| s.to_string() );
+        let hash = obj
+            .get("hash")
+            .or_else(|| obj.get("routing"))
+            .or_else(|| obj.get("loadBalancing"))
+            .or_else(|| obj.get("load_balancing"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
 
-        return Some( ReplicasConfig
-        {
+        return Some(ReplicasConfig {
             count,
             mode,
             port_step,
@@ -338,11 +331,12 @@ fn extract_ips_list(container: &ConfigValue) -> Vec<String> {
 }
 
 fn extract_limits(container: &ConfigValue) -> (Option<f64>, Option<String>) {
-    if let Some(limits_obj) = container.get("limits").or_else(|| container.get("resources")) {
+    if let Some(limits_obj) = container
+        .get("limits")
+        .or_else(|| container.get("resources"))
+    {
         let cpu = limits_obj.get("cpu").and_then(|v| v.as_f64());
-        let memory = limits_obj
-            .get("memory")
-            .and_then(json_value_as_string);
+        let memory = limits_obj.get("memory").and_then(json_value_as_string);
         (cpu, memory)
     } else {
         (None, None)
@@ -372,10 +366,7 @@ pub fn extract_health_check(container: &ConfigValue) -> Option<HealthCheckConfig
             .unwrap_or("/healthz")
             .to_string();
 
-        let port = obj
-            .get("port")
-            .and_then(|p| p.as_u64())
-            .map(|p| p as u16);
+        let port = obj.get("port").and_then(|p| p.as_u64()).map(|p| p as u16);
 
         let interval_seconds = obj
             .get("intervalSeconds")
@@ -452,7 +443,11 @@ pub fn load_pod_manifest(dir: &Path) -> Result<Option<PodManifestFields>, String
     let pkg_path = dir.join("package.json");
 
     if yaml_yaml.exists() || yaml_yml.exists() {
-        let ypath = if yaml_yaml.exists() { yaml_yaml } else { yaml_yml };
+        let ypath = if yaml_yaml.exists() {
+            yaml_yaml
+        } else {
+            yaml_yml
+        };
         let content = fs::read_to_string(&ypath)
             .map_err(|e| format!("Error reading {}: {}", ypath.display(), e))?;
         let yaml_val: ConfigValue = crate::system::yaml::from_yaml_str(&content)
@@ -502,16 +497,16 @@ mod tests {
             "ports": { "8080": "api.example.com", "443": 8443 }
         });
         let ports = extract_ports_map(&container);
-        assert_eq!(ports.get("8080").map(|s| s.as_str()), Some("api.example.com"));
+        assert_eq!(
+            ports.get("8080").map(|s| s.as_str()),
+            Some("api.example.com")
+        );
         assert_eq!(ports.get("443").map(|s| s.as_str()), Some("8443"));
     }
 
     #[test]
     fn test_load_pod_manifest_yaml() {
-        let dir = std::env::temp_dir().join(format!(
-            "aether-manifest-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("aether-manifest-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let yaml_path = dir.join("aether.yaml");
@@ -594,22 +589,20 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_replicas_config_shorthand()
-    {
+    fn test_extract_replicas_config_shorthand() {
         let container = webergency_stack_core::json!({
             "replicas": 3
         });
 
-        let rep = extract_replicas_config( &container ).expect( "replicas should be parsed" );
-        assert_eq!( rep.count, 3 );
-        assert_eq!( rep.mode, "pod" );
-        assert_eq!( rep.port_step, 1 );
-        assert_eq!( rep.hash, None );
+        let rep = extract_replicas_config(&container).expect("replicas should be parsed");
+        assert_eq!(rep.count, 3);
+        assert_eq!(rep.mode, "pod");
+        assert_eq!(rep.port_step, 1);
+        assert_eq!(rep.hash, None);
     }
 
     #[test]
-    fn test_extract_replicas_config_full()
-    {
+    fn test_extract_replicas_config_full() {
         let container = webergency_stack_core::json!({
             "replicas": {
                 "count": 4,
@@ -619,11 +612,10 @@ mod tests {
             }
         });
 
-        let rep = extract_replicas_config( &container ).expect( "replicas should be parsed" );
-        assert_eq!( rep.count, 4 );
-        assert_eq!( rep.mode, "process" );
-        assert_eq!( rep.port_step, 2 );
-        assert_eq!( rep.hash.as_deref(), Some( "header:X-User-Id" ) );
+        let rep = extract_replicas_config(&container).expect("replicas should be parsed");
+        assert_eq!(rep.count, 4);
+        assert_eq!(rep.mode, "process");
+        assert_eq!(rep.port_step, 2);
+        assert_eq!(rep.hash.as_deref(), Some("header:X-User-Id"));
     }
 }
-

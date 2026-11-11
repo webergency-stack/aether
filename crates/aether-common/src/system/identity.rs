@@ -5,14 +5,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use webergency_stack_core::codec::{ConfigValue, ToJson, FromJson};
+use webergency_stack_core::codec::{ConfigValue, FromJson, ToJson};
 pub use webergency_stack_core::security::auth::{
     ALL_TENANTS_ID, ApiKeyRecord, Capability, DEFAULT_TENANT_ID, ScopedPrincipal,
 };
 use webergency_stack_core::security::crypto::{
-    constant_time_eq as core_constant_time_eq,
-    random_bytes, Sha256, to_hex,
+    Sha256,
     argon2::{hash_password_with_params, verify_password as core_verify_password},
+    constant_time_eq as core_constant_time_eq, random_bytes, to_hex,
 };
 
 /// OWASP Argon2id: 19 MiB, 2 iterations, parallelism 1.
@@ -77,8 +77,7 @@ impl Role {
     }
 
     pub fn default_capabilities(&self) -> Vec<Capability> {
-        ScopedPrincipal::new("_", self.as_str(), DEFAULT_TENANT_ID, Vec::new(), false)
-            .capabilities
+        ScopedPrincipal::new("_", self.as_str(), DEFAULT_TENANT_ID, Vec::new(), false).capabilities
     }
 }
 
@@ -144,7 +143,8 @@ impl UserPrincipal {
     }
 
     pub fn has_capability_for_tenant(&self, cap: Capability, target_tenant: &str) -> bool {
-        self.to_scoped().has_capability_for_tenant(cap, target_tenant)
+        self.to_scoped()
+            .has_capability_for_tenant(cap, target_tenant)
     }
 
     pub fn may_read_metrics(&self) -> bool {
@@ -386,7 +386,9 @@ impl IdentityStore {
         if inner.sessions_cache.is_none() {
             let loaded = self.load_sessions()?;
             for s in &loaded.sessions {
-                inner.last_persisted_unix.insert(s.id.clone(), s.last_seen_unix);
+                inner
+                    .last_persisted_unix
+                    .insert(s.id.clone(), s.last_seen_unix);
             }
             inner.sessions_cache = Some(loaded);
         }
@@ -431,7 +433,10 @@ impl IdentityStore {
             tenant_id.trim().to_string()
         };
         let hash = hash_password(password)?;
-        let mut inner = self.lock.lock().map_err(|_| "identity lock poisoned".to_string())?;
+        let mut inner = self
+            .lock
+            .lock()
+            .map_err(|_| "identity lock poisoned".to_string())?;
         let file = self.ensure_users_loaded(&mut inner)?;
         if file.users.iter().any(|u| u.name == name) {
             return Err("a user with that name already exists".to_string());
@@ -448,7 +453,10 @@ impl IdentityStore {
     }
 
     pub fn list_users(&self, tenant_filter: Option<&str>) -> Result<Vec<UserPrincipal>, String> {
-        let mut inner = self.lock.lock().map_err(|_| "identity lock poisoned".to_string())?;
+        let mut inner = self
+            .lock
+            .lock()
+            .map_err(|_| "identity lock poisoned".to_string())?;
         let file = self.ensure_users_loaded(&mut inner)?;
         let mut out = Vec::new();
         for u in &file.users {
@@ -470,15 +478,22 @@ impl IdentityStore {
     }
 
     pub fn get_user(&self, name: &str) -> Result<Option<UserPrincipal>, String> {
-        let mut inner = self.lock.lock().map_err(|_| "identity lock poisoned".to_string())?;
+        let mut inner = self
+            .lock
+            .lock()
+            .map_err(|_| "identity lock poisoned".to_string())?;
         let file = self.ensure_users_loaded(&mut inner)?;
-        Ok(file.users.iter().find(|u| u.name == name).map(|u| UserPrincipal {
-            name: u.name.clone(),
-            role: u.role,
-            tenant_id: u.tenant_id.clone(),
-            permissions: u.permissions.clone(),
-            is_api_key: false,
-        }))
+        Ok(file
+            .users
+            .iter()
+            .find(|u| u.name == name)
+            .map(|u| UserPrincipal {
+                name: u.name.clone(),
+                role: u.role,
+                tenant_id: u.tenant_id.clone(),
+                permissions: u.permissions.clone(),
+                is_api_key: false,
+            }))
     }
 
     pub fn set_role(&self, name: &str, role: Role) -> Result<(), String> {
@@ -492,7 +507,10 @@ impl IdentityStore {
         tenant_id: Option<String>,
         permissions: Option<Vec<Capability>>,
     ) -> Result<(), String> {
-        let mut inner = self.lock.lock().map_err(|_| "identity lock poisoned".to_string())?;
+        let mut inner = self
+            .lock
+            .lock()
+            .map_err(|_| "identity lock poisoned".to_string())?;
         let file = self.ensure_users_loaded(&mut inner)?;
         let user = file
             .users
@@ -511,7 +529,10 @@ impl IdentityStore {
     }
 
     pub fn remove_user(&self, name: &str) -> Result<(), String> {
-        let mut inner = self.lock.lock().map_err(|_| "identity lock poisoned".to_string())?;
+        let mut inner = self
+            .lock
+            .lock()
+            .map_err(|_| "identity lock poisoned".to_string())?;
         self.ensure_users_loaded(&mut inner)?;
         self.ensure_sessions_loaded(&mut inner)?;
         let IdentityInner {
@@ -563,7 +584,10 @@ impl IdentityStore {
         )
         .map_err(|e| e.to_string())?;
 
-        let mut inner = self.lock.lock().map_err(|_| "identity lock poisoned".to_string())?;
+        let mut inner = self
+            .lock
+            .lock()
+            .map_err(|_| "identity lock poisoned".to_string())?;
         let file = self.ensure_api_keys_loaded(&mut inner)?;
         file.api_keys.push(record.clone());
         let snapshot = file.clone();
@@ -572,7 +596,10 @@ impl IdentityStore {
     }
 
     pub fn list_api_keys(&self, tenant_filter: Option<&str>) -> Result<Vec<ApiKeyRecord>, String> {
-        let mut inner = self.lock.lock().map_err(|_| "identity lock poisoned".to_string())?;
+        let mut inner = self
+            .lock
+            .lock()
+            .map_err(|_| "identity lock poisoned".to_string())?;
         let file = self.ensure_api_keys_loaded(&mut inner)?;
         let mut out = Vec::new();
         for k in &file.api_keys {
@@ -592,7 +619,10 @@ impl IdentityStore {
         id_or_name: &str,
         allowed_tenant: Option<&str>,
     ) -> Result<(), String> {
-        let mut inner = self.lock.lock().map_err(|_| "identity lock poisoned".to_string())?;
+        let mut inner = self
+            .lock
+            .lock()
+            .map_err(|_| "identity lock poisoned".to_string())?;
         let file = self.ensure_api_keys_loaded(&mut inner)?;
         let before = file.api_keys.len();
         file.api_keys.retain(|k| {
@@ -623,7 +653,10 @@ impl IdentityStore {
         if raw_key.is_empty() {
             return Ok(None);
         }
-        let mut inner = self.lock.lock().map_err(|_| "identity lock poisoned".to_string())?;
+        let mut inner = self
+            .lock
+            .lock()
+            .map_err(|_| "identity lock poisoned".to_string())?;
         let file = self.ensure_api_keys_loaded(&mut inner)?;
         for rec in &file.api_keys {
             if rec.matches_raw_key(raw_key, now_unix) {
@@ -643,7 +676,10 @@ impl IdentityStore {
     pub fn sign_in(&self, name: &str, password: &str, now_unix: u64) -> Result<String, String> {
         validate_password_length(password)?;
         let hash = {
-            let mut inner = self.lock.lock().map_err(|_| "identity lock poisoned".to_string())?;
+            let mut inner = self
+                .lock
+                .lock()
+                .map_err(|_| "identity lock poisoned".to_string())?;
             let file = self.ensure_users_loaded(&mut inner)?;
             file.users
                 .iter()
@@ -658,7 +694,10 @@ impl IdentityStore {
         }
         let raw_id = new_session_id();
         let id_hash = hash_session_token(&raw_id);
-        let mut inner = self.lock.lock().map_err(|_| "identity lock poisoned".to_string())?;
+        let mut inner = self
+            .lock
+            .lock()
+            .map_err(|_| "identity lock poisoned".to_string())?;
         let file = self.ensure_users_loaded(&mut inner)?;
         if !file.users.iter().any(|u| u.name == name) {
             return Err("invalid credentials".to_string());
@@ -676,7 +715,11 @@ impl IdentityStore {
         Ok(raw_id)
     }
 
-    pub fn validate_session(&self, raw_id: &str, now_unix: u64) -> Result<Option<UserPrincipal>, String> {
+    pub fn validate_session(
+        &self,
+        raw_id: &str,
+        now_unix: u64,
+    ) -> Result<Option<UserPrincipal>, String> {
         if raw_id.is_empty() {
             return Ok(None);
         }
@@ -684,13 +727,24 @@ impl IdentityStore {
             return self.validate_api_key(raw_id, now_unix);
         }
         let id_hash = hash_session_token(raw_id);
-        let mut inner = self.lock.lock().map_err(|_| "identity lock poisoned".to_string())?;
+        let mut inner = self
+            .lock
+            .lock()
+            .map_err(|_| "identity lock poisoned".to_string())?;
         self.ensure_users_loaded(&mut inner)?;
         self.ensure_sessions_loaded(&mut inner)?;
 
-        let last_persisted = inner.last_persisted_unix.get(&id_hash).copied().unwrap_or(0);
+        let last_persisted = inner
+            .last_persisted_unix
+            .get(&id_hash)
+            .copied()
+            .unwrap_or(0);
         let sessions = inner.sessions_cache.as_mut().unwrap();
-        let Some(idx) = sessions.sessions.iter().position(|s| constant_time_eq(&s.id, &id_hash)) else {
+        let Some(idx) = sessions
+            .sessions
+            .iter()
+            .position(|s| constant_time_eq(&s.id, &id_hash))
+        else {
             drop(inner);
             return self.validate_api_key(raw_id, now_unix);
         };
@@ -706,11 +760,12 @@ impl IdentityStore {
         }
         sessions.sessions[idx].last_seen_unix = now_unix;
         let user_name = sessions.sessions[idx].user.clone();
-        let snapshot_if_flush = if now_unix.saturating_sub(last_persisted) >= SESSION_PERSIST_DEBOUNCE_SECS {
-            Some(sessions.clone())
-        } else {
-            None
-        };
+        let snapshot_if_flush =
+            if now_unix.saturating_sub(last_persisted) >= SESSION_PERSIST_DEBOUNCE_SECS {
+                Some(sessions.clone())
+            } else {
+                None
+            };
         if let Some(ref snapshot) = snapshot_if_flush {
             self.save_sessions(snapshot)?;
             inner.last_persisted_unix.insert(id_hash, now_unix);
@@ -735,7 +790,11 @@ impl IdentityStore {
         let mut inner = self.lock.lock().unwrap();
         self.ensure_sessions_loaded(&mut inner).unwrap();
         let sessions = inner.sessions_cache.as_mut().unwrap();
-        let session = sessions.sessions.iter_mut().find(|s| s.id == id_hash).unwrap();
+        let session = sessions
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == id_hash)
+            .unwrap();
         session.created_unix = created_unix;
         session.last_seen_unix = last_seen_unix;
         let snapshot = sessions.clone();
@@ -745,7 +804,10 @@ impl IdentityStore {
 
     pub fn sign_out(&self, raw_id: &str) -> Result<(), String> {
         let id_hash = hash_session_token(raw_id);
-        let mut inner = self.lock.lock().map_err(|_| "identity lock poisoned".to_string())?;
+        let mut inner = self
+            .lock
+            .lock()
+            .map_err(|_| "identity lock poisoned".to_string())?;
         self.ensure_sessions_loaded(&mut inner)?;
         inner.last_persisted_unix.remove(&id_hash);
         let sessions = inner.sessions_cache.as_mut().unwrap();
@@ -794,7 +856,8 @@ fn validate_password_length(password: &str) -> Result<(), String> {
 
 fn hash_password(password: &str) -> Result<String, String> {
     let salt = random_bytes(16).map_err(|e| e.to_string())?;
-    hash_password_with_params(password, &salt, ARGON2_M_KIB, ARGON2_T, ARGON2_P, 32).map_err(|e| e.to_string())
+    hash_password_with_params(password, &salt, ARGON2_M_KIB, ARGON2_T, ARGON2_P, 32)
+        .map_err(|e| e.to_string())
 }
 
 fn verify_password(password: &str, encoded: &str) -> bool {
@@ -811,7 +874,8 @@ fn load_json<T: FromJson + Default>(path: &Path) -> Result<T, String> {
         return Ok(T::default());
     }
     let raw = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    webergency_stack_core::codec::json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))
+    webergency_stack_core::codec::json::from_str(&raw)
+        .map_err(|e| format!("parse {}: {e}", path.display()))
 }
 
 fn save_json<T: ToJson>(path: &Path, value: &T) -> Result<(), String> {
@@ -828,8 +892,11 @@ fn save_json<T: ToJson>(path: &Path, value: &T) -> Result<(), String> {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(&tmp).map_err(|e| format!("open {}: {e}", tmp.display()))?;
-        file.write_all(&raw).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        let mut file = options
+            .open(&tmp)
+            .map_err(|e| format!("open {}: {e}", tmp.display()))?;
+        file.write_all(&raw)
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
     }
     fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
 }
@@ -902,7 +969,9 @@ mod tests {
     #[test]
     fn correct_password_creates_session_wrong_does_not() {
         let store = store();
-        store.create_user("ada", "correct-horse", Role::Edit).unwrap();
+        store
+            .create_user("ada", "correct-horse", Role::Edit)
+            .unwrap();
         let now = 1_700_000_000;
         let id = store.sign_in("ada", "correct-horse", now).unwrap();
         let principal = store.validate_session(&id, now).unwrap().unwrap();
@@ -912,14 +981,22 @@ mod tests {
 
         // Verify sessions.json stores only the 64-char SHA-256 hex digest, never the raw token
         let raw_disk = fs::read_to_string(store.dir.join("sessions.json")).unwrap();
-        assert!(!raw_disk.contains(&id), "Raw session token must never appear in sessions.json");
-        assert!(raw_disk.contains(&hash_session_token(&id)), "SHA-256 digest of session token must be stored");
+        assert!(
+            !raw_disk.contains(&id),
+            "Raw session token must never appear in sessions.json"
+        );
+        assert!(
+            raw_disk.contains(&hash_session_token(&id)),
+            "SHA-256 digest of session token must be stored"
+        );
     }
 
     #[test]
     fn session_validation_debounces_disk_writes_under_60_seconds() {
         let store = store();
-        store.create_user("ada", "correct-horse", Role::Edit).unwrap();
+        store
+            .create_user("ada", "correct-horse", Role::Edit)
+            .unwrap();
         let t0 = 1_700_000_000;
         let id = store.sign_in("ada", "correct-horse", t0).unwrap();
 
@@ -930,7 +1007,10 @@ mod tests {
         let p1 = store.validate_session(&id, t0 + 10).unwrap().unwrap();
         assert_eq!(p1.name, "ada");
         let disk_t10 = fs::read_to_string(store.dir.join("sessions.json")).unwrap();
-        assert_eq!(disk_t0, disk_t10, "sessions.json should not be rewritten before 60s debounce");
+        assert_eq!(
+            disk_t0, disk_t10,
+            "sessions.json should not be rewritten before 60s debounce"
+        );
 
         // Validate at t0 + 61s -> disk file IS updated
         let p2 = store.validate_session(&id, t0 + 61).unwrap().unwrap();
@@ -1016,10 +1096,17 @@ mod tests {
     #[test]
     fn expired_sessions_are_invalid() {
         let store = store();
-        store.create_user("ada", "correct-horse", Role::Edit).unwrap();
+        store
+            .create_user("ada", "correct-horse", Role::Edit)
+            .unwrap();
         let created = 1_700_000_000;
         let idle = store.sign_in("ada", "correct-horse", created).unwrap();
-        assert!(store.validate_session(&idle, created + IDLE_SECS).unwrap().is_none());
+        assert!(
+            store
+                .validate_session(&idle, created + IDLE_SECS)
+                .unwrap()
+                .is_none()
+        );
 
         let within = store.sign_in("ada", "correct-horse", created).unwrap();
         let at_limit = created + ABSOLUTE_SECS;
@@ -1035,7 +1122,9 @@ mod tests {
     #[test]
     fn sign_out_invalidates_session() {
         let store = store();
-        store.create_user("ada", "correct-horse", Role::Readonly).unwrap();
+        store
+            .create_user("ada", "correct-horse", Role::Readonly)
+            .unwrap();
         let now = 1_700_000_000;
         let id = store.sign_in("ada", "correct-horse", now).unwrap();
         store.sign_out(&id).unwrap();
@@ -1045,8 +1134,14 @@ mod tests {
     #[test]
     fn two_users_cannot_share_one_name() {
         let store = store();
-        store.create_user("ada", "correct-horse", Role::Edit).unwrap();
-        assert!(store.create_user("ada", "other-secret", Role::Readonly).is_err());
+        store
+            .create_user("ada", "correct-horse", Role::Edit)
+            .unwrap();
+        assert!(
+            store
+                .create_user("ada", "other-secret", Role::Readonly)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1055,7 +1150,10 @@ mod tests {
         let huge = "a".repeat(PASSWORD_MAX_LEN + 1);
         let started = Instant::now();
         let err = store.create_user("ada", &huge, Role::Edit).unwrap_err();
-        assert!(started.elapsed().as_millis() < 50, "over-long password must not hash");
+        assert!(
+            started.elapsed().as_millis() < 50,
+            "over-long password must not hash"
+        );
         assert!(err.contains("password"));
         assert!(store.sign_in("ada", &huge, 1).is_err());
     }
