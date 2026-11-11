@@ -210,10 +210,6 @@ pub fn session_cookie_header(id: &str, clear: bool, secure: bool) -> String {
     format!("aether_session={id}; HttpOnly; SameSite=Strict; Path=/{secure_attr}")
 }
 
-pub fn extract_client_ip(headers: &HeaderMap) -> String {
-    extract_client_ip_with_peer(headers, None)
-}
-
 pub fn extract_client_ip_with_peer(
     headers: &HeaderMap,
     peer_addr: Option<std::net::SocketAddr>,

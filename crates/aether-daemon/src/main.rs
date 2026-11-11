@@ -1585,7 +1585,7 @@ mod tests {
     }
 
     #[test]
-    fn u11_pid_lock_rejects_duplicate_startup_and_recovers_on_drop() {
+    fn test_pid_lock_rejects_duplicate_startup_and_recovers_on_drop() {
         let dir = std::env::temp_dir().join(format!(
             "aether-pid-lock-{}-{}",
             std::process::id(),
@@ -1610,7 +1610,7 @@ mod tests {
     }
 
     #[test]
-    fn u11_web_server_enforces_413_origin_restricted_cors_sse_heartbeats_and_clean_drain() {
+    fn test_web_server_enforces_413_origin_restricted_cors_sse_heartbeats_and_clean_drain() {
         struct ResetKeepalive;
         impl Drop for ResetKeepalive {
             fn drop(&mut self) {
@@ -1644,7 +1644,7 @@ mod tests {
 
         use std::io::{Read as _, Write as _};
 
-        // 1. AE2: Oversized Content-Length (> 2048 bytes) immediately returns 413 Payload Too Large!
+        // 1. Oversized Content-Length (> 2048 bytes) immediately returns 413 Payload Too Large!
         {
             let mut sock = std::net::TcpStream::connect(addr).unwrap();
             sock.set_read_timeout(Some(std::time::Duration::from_secs(3)))
@@ -1831,7 +1831,7 @@ mod tests {
     }
 
     #[test]
-    fn u11_control_plane_client_https_session_csrf_bearer_crud_and_sse_against_daemon() {
+    fn test_control_plane_client_https_session_csrf_bearer_crud_and_sse_against_daemon() {
         use webergency_stack_core::net::http::ControlPlaneClient;
         use webergency_stack_core::net::tls::TlsClientConfig;
         use webergency_stack_core::security::crypto::ed25519::Keypair as Ed25519Keypair;

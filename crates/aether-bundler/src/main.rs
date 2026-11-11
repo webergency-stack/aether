@@ -193,46 +193,6 @@ fn parse_container_config_from_manifest(
         .map_err(|e| format!("Error interpreting container config in {}: {}", source, e))
 }
 
-#[derive(Debug)]
-#[allow(dead_code)]
-struct SandboxConfig {
-    id: String,
-    name: String,
-    package: Option<String>,
-    version: String,
-    image: String,
-    command: Vec<String>,
-    domains: Vec<String>,
-    ips: Vec<String>,
-    ports: HashMap<String, String>,
-    vpn: Option<VpnSandboxConfig>,
-    sandbox_id: u32,
-}
-
-impl ToJson for SandboxConfig {
-    fn to_json(&self) -> ConfigValue {
-        let mut map = std::collections::BTreeMap::new();
-        map.insert("id".to_string(), self.id.to_json());
-        map.insert("name".to_string(), self.name.to_json());
-        if let Some(ref p) = self.package {
-            map.insert("package".to_string(), p.to_json());
-        }
-        map.insert("version".to_string(), self.version.to_json());
-        map.insert("image".to_string(), self.image.to_json());
-        map.insert("command".to_string(), self.command.to_json());
-        map.insert("domains".to_string(), self.domains.to_json());
-        map.insert("ips".to_string(), self.ips.to_json());
-        if !self.ports.is_empty() {
-            map.insert("ports".to_string(), self.ports.to_json());
-        }
-        if let Some(ref v) = self.vpn {
-            map.insert("vpn".to_string(), v.to_json());
-        }
-        map.insert("sandboxId".to_string(), self.sandbox_id.to_json());
-        ConfigValue::Object(map)
-    }
-}
-
 #[derive(Clone, Default)]
 struct BundlerRuntimeOptions {
     config_override: Option<AetherConfig>,
@@ -963,22 +923,22 @@ fn run_bundler_with_options(
             ));
         };
 
+    let is_bun = target_dir.join("bun.lockb").exists() || target_dir.join("bun.lock").exists();
     let runtime = container_cfg.as_ref().and_then(|c| c.runtime.clone());
 
     let runtime_str = if let Some(rt) = runtime {
         println!("\x1b[33mRuntime specified:\x1b[0m {}", rt.to_uppercase());
         rt
     } else {
-        let detected =
-            if target_dir.join("bun.lockb").exists() || target_dir.join("bun.lock").exists() {
-                "bun".to_string()
-            } else if target_dir.join("deno.json").exists()
-                || target_dir.join("import_map.json").exists()
-            {
-                "deno".to_string()
-            } else {
-                "node".to_string()
-            };
+        let detected = if is_bun {
+            "bun".to_string()
+        } else if target_dir.join("deno.json").exists()
+            || target_dir.join("import_map.json").exists()
+        {
+            "deno".to_string()
+        } else {
+            "node".to_string()
+        };
 
         println!(
             "\x1b[33mAuto-detected runtime:\x1b[0m {}",
@@ -1002,7 +962,6 @@ fn run_bundler_with_options(
         .and_then(|p| p.scripts.as_ref())
         .map(|s| s.contains_key("build"))
         .unwrap_or(false);
-    let is_bun = target_dir.join("bun.lockb").exists() || target_dir.join("bun.lock").exists();
 
     let (default_command, dockerfile_content) = build_dockerfile_and_default_command(
         &runtime_str,
@@ -1093,14 +1052,10 @@ fn run_bundler_with_options(
         instances_dir.display()
     );
 
-    if !instances_dir.exists() {
-        let _ = fs::create_dir_all(&instances_dir);
-    }
+    let _ = fs::create_dir_all(&instances_dir);
 
     let storage_dir = instances_dir.join("storage");
-    if !storage_dir.exists() {
-        let _ = fs::create_dir_all(&storage_dir);
-    }
+    let _ = fs::create_dir_all(&storage_dir);
 
     let dest_env_enc = instances_dir.join(".env.enc");
     if !dest_env_enc.exists() {

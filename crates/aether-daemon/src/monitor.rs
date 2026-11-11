@@ -70,7 +70,9 @@ pub async fn handle_fast_crash_event(inst_id: &str, state: &Arc<RwLock<DaemonSta
 
     let mut still_running = false;
     for _ in 0..6 {
-        let procs = system::metrics::find_instance_processes_fast();
+        let procs = spawn_blocking(system::metrics::find_instance_processes_fast)
+            .await
+            .unwrap_or_default();
         still_running = procs
             .iter()
             .any(|p| system::container::matches_instance_process(&p.command, inst_id, None));
@@ -90,7 +92,11 @@ pub async fn handle_fast_crash_event(inst_id: &str, state: &Arc<RwLock<DaemonSta
 
     let consecutive = entry.consecutive_failures.unwrap_or(0) + 1;
     let restart_count = entry.restart_count.unwrap_or(0) + 1;
-    let exit_diag = system::inspect_container_exit_diagnosis(inst_id);
+    let inst_id_for_diag = inst_id.to_string();
+    let exit_diag =
+        spawn_blocking(move || system::inspect_container_exit_diagnosis(&inst_id_for_diag))
+            .await
+            .unwrap_or(None);
     if let Some(ref diag) = exit_diag {
         entry.last_exit_code = Some(diag.exit_code);
         entry.crash_diagnosis = Some(diag.summary.clone());
@@ -287,11 +293,16 @@ where
                 }
                 Ok(n) => {
                     pending.extend_from_slice(&buf[..n]);
-                    while let Some(nl_pos) = pending.iter().position(|&b| b == b'\n') {
-                        let raw_line: Vec<u8> = pending.drain(..=nl_pos).collect();
-                        let text = String::from_utf8_lossy(&raw_line);
+                    let mut cursor = 0usize;
+                    while let Some(rel) = pending[cursor..].iter().position(|&b| b == b'\n') {
+                        let line_end = cursor + rel;
+                        let text = String::from_utf8_lossy(&pending[cursor..line_end]);
                         let cleaned = text.trim_end_matches(['\r', '\n']);
                         on_line(cleaned);
+                        cursor = line_end + 1;
+                    }
+                    if cursor > 0 {
+                        pending.drain(..cursor);
                     }
                 }
                 Err(e)
@@ -624,7 +635,9 @@ pub fn start_background_monitor(
                 let list = system::get_process_list(&mut sys);
                 Arc::new(list)
             } else {
-                let fast_procs = system::find_instance_processes_fast();
+                let fast_procs = spawn_blocking(system::find_instance_processes_fast)
+                    .await
+                    .unwrap_or_default();
                 let cores = sys.cpus().len() as f64;
                 let cpu_divisor = if cores > 0.0 { cores } else { 1.0 };
                 let total_mem = sys.total_memory();
@@ -766,13 +779,18 @@ pub fn start_background_monitor(
                     {
                         let policy = entry.restart_policy.as_deref().unwrap_or("on-failure");
                         if policy == "no" || policy == "never" {
-                            if entry.crash_diagnosis.is_none()
-                                && let Some(diag) =
-                                    system::inspect_container_exit_diagnosis(inst_id)
-                            {
-                                entry.last_exit_code = Some(diag.exit_code);
-                                entry.crash_diagnosis = Some(diag.summary);
-                                reg_changed = true;
+                            if entry.crash_diagnosis.is_none() {
+                                let inst_id_for_diag = inst_id.clone();
+                                if let Some(diag) = spawn_blocking(move || {
+                                    system::inspect_container_exit_diagnosis(&inst_id_for_diag)
+                                })
+                                .await
+                                .unwrap_or(None)
+                                {
+                                    entry.last_exit_code = Some(diag.exit_code);
+                                    entry.crash_diagnosis = Some(diag.summary);
+                                    reg_changed = true;
+                                }
                             }
                             continue;
                         }
@@ -786,7 +804,18 @@ pub fn start_background_monitor(
                                 )
                             });
 
-                        if sandbox_alive || system::container::is_container_running(inst_id) {
+                        let container_alive = if sandbox_alive {
+                            true
+                        } else {
+                            let inst_id_for_check = inst_id.clone();
+                            spawn_blocking(move || {
+                                system::container::is_container_running(&inst_id_for_check)
+                            })
+                            .await
+                            .unwrap_or(false)
+                        };
+
+                        if container_alive {
                             missed_ticks.remove(inst_id);
                             let last_restart = entry.last_restart_secs.unwrap_or(0);
                             if entry.consecutive_failures.unwrap_or(0) > 0

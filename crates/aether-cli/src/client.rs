@@ -8,10 +8,13 @@ use crate::types;
 use webergency_stack_core::codec::{ConfigValue, FromJson, ToJson, json};
 use webergency_stack_core::error::NetError;
 use webergency_stack_core::json;
+#[cfg(test)]
+use webergency_stack_core::net::http::control_plane::parse_session_cookie;
 use webergency_stack_core::net::http::control_plane::{
-    extract_error_message, parse_session_cookie, resolve_app_api_token,
+    extract_error_message, resolve_app_api_token,
 };
 use webergency_stack_core::net::http::{ClientResponse, ControlPlaneClient};
+#[cfg(test)]
 use webergency_stack_core::net::tls::TlsClientConfig;
 
 const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8585";
@@ -22,7 +25,7 @@ pub struct DaemonClient {
     inner: ControlPlaneClient,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn credential_header(token: &Option<String>, session: &Option<String>) -> Option<String> {
     token
         .as_ref()
@@ -30,7 +33,7 @@ pub fn credential_header(token: &Option<String>, session: &Option<String>) -> Op
         .map(|value| format!("Bearer {value}"))
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn session_from_set_cookie(header: &str) -> Option<String> {
     parse_session_cookie(header, "aether_session")
 }
@@ -222,7 +225,7 @@ impl DaemonClient {
         client
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn with_base_url_and_token(base_url: &str, token: Option<String>) -> Self {
         let cp = apply_env_tls_config(
             ControlPlaneClient::new(base_url, token.as_deref()).with_app_name("aether"),
@@ -230,46 +233,29 @@ impl DaemonClient {
         Self { inner: cp }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn with_base_url_and_token_file(base_url: &str, token_file: &Path) -> Self {
         Self::with_base_url_and_token(base_url, read_token_file(token_file))
     }
 
-    #[allow(dead_code)]
-    pub fn from_control_plane(inner: ControlPlaneClient) -> Self {
-        Self {
-            inner: inner.with_app_name("aether"),
-        }
-    }
-
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn with_tls_config(mut self, tls_config: TlsClientConfig) -> Self {
         self.inner = self.inner.with_tls_config(tls_config);
         self
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn with_insecure_tls(mut self, insecure: bool) -> Self {
         self.inner = self.inner.with_insecure_tls(insecure);
         self
     }
 
-    #[allow(dead_code)]
-    pub fn control_plane(&self) -> &ControlPlaneClient {
-        &self.inner
-    }
-
-    #[allow(dead_code)]
-    pub fn base_url(&self) -> &str {
-        self.inner.base_url()
-    }
-
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn token(&self) -> Option<&str> {
         self.inner.token()
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn session(&self) -> Option<&str> {
         self.inner.session()
     }
@@ -280,21 +266,6 @@ impl DaemonClient {
 
     pub fn post_json<B: ToJson, R: FromJson>(&self, path: &str, body: &B) -> Result<R, String> {
         self.inner.post_json(path, body).map_err(net_err_to_string)
-    }
-
-    #[allow(dead_code)]
-    pub fn put_json<B: ToJson, R: FromJson>(&self, path: &str, body: &B) -> Result<R, String> {
-        self.inner.put_json(path, body).map_err(net_err_to_string)
-    }
-
-    #[allow(dead_code)]
-    pub fn delete_json<R: FromJson>(&self, path: &str) -> Result<R, String> {
-        self.inner.delete_json(path).map_err(net_err_to_string)
-    }
-
-    #[allow(dead_code)]
-    pub fn get_text(&self, path: &str) -> Result<String, String> {
-        self.inner.get_text(path).map_err(net_err_to_string)
     }
 
     pub fn request_raw(
@@ -407,11 +378,6 @@ impl DaemonClient {
         } else {
             Err(last_error.unwrap_or_else(|| eof_err.to_string()))
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn create_user(&self, name: &str, password: &str, role: &str) -> Result<(), String> {
-        self.create_user_scoped(name, password, role, None, None)
     }
 
     pub fn create_user_scoped(
@@ -923,11 +889,6 @@ impl DaemonClient {
         check_success_json(&res, "Failed to disable instance")
     }
 
-    #[allow(dead_code)]
-    pub fn scale_instance(&self, id: &str, count: u32, mode: Option<&str>) -> Result<(), String> {
-        self.scale_instance_with_progress(id, count, mode, |_| {})
-    }
-
     pub fn scale_instance_with_progress<F>(
         &self,
         id: &str,
@@ -955,16 +916,6 @@ impl DaemonClient {
             "Scale failed",
             on_progress,
         )
-    }
-
-    #[allow(dead_code)]
-    pub fn stream_instance_logs(
-        &self,
-        id: &str,
-        use_color: bool,
-        replica: Option<usize>,
-    ) -> Result<(), String> {
-        self.stream_instance_logs_filtered(id, use_color, replica, None)
     }
 
     pub fn stream_instance_logs_filtered(

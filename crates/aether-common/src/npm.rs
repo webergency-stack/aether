@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::Duration;
@@ -8,9 +9,9 @@ use webergency_stack_core::codec::ConfigValue;
 use webergency_stack_core::net::http::HttpClient;
 use webergency_stack_core::net::tls::TlsClientConfig;
 use webergency_stack_core::security::crypto::base64::decode as decode_base64;
-use webergency_stack_core::security::crypto::sha1::sha1;
+use webergency_stack_core::security::crypto::sha1::Sha1;
 use webergency_stack_core::security::crypto::sha512::Sha512;
-use webergency_stack_core::security::crypto::x509::{RootCertStore, X509Certificate};
+use webergency_stack_core::security::crypto::x509::RootCertStore;
 use webergency_stack_core::security::crypto::{Sha256, constant_time_eq, from_hex};
 use webergency_stack_core::storage::archive::{
     ArchiveExtractOptions, safe_extract_tar_gz_file_with_options,
@@ -732,6 +733,182 @@ pub fn parse_http_origin(url: &str) -> Result<(String, String, u16), String> {
     Ok((scheme, host, port))
 }
 
+enum TarballIntegrityVerifier {
+    Sha512 {
+        hasher: Sha512,
+        expected: Vec<[u8; 64]>,
+    },
+    Sha256 {
+        hasher: Sha256,
+        expected: Vec<[u8; 32]>,
+    },
+    Sha1 {
+        hasher: Sha1,
+        expected: [u8; 20],
+    },
+    AllowMissing,
+}
+
+impl TarballIntegrityVerifier {
+    fn new(
+        integrity: Option<&str>,
+        shasum: Option<&str>,
+        allow_missing: bool,
+    ) -> Result<Self, String> {
+        if let Some(sri_raw) = integrity.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut sha512_b64s: Vec<&str> = Vec::new();
+            let mut sha256_b64s: Vec<&str> = Vec::new();
+
+            for token in sri_raw.split_whitespace() {
+                let hash_expr = token.split('?').next().unwrap_or(token);
+                if let Some(b64) = hash_expr.strip_prefix("sha512-") {
+                    sha512_b64s.push(b64);
+                } else if let Some(b64) = hash_expr.strip_prefix("sha256-") {
+                    sha256_b64s.push(b64);
+                }
+            }
+
+            // Per W3C SRI: enforce ONLY the strongest recognized algorithm present
+            if !sha512_b64s.is_empty() {
+                let mut expected = Vec::new();
+                for b64 in sha512_b64s {
+                    if let Ok(decoded) = decode_base64(b64)
+                        && let Ok(digest) = <[u8; 64]>::try_from(decoded.as_slice())
+                    {
+                        expected.push(digest);
+                    }
+                }
+                if expected.is_empty() {
+                    return Err("Malformed sha512 digest in dist.integrity".to_string());
+                }
+                return Ok(Self::Sha512 {
+                    hasher: Sha512::new(),
+                    expected,
+                });
+            }
+
+            if !sha256_b64s.is_empty() {
+                let mut expected = Vec::new();
+                for b64 in sha256_b64s {
+                    if let Ok(decoded) = decode_base64(b64)
+                        && let Ok(digest) = <[u8; 32]>::try_from(decoded.as_slice())
+                    {
+                        expected.push(digest);
+                    }
+                }
+                if expected.is_empty() {
+                    return Err("Malformed sha256 digest in dist.integrity".to_string());
+                }
+                return Ok(Self::Sha256 {
+                    hasher: Sha256::new(),
+                    expected,
+                });
+            }
+
+            return Err(format!(
+                "Unsupported or malformed dist.integrity value '{}'",
+                sri_raw
+            ));
+        }
+
+        if let Some(hex_sha1) = shasum.map(str::trim).filter(|s| !s.is_empty()) {
+            let decoded = from_hex(hex_sha1)
+                .map_err(|e| format!("Malformed hex in dist.shasum '{}': {}", hex_sha1, e))?;
+            let expected = <[u8; 20]>::try_from(decoded.as_slice()).map_err(|_| {
+                format!(
+                    "Invalid SHA-1 digest length {} in dist.shasum (expected 20 bytes)",
+                    decoded.len()
+                )
+            })?;
+            return Ok(Self::Sha1 {
+                hasher: Sha1::new(),
+                expected,
+            });
+        }
+
+        if allow_missing {
+            Ok(Self::AllowMissing)
+        } else {
+            Err(
+                "Refusing to extract npm tarball: both dist.integrity and dist.shasum are missing"
+                    .to_string(),
+            )
+        }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Sha512 { hasher, .. } => hasher.update(bytes),
+            Self::Sha256 { hasher, .. } => hasher.update(bytes),
+            Self::Sha1 { hasher, .. } => hasher.update(bytes),
+            Self::AllowMissing => {}
+        }
+    }
+
+    fn verify(self) -> Result<(), String> {
+        match self {
+            Self::Sha512 { hasher, expected } => {
+                let actual = hasher.finalize();
+                if expected.iter().any(|exp| constant_time_eq(&actual, exp)) {
+                    Ok(())
+                } else {
+                    Err(
+                        "Tarball SHA-512 integrity check failed (dist.integrity mismatch)"
+                            .to_string(),
+                    )
+                }
+            }
+            Self::Sha256 { hasher, expected } => {
+                let actual = hasher.finalize();
+                if expected.iter().any(|exp| constant_time_eq(&actual, exp)) {
+                    Ok(())
+                } else {
+                    Err(
+                        "Tarball SHA-256 integrity check failed (dist.integrity mismatch)"
+                            .to_string(),
+                    )
+                }
+            }
+            Self::Sha1 { hasher, expected } => {
+                let actual = hasher.finalize();
+                if constant_time_eq(&actual, &expected) {
+                    Ok(())
+                } else {
+                    Err("Tarball SHA-1 integrity check failed (dist.shasum mismatch)".to_string())
+                }
+            }
+            Self::AllowMissing => Ok(()),
+        }
+    }
+}
+
+struct HashingWriter<W> {
+    inner: W,
+    verifier: TarballIntegrityVerifier,
+}
+
+impl<W> HashingWriter<W> {
+    fn new(inner: W, verifier: TarballIntegrityVerifier) -> Self {
+        Self { inner, verifier }
+    }
+
+    fn into_parts(self) -> (W, TarballIntegrityVerifier) {
+        (self.inner, self.verifier)
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.verifier.update(&buf[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// Verifies tarball bytes against `dist.integrity` (SRI `sha512-<base64>` / `sha256-<base64>`,
 /// supporting multiple space-separated SRI hashes per W3C SRI) or falls back to `dist.shasum`
 /// (hex SHA-1) ONLY when `dist.integrity` is absent.
@@ -741,92 +918,9 @@ pub fn verify_tarball_integrity(
     shasum: Option<&str>,
     allow_missing: bool,
 ) -> Result<(), String> {
-    if let Some(sri_raw) = integrity.map(str::trim).filter(|s| !s.is_empty()) {
-        let mut sha512_b64s: Vec<&str> = Vec::new();
-        let mut sha256_b64s: Vec<&str> = Vec::new();
-
-        for token in sri_raw.split_whitespace() {
-            let hash_expr = token.split('?').next().unwrap_or(token);
-            if let Some(b64) = hash_expr.strip_prefix("sha512-") {
-                sha512_b64s.push(b64);
-            } else if let Some(b64) = hash_expr.strip_prefix("sha256-") {
-                sha256_b64s.push(b64);
-            }
-        }
-
-        // Per W3C SRI: enforce ONLY the strongest recognized algorithm present
-        if !sha512_b64s.is_empty() {
-            let actual = Sha512::digest(tarball_bytes);
-            let mut decoded_any = false;
-            for b64 in sha512_b64s {
-                if let Ok(expected) = decode_base64(b64)
-                    && expected.len() == 64
-                {
-                    decoded_any = true;
-                    if constant_time_eq(&actual, &expected) {
-                        return Ok(());
-                    }
-                }
-            }
-            if !decoded_any {
-                return Err("Malformed sha512 digest in dist.integrity".to_string());
-            }
-            return Err(
-                "Tarball SHA-512 integrity check failed (dist.integrity mismatch)".to_string(),
-            );
-        }
-
-        if !sha256_b64s.is_empty() {
-            let actual = Sha256::digest(tarball_bytes);
-            let mut decoded_any = false;
-            for b64 in sha256_b64s {
-                if let Ok(expected) = decode_base64(b64)
-                    && expected.len() == 32
-                {
-                    decoded_any = true;
-                    if constant_time_eq(&actual, &expected) {
-                        return Ok(());
-                    }
-                }
-            }
-            if !decoded_any {
-                return Err("Malformed sha256 digest in dist.integrity".to_string());
-            }
-            return Err(
-                "Tarball SHA-256 integrity check failed (dist.integrity mismatch)".to_string(),
-            );
-        }
-
-        return Err(format!(
-            "Unsupported or malformed dist.integrity value '{}'",
-            sri_raw
-        ));
-    }
-
-    if let Some(hex_sha1) = shasum.map(str::trim).filter(|s| !s.is_empty()) {
-        let expected = from_hex(hex_sha1)
-            .map_err(|e| format!("Malformed hex in dist.shasum '{}': {}", hex_sha1, e))?;
-        if expected.len() != 20 {
-            return Err(format!(
-                "Invalid SHA-1 digest length {} in dist.shasum (expected 20 bytes)",
-                expected.len()
-            ));
-        }
-        let actual = sha1(tarball_bytes);
-        if constant_time_eq(&actual, &expected) {
-            return Ok(());
-        }
-        return Err("Tarball SHA-1 integrity check failed (dist.shasum mismatch)".to_string());
-    }
-
-    if allow_missing {
-        Ok(())
-    } else {
-        Err(
-            "Refusing to extract npm tarball: both dist.integrity and dist.shasum are missing"
-                .to_string(),
-        )
-    }
+    let mut verifier = TarballIntegrityVerifier::new(integrity, shasum, allow_missing)?;
+    verifier.update(tarball_bytes);
+    verifier.verify()
 }
 
 pub fn load_tls_config_from_ca_bundle_env() -> Result<Option<TlsClientConfig>, String> {
@@ -839,14 +933,10 @@ pub fn load_tls_config_from_ca_bundle_env() -> Result<Option<TlsClientConfig>, S
     }
     let pem = fs::read_to_string(trimmed)
         .map_err(|e| format!("Failed to read AETHER_CA_BUNDLE '{}': {}", trimmed, e))?;
-    let certs = X509Certificate::from_pem_bundle(&pem)
-        .map_err(|e| format!("Failed to parse AETHER_CA_BUNDLE '{}': {}", trimmed, e))?;
     let mut store = RootCertStore::new();
-    for cert in certs {
-        store
-            .add_der(&cert.raw_der)
-            .map_err(|e| format!("Failed adding CA cert from '{}': {}", trimmed, e))?;
-    }
+    store
+        .add_pem_bundle(&pem)
+        .map_err(|e| format!("Failed to parse AETHER_CA_BUNDLE '{}': {}", trimmed, e))?;
     Ok(Some(TlsClientConfig::with_root_store(store)))
 }
 
@@ -1029,23 +1119,25 @@ impl NpmClient {
         }
     }
 
-    /// Fetches packument metadata JSON from the resolved registry with a 64 MiB pre-allocation cap.
-    pub fn view(&self, package: &str) -> Result<ConfigValue, String> {
-        let spec = parse_npm_package_spec(package)?;
-        let (registry_url, token) = self.resolve_registry(&spec.package_name);
-        let _ = parse_http_origin(&registry_url)?;
-        let url = Self::encode_package_url(&registry_url, &spec);
-
-        let mut client = self.build_http_client(PACKUMENT_MAX_BYTES, 30)?.header(
+    fn fetch_packument_with_client(
+        client: &HttpClient,
+        registry_url: &str,
+        token: Option<&str>,
+        spec: &NpmPackageSpec,
+    ) -> Result<ConfigValue, String> {
+        let url = Self::encode_package_url(registry_url, spec);
+        let bearer = token.map(|tok| format!("Bearer {}", tok));
+        let mut headers = vec![(
             "Accept",
             "application/vnd.npm.install-v1+json, application/json",
-        );
-
-        if let Some(ref tok) = token {
-            client = client.header("Authorization", format!("Bearer {}", tok));
+        )];
+        if let Some(ref auth) = bearer {
+            headers.push(("Authorization", auth.as_str()));
         }
 
-        let resp = client.get(&url).map_err(|e| e.to_string())?;
+        let resp = client
+            .request_with_headers("GET", &url, &headers, &[])
+            .map_err(|e| e.to_string())?;
         if resp.is_success() {
             webergency_stack_core::codec::json::from_slice(&resp.body)
                 .map_err(|e| format!("Failed to parse packument JSON response: {}", e))
@@ -1056,6 +1148,15 @@ impl NpmClient {
                 resp.status_code, spec.package_name, err_detail
             ))
         }
+    }
+
+    /// Fetches packument metadata JSON from the resolved registry with a 64 MiB pre-allocation cap.
+    pub fn view(&self, package: &str) -> Result<ConfigValue, String> {
+        let spec = parse_npm_package_spec(package)?;
+        let (registry_url, token) = self.resolve_registry(&spec.package_name);
+        let _ = parse_http_origin(&registry_url)?;
+        let client = self.build_http_client(PACKUMENT_MAX_BYTES, 30)?;
+        Self::fetch_packument_with_client(&client, &registry_url, token.as_deref(), &spec)
     }
 
     /// Resolves `spec`, streams `dist.tarball` to a temporary file, verifies cryptographic
@@ -1079,8 +1180,14 @@ impl NpmClient {
         let parsed_spec = parse_npm_package_spec(spec)?;
         let (registry_url, token) = self.resolve_registry(&parsed_spec.package_name);
         let reg_origin = parse_http_origin(&registry_url)?;
+        let client = self.build_http_client(PACKUMENT_MAX_BYTES, 30)?;
 
-        let packument = self.view(&parsed_spec.package_name)?;
+        let packument = Self::fetch_packument_with_client(
+            &client,
+            &registry_url,
+            token.as_deref(),
+            &parsed_spec,
+        )?;
         let (resolved_version, ver_meta) =
             resolve_packument_version(&packument, &parsed_spec.version_req)?;
 
@@ -1120,6 +1227,16 @@ impl NpmClient {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
+        let verifier = TarballIntegrityVerifier::new(
+            integrity.as_deref(),
+            shasum.as_deref(),
+            options.allow_missing_integrity,
+        )?;
+
+        let tarball_client = client
+            .with_timeout(Duration::from_secs(120))
+            .with_max_response_body_bytes(TARBALL_MAX_BYTES);
+
         let seq = NPM_TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
         let tmp_tgz =
             std::env::temp_dir().join(format!(".aether-npm-{}-{}.tgz", std::process::id(), seq));
@@ -1127,7 +1244,7 @@ impl NpmClient {
 
         let download_and_extract = (|| -> Result<Vec<PathBuf>, String> {
             #[cfg(unix)]
-            let mut tmp_file = {
+            let tmp_file = {
                 use std::os::unix::fs::OpenOptionsExt;
                 fs::OpenOptions::new()
                     .write(true)
@@ -1137,13 +1254,12 @@ impl NpmClient {
                     .map_err(|e| format!("Failed creating temp tarball {:?}: {}", tmp_tgz, e))?
             };
             #[cfg(not(unix))]
-            let mut tmp_file = fs::OpenOptions::new()
+            let tmp_file = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&tmp_tgz)
                 .map_err(|e| format!("Failed creating temp tarball {:?}: {}", tmp_tgz, e))?;
 
-            let client = self.build_http_client(TARBALL_MAX_BYTES, 120)?;
             let auth_header_val = token.as_ref().map(|t| format!("Bearer {}", t));
             let mut extra_headers: Vec<(&str, &str)> = Vec::new();
             // Attach Authorization ONLY when dist.tarball shares the exact (scheme, host, port) origin
@@ -1153,9 +1269,14 @@ impl NpmClient {
                 extra_headers.push(("Authorization", bearer.as_str()));
             }
 
-            let status = client
-                .get_to_writer(&tarball_url, &extra_headers, &mut tmp_file)
+            let mut hashing_writer = HashingWriter::new(tmp_file, verifier);
+            let status = tarball_client
+                .get_to_writer(&tarball_url, &extra_headers, &mut hashing_writer)
                 .map_err(|e| format!("Failed downloading tarball '{}': {}", tarball_url, e))?;
+            let (mut tmp_file, verifier) = hashing_writer.into_parts();
+            tmp_file
+                .flush()
+                .map_err(|e| format!("Failed flushing temp tarball {:?}: {}", tmp_tgz, e))?;
             drop(tmp_file);
 
             if !(200..300).contains(&status) {
@@ -1166,14 +1287,7 @@ impl NpmClient {
             }
 
             // Cryptographic integrity verification BEFORE extracting a single byte!
-            let tarball_bytes = fs::read(&tmp_tgz)
-                .map_err(|e| format!("Failed reading downloaded tarball {:?}: {}", tmp_tgz, e))?;
-            verify_tarball_integrity(
-                &tarball_bytes,
-                integrity.as_deref(),
-                shasum.as_deref(),
-                options.allow_missing_integrity,
-            )?;
+            verifier.verify()?;
 
             fs::create_dir_all(dest_dir)
                 .map_err(|e| format!("Failed creating destination dir {:?}: {}", dest_dir, e))?;
@@ -1202,7 +1316,7 @@ impl NpmClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -1210,6 +1324,7 @@ mod tests {
     use webergency_stack_core::net::tls::{TlsServerConfig, TlsStream};
     use webergency_stack_core::security::crypto::base64::encode as encode_base64;
     use webergency_stack_core::security::crypto::ed25519::Keypair as Ed25519Keypair;
+    use webergency_stack_core::security::crypto::sha1::sha1;
     use webergency_stack_core::security::crypto::to_hex;
     use webergency_stack_core::security::crypto::x509::generate_self_signed_ed25519_cert;
     use webergency_stack_core::storage::archive::TarStreamWriter;
