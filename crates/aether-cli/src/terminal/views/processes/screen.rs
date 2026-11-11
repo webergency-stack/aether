@@ -1,12 +1,15 @@
-use aether_common::system::utils::format_duration_from_timestamp;
 use crate::terminal::table::{self, SortDirection};
 use crate::terminal::{ClickAction, SortBy, TerminalManager};
+use aether_common::system::utils::format_duration_from_timestamp;
 use webergency_stack_core::cli::tui::{
     AnsiStringExt as StringExt, DataTableRow, DataTableSpec, InteractiveHeader, PaginatorStyle,
     UiNode, format_uptime, update_scroll_offset,
 };
 
-pub fn build_left_header(mgr: &TerminalManager, left_width: usize) -> InteractiveHeader<ClickAction> {
+pub fn build_left_header(
+    mgr: &TerminalManager,
+    left_width: usize,
+) -> InteractiveHeader<ClickAction> {
     let cols = table::processes_columns();
     let layout = table::compute_layout(&cols, left_width);
 
@@ -78,7 +81,11 @@ pub fn build_left_pane(
 
             let cmd_w = layout.width(7).max(1);
             let raw_cmd = if mgr.process_tree_mode {
-                format!("{}{}", mgr.process_tree_prefix_for_pid(proc.pid), proc.command)
+                format!(
+                    "{}{}",
+                    mgr.process_tree_prefix_for_pid(proc.pid),
+                    proc.command
+                )
             } else {
                 proc.command.clone()
             };

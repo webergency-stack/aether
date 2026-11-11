@@ -41,8 +41,10 @@ pub fn build_left_pane(
 
     if mgr.active_form.is_none() {
         display_lines.push(
-            InteractiveLine::plain("  \x1b[90mPress \x1b[1m[e]\x1b[90m to Edit Daemon settings.\x1b[0m")
-                .with_span(2..36, 0, ClickAction::TriggerKey('e')),
+            InteractiveLine::plain(
+                "  \x1b[90mPress \x1b[1m[e]\x1b[90m to Edit Daemon settings.\x1b[0m",
+            )
+            .with_span(2..36, 0, ClickAction::TriggerKey('e')),
         );
     }
 
@@ -112,7 +114,12 @@ pub fn build_right_pane(
                 && reg_index == mgr.selected_registry_index;
 
             let col_name_val = mgr.format_first_column(is_selected, name, w_name);
-            let col_url_val = cfg.url.chars().take(w_url).collect::<String>().pad_end(w_url);
+            let col_url_val = cfg
+                .url
+                .chars()
+                .take(w_url)
+                .collect::<String>()
+                .pad_end(w_url);
             let token_masked = if let Some(ref token) = cfg.token {
                 if token.len() > 6 {
                     format!("{}*****", &token[0..6])

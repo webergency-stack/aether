@@ -83,9 +83,7 @@ pub fn build_right_pane(
             cert.expiration
         )));
         lines.push(InteractiveLine::plain(String::new()));
-        lines.push(InteractiveLine::plain(
-            " \x1b[1;33mCOVERED DOMAINS\x1b[0m",
-        ));
+        lines.push(InteractiveLine::plain(" \x1b[1;33mCOVERED DOMAINS\x1b[0m"));
         lines.push(InteractiveLine::plain(String::new()));
 
         for domain in &cert.domains {
@@ -98,8 +96,11 @@ pub fn build_right_pane(
         ));
         lines.push(InteractiveLine::plain(String::new()));
         lines.push(
-            InteractiveLine::plain("   \x1b[1m[x] Clear/Delete Certificate\x1b[0m")
-                .with_span(3..31, 0, ClickAction::TriggerKey('x')),
+            InteractiveLine::plain("   \x1b[1m[x] Clear/Delete Certificate\x1b[0m").with_span(
+                3..31,
+                0,
+                ClickAction::TriggerKey('x'),
+            ),
         );
         lines.push(InteractiveLine::plain(
             "       Removes this certificate from LetsEncrypt storage using certbot.",

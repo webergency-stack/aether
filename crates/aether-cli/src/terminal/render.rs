@@ -81,7 +81,11 @@ fn build_footer_node(mgr: &TerminalManager) -> UiNode<ClickAction> {
             },
             FooterBinding {
                 key: "t",
-                label: if mgr.process_tree_mode { "Flat" } else { "Tree" },
+                label: if mgr.process_tree_mode {
+                    "Flat"
+                } else {
+                    "Tree"
+                },
                 on_click: ClickAction::TriggerKey('t'),
             },
             FooterBinding {
@@ -338,12 +342,17 @@ pub fn render(mgr: &mut TerminalManager, touch_regions: &mut Vec<TouchRegion>) -
 
     // 1. Declarative Top Tab Bar
     let top_tabs = build_top_tabs(mgr.view_mode);
-    let host_info = format!("│ \x1b[1;37m{}\x1b[0m \x1b[90m({})\x1b[0m", host_val, os_val);
+    let host_info = format!(
+        "│ \x1b[1;37m{}\x1b[0m \x1b[90m({})\x1b[0m",
+        host_val, os_val
+    );
 
     let compact_status = if mgr.view_mode != ViewMode::Processes {
         let mut dummy = Vec::new();
         let tabs_str = render_top_tab_bar_regions("AETHER MONITOR", &top_tabs, 0, &mut dummy);
-        let left_visible = strip_ansi(&format!("{}{}", tabs_str, host_info)).chars().count();
+        let left_visible = strip_ansi(&format!("{}{}", tabs_str, host_info))
+            .chars()
+            .count();
         let available_width = width.saturating_sub(left_visible).saturating_sub(4);
         let mem_tuple = mgr
             .memory_stats
@@ -437,10 +446,7 @@ pub fn render(mgr: &mut TerminalManager, touch_regions: &mut Vec<TouchRegion>) -
             )),
         ),
         ViewMode::Settings => (
-            InteractiveHeader::plain(format!(
-                " {}",
-                "GLOBAL DAEMON SETTINGS".pad_end(left_width)
-            )),
+            InteractiveHeader::plain(format!(" {}", "GLOBAL DAEMON SETTINGS".pad_end(left_width))),
             InteractiveHeader::plain(format!(
                 " {}",
                 "NPM SCOPED REGISTRY CONFIGURATIONS".pad_end(right_width)
@@ -518,7 +524,10 @@ pub fn render(mgr: &mut TerminalManager, touch_regions: &mut Vec<TouchRegion>) -
         (SizeSpec::Fixed(1), UiNode::Empty),
     ];
     if !stats_lines.is_empty() {
-        root_children.push((SizeSpec::Fixed(stats_lines.len()), UiNode::Lines(stats_lines)));
+        root_children.push((
+            SizeSpec::Fixed(stats_lines.len()),
+            UiNode::Lines(stats_lines),
+        ));
     }
     root_children.push((SizeSpec::Fixed(view_height + 1), split_pane_node));
     root_children.push((SizeSpec::Fixed(1), footer_node));
@@ -600,7 +609,10 @@ fn build_help_modal_spec(mgr: &TerminalManager) -> HelpModalSpec<ClickAction> {
                 ("/", "Filter processes by command or PID"),
                 ("t", "Toggle Hierarchical Process Tree (PPID)"),
                 ("Enter / Space", "Expand / collapse process tree branch"),
-                ("p / c / m / r / n", "Sort by PID / CPU% / MEM% / RSS / Command"),
+                (
+                    "p / c / m / r / n",
+                    "Sort by PID / CPU% / MEM% / RSS / Command",
+                ),
                 ("s", "Reverse current sort direction"),
                 ("k", "Terminate selected process (SIGKILL)"),
             ],
@@ -608,7 +620,10 @@ fn build_help_modal_spec(mgr: &TerminalManager) -> HelpModalSpec<ClickAction> {
         ViewMode::Instances => HelpSection::new(
             "Sandbox Instances View",
             vec![
-                ("1 / 2 / 3 / a", "Switch right-pane tab (Details / Net / Logs)"),
+                (
+                    "1 / 2 / 3 / a",
+                    "Switch right-pane tab (Details / Net / Logs)",
+                ),
                 ("/", "Live regex filter & highlight instance logs"),
                 ("c", "Create new sandbox instance"),
                 ("u", "Blue-Green Rolling Update instance"),

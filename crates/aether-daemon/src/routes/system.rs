@@ -1,23 +1,26 @@
+use crate::auth::Caller;
+use crate::procfs::validate_allowed_service;
+use crate::state::{
+    ActionResponse, DaemonEvent, DaemonState, UsageSample, broadcast_event, read_state,
+};
+use crate::web::{
+    CancellationToken, IntoResponse, Json, KeepAlive, Query, Request, Response, Sse, State,
+    StatusCode, header,
+};
+use aether_common::system::System;
+use aether_common::{npm, system};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use webergency_stack_core::rt::task::{spawn, spawn_blocking};
-use webergency_stack_core::rt::sync::{broadcast, mpsc};
-use webergency_stack_core::rt::time::{interval, MissedTickBehavior};
-use webergency_stack_core::rt::select;
-use aether_common::system::System;
-use aether_common::{npm, system};
-use webergency_stack_core::codec::{ConfigValue, FromJson, ToJson};
 use webergency_stack_core::codec::json as json_engine;
+use webergency_stack_core::codec::{ConfigValue, FromJson, ToJson};
 use webergency_stack_core::json;
-use crate::web::{
-    header, IntoResponse, Json, Query, Request, Response, State, StatusCode,
-};
-use crate::auth::Caller;
-use crate::procfs::validate_allowed_service;
-use crate::state::{ActionResponse, DaemonEvent, DaemonState, UsageSample, broadcast_event, read_state};
+use webergency_stack_core::rt::select;
+use webergency_stack_core::rt::sync::{broadcast, mpsc};
+use webergency_stack_core::rt::task::{spawn, spawn_blocking};
+use webergency_stack_core::rt::time::{MissedTickBehavior, interval};
 
 #[derive(Debug, Clone, Default)]
 pub struct StateQuery {
@@ -32,12 +35,32 @@ pub struct StateQuery {
 impl FromJson for StateQuery {
     fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(StateQuery {
-            view_mode: val.get_flexible("viewMode").or_else(|| val.get_flexible("view_mode")).and_then(|v| v.as_str().map(|s| s.to_string())),
-            selected_instance: val.get_flexible("selectedInstance").or_else(|| val.get_flexible("selected_instance")).and_then(|v| v.as_str().map(|s| s.to_string())),
-            selected_pid: val.get_flexible("selectedPid").or_else(|| val.get_flexible("selected_pid")).and_then(|v| v.as_u64()).map(|n| n as u32),
-            selected_service: val.get_flexible("selectedService").or_else(|| val.get_flexible("selected_service")).and_then(|v| v.as_str().map(|s| s.to_string())),
-            log_lines_count: val.get_flexible("logLinesCount").or_else(|| val.get_flexible("log_lines_count")).and_then(|v| v.as_usize()),
-            tenant: val.get_flexible("tenant").or_else(|| val.get_flexible("tenantId")).or_else(|| val.get_flexible("tenant_id")).and_then(|v| v.as_str().map(|s| s.to_string())),
+            view_mode: val
+                .get_flexible("viewMode")
+                .or_else(|| val.get_flexible("view_mode"))
+                .and_then(|v| v.as_str().map(|s| s.to_string())),
+            selected_instance: val
+                .get_flexible("selectedInstance")
+                .or_else(|| val.get_flexible("selected_instance"))
+                .and_then(|v| v.as_str().map(|s| s.to_string())),
+            selected_pid: val
+                .get_flexible("selectedPid")
+                .or_else(|| val.get_flexible("selected_pid"))
+                .and_then(|v| v.as_u64())
+                .map(|n| n as u32),
+            selected_service: val
+                .get_flexible("selectedService")
+                .or_else(|| val.get_flexible("selected_service"))
+                .and_then(|v| v.as_str().map(|s| s.to_string())),
+            log_lines_count: val
+                .get_flexible("logLinesCount")
+                .or_else(|| val.get_flexible("log_lines_count"))
+                .and_then(|v| v.as_usize()),
+            tenant: val
+                .get_flexible("tenant")
+                .or_else(|| val.get_flexible("tenantId"))
+                .or_else(|| val.get_flexible("tenant_id"))
+                .and_then(|v| v.as_str().map(|s| s.to_string())),
         })
     }
 }
@@ -129,55 +152,78 @@ pub(crate) fn read_last_lines_filtered(
     Ok(lines)
 }
 
+#[cfg(test)]
+static TEST_SSE_KEEPALIVE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(15_000);
+
+#[cfg(test)]
+pub(crate) fn set_test_sse_keepalive_ms(ms: u64) {
+    TEST_SSE_KEEPALIVE_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn default_sse_keepalive() -> KeepAlive {
+    #[cfg(test)]
+    let dur =
+        Duration::from_millis(TEST_SSE_KEEPALIVE_MS.load(std::sync::atomic::Ordering::Relaxed));
+    #[cfg(not(test))]
+    let dur = Duration::from_secs(15);
+    KeepAlive::new().interval(dur)
+}
+
 pub(crate) async fn create_log_stream(
     log_path: std::path::PathBuf,
+    cancel_token: CancellationToken,
 ) -> Response {
-    create_log_stream_filtered(log_path, None).await
+    create_log_stream_filtered(log_path, None, cancel_token).await
 }
 
 pub(crate) async fn create_log_stream_filtered(
     log_path: std::path::PathBuf,
     replica: Option<usize>,
+    cancel_token: CancellationToken,
 ) -> Response {
     let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+    let cancel_for_task = cancel_token.clone();
 
     spawn(async move {
         let mut last_offset = 0u64;
         let mut current_file: Option<std::fs::File> = std::fs::File::open(&log_path).ok();
 
         if let Some(ref mut file) = current_file
-            && let Ok(metadata) = file.metadata() {
-                let file_len = metadata.len();
-                let seek_start = file_len.saturating_sub(16384);
-                let _ = file.seek(SeekFrom::Start(seek_start));
-                let mut buf = vec![0u8; (file_len - seek_start) as usize];
-                if file.read_exact(&mut buf).is_ok() {
-                    let content = String::from_utf8_lossy(&buf);
-                    for line in content.lines() {
-                        if let Some(r_idx) = replica
-                            && !matches_replica_filter(line, r_idx) {
-                                continue;
-                            }
-                        let data = json!({ "line": line }).to_string();
-                        if tx.send(format!("data: {}\n\n", data).into_bytes()).await.is_err() {
-                            return;
-                        }
+            && let Ok(metadata) = file.metadata()
+        {
+            let file_len = metadata.len();
+            let seek_start = file_len.saturating_sub(16384);
+            let _ = file.seek(SeekFrom::Start(seek_start));
+            let mut buf = vec![0u8; (file_len - seek_start) as usize];
+            if file.read_exact(&mut buf).is_ok() {
+                let content = String::from_utf8_lossy(&buf);
+                for line in content.lines() {
+                    if let Some(r_idx) = replica
+                        && !matches_replica_filter(line, r_idx)
+                    {
+                        continue;
+                    }
+                    let data = json!({ "line": line }).to_string();
+                    if tx
+                        .send(format!("data: {}\n\n", data).into_bytes())
+                        .await
+                        .is_err()
+                    {
+                        return;
                     }
                 }
-                last_offset = file_len;
             }
+            last_offset = file_len;
+        }
 
         let mut poll_interval = interval(Duration::from_millis(250));
         poll_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut keepalive_timer = interval(Duration::from_secs(15));
-        keepalive_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         loop {
             select! {
-                _ = keepalive_timer.tick() => {
-                    if tx.send(b": keepalive\n\n".to_vec()).await.is_err() {
-                        break;
-                    }
+                _ = cancel_for_task.cancelled() => {
+                    break;
                 },
                 _ = poll_interval.tick() => {
                     if current_file.is_none() {
@@ -222,7 +268,10 @@ pub(crate) async fn create_log_stream_filtered(
         }
     });
 
-    Response::sse(rx)
+    Sse::new(Response::sse(rx))
+        .keep_alive(default_sse_keepalive())
+        .with_cancel_token(cancel_token)
+        .into_response()
 }
 
 pub async fn handle_dashboard_index() -> Response {
@@ -233,13 +282,12 @@ pub async fn handle_dashboard_index() -> Response {
     let index = dist.join("index.html");
     if let Ok(raw) = spawn_blocking(move || std::fs::read_to_string(&index))
         .await
-        .unwrap_or(Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing")))
+        .unwrap_or(Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "missing",
+        )))
     {
-        return (
-            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            raw,
-        )
-            .into_response();
+        return ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], raw).into_response();
     }
     (
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
@@ -248,23 +296,17 @@ pub async fn handle_dashboard_index() -> Response {
         .into_response()
 }
 
-pub async fn handle_events_sse(
-    State(state): State<Arc<RwLock<DaemonState>>>,
-) -> Response {
+pub async fn handle_events_sse(State(state): State<Arc<RwLock<DaemonState>>>) -> Response {
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    {
-        let state_read = read_state(&state);
-        state_read
+    let (mut rx, cancel_token) = {
+        let guard = read_state(&state);
+        guard
             .last_client_active
             .store(now_secs, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    let mut rx = {
-        let guard = read_state(&state);
-        guard.event_tx.subscribe()
+        (guard.event_tx.subscribe(), guard.cancel_token.clone())
     };
 
     let init_event = DaemonEvent::Connected {
@@ -273,22 +315,22 @@ pub async fn handle_events_sse(
     };
 
     let (tx, rx_mpsc) = mpsc::channel::<Vec<u8>>(64);
+    let cancel_for_task = cancel_token.clone();
 
     spawn(async move {
         let init_json = json_engine::to_string(&init_event);
-        if tx.send(format!("data: {}\n\n", init_json).into_bytes()).await.is_err() {
+        if tx
+            .send(format!("data: {}\n\n", init_json).into_bytes())
+            .await
+            .is_err()
+        {
             return;
         }
 
-        let mut keepalive_timer = interval(Duration::from_secs(15));
-        keepalive_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
-
         loop {
             select! {
-                _ = keepalive_timer.tick() => {
-                    if tx.send(b": keepalive\n\n".to_vec()).await.is_err() {
-                        break;
-                    }
+                _ = cancel_for_task.cancelled() => {
+                    break;
                 },
                 msg = rx.recv() => {
                     match msg {
@@ -306,7 +348,10 @@ pub async fn handle_events_sse(
         }
     });
 
-    Response::sse(rx_mpsc)
+    Sse::new(Response::sse(rx_mpsc))
+        .keep_alive(default_sse_keepalive())
+        .with_cancel_token(cancel_token)
+        .into_response()
 }
 
 pub async fn handle_state(
@@ -332,17 +377,25 @@ pub async fn handle_state(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let (snapshot, mut selected_connections, instance_history, instance_network_history, found_log_path) = {
+    let (
+        snapshot,
+        mut selected_connections,
+        instance_history,
+        instance_network_history,
+        found_log_path,
+    ) = {
         let state_read = read_state(&state);
         state_read
             .last_client_active
             .store(now_secs, std::sync::atomic::Ordering::Relaxed);
-        state_read
-            .client_wants_services
-            .store(view_mode == "services", std::sync::atomic::Ordering::Relaxed);
-        state_read
-            .client_wants_processes
-            .store(view_mode == "processes", std::sync::atomic::Ordering::Relaxed);
+        state_read.client_wants_services.store(
+            view_mode == "services",
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        state_read.client_wants_processes.store(
+            view_mode == "processes",
+            std::sync::atomic::Ordering::Relaxed,
+        );
 
         let snapshot = state_read.cached_snapshot.clone();
         let instances_arc = state_read.instances.clone();
@@ -351,30 +404,32 @@ pub async fn handle_state(
         let mut instance_network_history: Vec<String> = Vec::new();
         let mut found_log_path: Option<String> = None;
 
-        if (view_mode == "instances" || view_mode == "pods") && !selected_instance.is_empty()
+        if (view_mode == "instances" || view_mode == "pods")
+            && !selected_instance.is_empty()
             && let Some(instance) = instances_arc.iter().find(|p| p.id == selected_instance)
-            && caller.can_access_tenant(&system::get_instance_tenant(&instance.id)) {
-                if instance.status == "RUNNING" {
-                    selected_connections = state_read
-                        .previous_connections
-                        .get(&instance.id)
-                        .cloned()
-                        .unwrap_or_default();
-                }
-
-                instance_history = state_read
-                    .instance_history
+            && caller.can_access_tenant(&system::get_instance_tenant(&instance.id))
+        {
+            if instance.status == "RUNNING" {
+                selected_connections = state_read
+                    .previous_connections
                     .get(&instance.id)
                     .cloned()
                     .unwrap_or_default();
-                instance_network_history = state_read
-                    .instance_network_history
-                    .get(&instance.id)
-                    .cloned()
-                    .unwrap_or_default();
-
-                found_log_path = Some(instance.log_path.clone());
             }
+
+            instance_history = state_read
+                .instance_history
+                .get(&instance.id)
+                .cloned()
+                .unwrap_or_default();
+            instance_network_history = state_read
+                .instance_network_history
+                .get(&instance.id)
+                .cloned()
+                .unwrap_or_default();
+
+            found_log_path = Some(instance.log_path.clone());
+        }
 
         (
             snapshot,
@@ -422,13 +477,11 @@ pub async fn handle_state(
     } else if view_mode == "services" && !selected_service.is_empty() {
         if !is_readonly {
             if let Ok(valid_svc) = validate_allowed_service(&selected_service) {
-                instance_log_lines =
-                    spawn_blocking(move || system::get_service_status(&valid_svc))
-                        .await
-                        .unwrap_or_default();
+                instance_log_lines = spawn_blocking(move || system::get_service_status(&valid_svc))
+                    .await
+                    .unwrap_or_default();
             } else {
-                instance_log_lines =
-                    vec!["Service is not in the Aether allowlist.".to_string()];
+                instance_log_lines = vec!["Service is not in the Aether allowlist.".to_string()];
             }
         }
     } else if selected_pid > 0 {
@@ -488,32 +541,17 @@ pub async fn handle_state(
             })
             .await
             .unwrap_or_default();
-            response.insert(
-                "processes".into(),
-                procs.to_json(),
-            );
+            response.insert("processes".into(), procs.to_json());
         }
     }
     if view_mode != "services" || !caller.is_global_scope() {
         response.insert("services".into(), ConfigValue::Array(vec![]));
     }
 
-    response.insert(
-        "selectedConnections".into(),
-        selected_connections.to_json(),
-    );
-    response.insert(
-        "instanceLogLines".into(),
-        instance_log_lines.to_json(),
-    );
-    response.insert(
-        "aetherLogLines".into(),
-        aether_log_lines.to_json(),
-    );
-    response.insert(
-        "instanceHistory".into(),
-        instance_history.to_json(),
-    );
+    response.insert("selectedConnections".into(), selected_connections.to_json());
+    response.insert("instanceLogLines".into(), instance_log_lines.to_json());
+    response.insert("aetherLogLines".into(), aether_log_lines.to_json());
+    response.insert("instanceHistory".into(), instance_history.to_json());
     response.insert(
         "instanceNetworkHistory".into(),
         instance_network_history.to_json(),
@@ -637,10 +675,7 @@ pub async fn handle_metrics(
         }));
     }
 
-    prom.push_str(&format!(
-        "aether_instances_total {}\n",
-        metrics_items.len()
-    ));
+    prom.push_str(&format!("aether_instances_total {}\n", metrics_items.len()));
 
     if wants_json {
         let mem = snapshot
@@ -657,7 +692,10 @@ pub async fn handle_metrics(
         .into_response()
     } else {
         (
-            [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+            [(
+                header::CONTENT_TYPE,
+                "text/plain; version=0.0.4; charset=utf-8",
+            )],
             prom,
         )
             .into_response()
@@ -762,17 +800,23 @@ impl FromJson for SaveConfigPayload {
     fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(SaveConfigPayload {
             runtime: val.get_or_default("runtime"),
-            api_bind: val.get_flexible("apiBind").or_else(|| val.get_flexible("api_bind")).and_then(|v| v.as_str().map(|s| s.to_string())).unwrap_or_default(),
-            instances_path: val.get_flexible("instancesPath").or_else(|| val.get_flexible("instances_path")).and_then(|v| v.as_str().map(|s| s.to_string())).unwrap_or_default(),
+            api_bind: val
+                .get_flexible("apiBind")
+                .or_else(|| val.get_flexible("api_bind"))
+                .and_then(|v| v.as_str().map(|s| s.to_string()))
+                .unwrap_or_default(),
+            instances_path: val
+                .get_flexible("instancesPath")
+                .or_else(|| val.get_flexible("instances_path"))
+                .and_then(|v| v.as_str().map(|s| s.to_string()))
+                .unwrap_or_default(),
             cpu_limit: val.get_as_opt("cpuLimit")?,
             memory_limit: val.get_as_opt("memoryLimit")?,
         })
     }
 }
 
-pub async fn handle_save_config(
-    Json(payload): Json<SaveConfigPayload>,
-) -> Json<ActionResponse> {
+pub async fn handle_save_config(Json(payload): Json<SaveConfigPayload>) -> Json<ActionResponse> {
     let success = spawn_blocking(move || {
         let mut config = system::load_daemon_config();
         config.runtime = payload.runtime;
@@ -1006,7 +1050,10 @@ pub async fn handle_save_organization(
             .strip_prefix('@')
             .unwrap_or(payload.scope.trim())
             .to_string();
-        config.npm.organizations.insert(scope_clean, payload.registry);
+        config
+            .npm
+            .organizations
+            .insert(scope_clean, payload.registry);
         system::save_daemon_config(&config)
     })
     .await
@@ -1079,8 +1126,12 @@ impl ToJson for NpmViewResponse {
     fn to_json(&self) -> ConfigValue {
         let mut map = std::collections::BTreeMap::new();
         map.insert("success".to_string(), self.success.to_json());
-        if let Some(ref v) = self.error { map.insert("error".to_string(), v.to_json()); }
-        if let Some(ref v) = self.data { map.insert("data".to_string(), v.clone()); }
+        if let Some(ref v) = self.error {
+            map.insert("error".to_string(), v.to_json());
+        }
+        if let Some(ref v) = self.data {
+            map.insert("data".to_string(), v.clone());
+        }
         ConfigValue::Object(map)
     }
 }
@@ -1253,27 +1304,22 @@ async fn execute_allowed_service_action(
     }
 }
 
-pub async fn handle_service_start(
-    Json(payload): Json<ServiceActionPayload>,
-) -> Response {
+pub async fn handle_service_start(Json(payload): Json<ServiceActionPayload>) -> Response {
     execute_allowed_service_action("start", "SERVICE_START", &payload.name).await
 }
 
-pub async fn handle_service_stop(
-    Json(payload): Json<ServiceActionPayload>,
-) -> Response {
+pub async fn handle_service_stop(Json(payload): Json<ServiceActionPayload>) -> Response {
     execute_allowed_service_action("stop", "SERVICE_STOP", &payload.name).await
 }
 
-pub async fn handle_service_restart(
-    Json(payload): Json<ServiceActionPayload>,
-) -> Response {
+pub async fn handle_service_restart(Json(payload): Json<ServiceActionPayload>) -> Response {
     execute_allowed_service_action("restart", "SERVICE_RESTART", &payload.name).await
 }
 
-pub async fn handle_daemon_logs_stream() -> Response {
+pub async fn handle_daemon_logs_stream(State(state): State<Arc<RwLock<DaemonState>>>) -> Response {
+    let cancel_token = read_state(&state).cancel_token.clone();
     let log_path = std::path::PathBuf::from("/var/log/aether/daemon.log");
-    create_log_stream(log_path).await
+    create_log_stream(log_path, cancel_token).await
 }
 
 pub struct AuditQuery {
@@ -1309,7 +1355,9 @@ pub async fn handle_system_prune(
         .await
         .unwrap_or_else(|e| {
             let mut err_res = system::PruneResult::default();
-            err_res.errors.push(format!("Join error during prune: {}", e));
+            err_res
+                .errors
+                .push(format!("Join error during prune: {}", e));
             err_res
         });
 

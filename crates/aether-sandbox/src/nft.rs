@@ -1,7 +1,7 @@
+use aether_common::system;
 use std::collections::HashSet;
 use std::io::Write;
 use std::process::{Command, Stdio};
-use aether_common::system;
 
 #[derive(Debug, Clone)]
 pub struct BoundedIpCache {
@@ -52,10 +52,11 @@ impl BoundedIpCache {
         }
         let mut evicted = None;
         if self.order.len() >= self.capacity
-            && let Some(oldest) = self.order.pop_front() {
-                self.entries.remove(&oldest);
-                evicted = Some(oldest);
-            }
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+            evicted = Some(oldest);
+        }
         self.entries.insert(ip.clone());
         self.order.push_back(ip);
         (true, evicted)
@@ -67,7 +68,8 @@ impl BoundedIpCache {
         F: FnMut(&str) -> bool,
     {
         let pinned = &self.pinned;
-        self.entries.retain(|entry| pinned.contains(entry) || keep(entry));
+        self.entries
+            .retain(|entry| pinned.contains(entry) || keep(entry));
         self.order.retain(|entry| self.entries.contains(entry));
     }
 
@@ -149,14 +151,28 @@ mod tests {
         let script = build_nft_set_batch(
             "pod_atomic",
             &["1.1.1.1".to_string(), "2001:db8::1".to_string()],
-            &[("10.0.0.0/8".to_string(), vec![system::PortRange::Single(443)])],
+            &[(
+                "10.0.0.0/8".to_string(),
+                vec![system::PortRange::Single(443)],
+            )],
             &["8.8.8.8".to_string(), "[2001:db8::2]:8443".to_string()],
         );
-        assert!(script.contains("delete element inet aether_pod_pod_atomic allowed_ips { 8.8.8.8 }"));
-        assert!(script.contains("delete element inet aether_pod_pod_atomic allowed_ports_v6 { 2001:db8::2 . 8443 }"));
+        assert!(
+            script.contains("delete element inet aether_pod_pod_atomic allowed_ips { 8.8.8.8 }")
+        );
+        assert!(script.contains(
+            "delete element inet aether_pod_pod_atomic allowed_ports_v6 { 2001:db8::2 . 8443 }"
+        ));
         assert!(script.contains("add element inet aether_pod_pod_atomic allowed_ips { 1.1.1.1 }"));
-        assert!(script.contains("add element inet aether_pod_pod_atomic allowed_ips_v6 { 2001:db8::1 }"));
-        assert!(script.contains("add element inet aether_pod_pod_atomic allowed_ports { 10.0.0.0/8 . 443 }"));
+        assert!(
+            script
+                .contains("add element inet aether_pod_pod_atomic allowed_ips_v6 { 2001:db8::1 }")
+        );
+        assert!(
+            script.contains(
+                "add element inet aether_pod_pod_atomic allowed_ports { 10.0.0.0/8 . 443 }"
+            )
+        );
 
         apply_nft_set_updates(
             "pod_atomic",

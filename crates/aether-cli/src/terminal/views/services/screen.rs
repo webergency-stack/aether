@@ -1,12 +1,15 @@
-use aether_common::system::utils::format_duration_from_timestamp;
 use crate::terminal::table::{self, SortDirection};
 use crate::terminal::{ClickAction, ServiceSort, TerminalManager};
+use aether_common::system::utils::format_duration_from_timestamp;
 use webergency_stack_core::cli::tui::{
     DataTableRow, DataTableSpec, InteractiveHeader, PaginatorStyle, UiNode, format_uptime,
     update_scroll_offset,
 };
 
-pub fn build_left_header(mgr: &TerminalManager, left_width: usize) -> InteractiveHeader<ClickAction> {
+pub fn build_left_header(
+    mgr: &TerminalManager,
+    left_width: usize,
+) -> InteractiveHeader<ClickAction> {
     let cols = table::services_columns();
     let layout = table::compute_layout(&cols, left_width.saturating_sub(1));
 

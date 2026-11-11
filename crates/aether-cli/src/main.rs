@@ -7,11 +7,11 @@ use webergency_stack_core::cli::{
 };
 use webergency_stack_core::codec::{ConfigValue, ToJson, json as json_codec, yaml as yaml_codec};
 
-mod types;
+mod capabilities;
 mod client;
 mod editor;
-mod capabilities;
 mod terminal;
+mod types;
 
 use terminal::TerminalManager;
 
@@ -599,20 +599,21 @@ fn handle_subcommands(args: &[String]) -> bool {
             match action {
                 "create" => {
                     if args.len() < 6 {
-                        eprintln!("Usage: aether user create <name> <role> <password> [--tenant <t>] [--permissions <p1,p2>] [--token <token>]");
+                        eprintln!(
+                            "Usage: aether user create <name> <role> <password> [--tenant <t>] [--permissions <p1,p2>] [--token <token>]"
+                        );
                         std::process::exit(1);
                     }
-                    let parsed = CliArgs::parse_from_index(args, 6, &["json", "yaml", "q", "quiet"]);
+                    let parsed =
+                        CliArgs::parse_from_index(args, 6, &["json", "yaml", "q", "quiet"]);
                     let custom_token = parsed.flag_or("token", "t").map(|s| s.to_string());
                     let tenant_id = parsed.flag("tenant");
-                    let permissions = parsed
-                        .flag_or("permissions", "perms")
-                        .map(|p| {
-                            p.split(',')
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                                .collect::<Vec<_>>()
-                        });
+                    let permissions = parsed.flag_or("permissions", "perms").map(|p| {
+                        p.split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                    });
                     let client = client::DaemonClient::with_token(custom_token);
                     match client.create_user_scoped(
                         &args[3],
@@ -632,7 +633,8 @@ fn handle_subcommands(args: &[String]) -> bool {
                     }
                 }
                 "list" | "ls" => {
-                    let parsed = CliArgs::parse_from_index(args, 3, &["json", "yaml", "q", "quiet"]);
+                    let parsed =
+                        CliArgs::parse_from_index(args, 3, &["json", "yaml", "q", "quiet"]);
                     let fmt = parsed.output_format();
                     let custom_token = parsed.flag_or("token", "t").map(|s| s.to_string());
                     let tenant_id = parsed.flag("tenant");
@@ -695,7 +697,8 @@ fn handle_subcommands(args: &[String]) -> bool {
                         eprintln!("Usage: aether user remove <name> [--token <token>]");
                         std::process::exit(1);
                     }
-                    let parsed = CliArgs::parse_from_index(args, 4, &["json", "yaml", "q", "quiet"]);
+                    let parsed =
+                        CliArgs::parse_from_index(args, 4, &["json", "yaml", "q", "quiet"]);
                     let custom_token = parsed.flag_or("token", "t").map(|s| s.to_string());
                     let client = client::DaemonClient::with_token(custom_token);
                     match client.remove_user(&args[3]) {
@@ -728,30 +731,26 @@ fn handle_subcommands(args: &[String]) -> bool {
             match action {
                 "create" => {
                     if args.len() < 4 {
-                        eprintln!("Usage: aether apikey create <name> [--role <role>] [--tenant <t>] [--permissions <p1,p2>] [--token <token>]");
+                        eprintln!(
+                            "Usage: aether apikey create <name> [--role <role>] [--tenant <t>] [--permissions <p1,p2>] [--token <token>]"
+                        );
                         std::process::exit(1);
                     }
                     let name = &args[3];
-                    let parsed = CliArgs::parse_from_index(args, 4, &["json", "yaml", "q", "quiet"]);
+                    let parsed =
+                        CliArgs::parse_from_index(args, 4, &["json", "yaml", "q", "quiet"]);
                     let fmt = parsed.output_format();
                     let role = parsed.flag("role");
                     let tenant_id = parsed.flag("tenant");
-                    let permissions = parsed
-                        .flag_or("permissions", "perms")
-                        .map(|p| {
-                            p.split(',')
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                                .collect::<Vec<_>>()
-                        });
+                    let permissions = parsed.flag_or("permissions", "perms").map(|p| {
+                        p.split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                    });
                     let custom_token = parsed.flag_or("token", "t").map(|s| s.to_string());
                     let client = client::DaemonClient::with_token(custom_token);
-                    match client.create_api_key(
-                        name,
-                        role,
-                        tenant_id,
-                        permissions,
-                    ) {
+                    match client.create_api_key(name, role, tenant_id, permissions) {
                         Ok(res) => {
                             match fmt {
                                 OutputFormat::Json | OutputFormat::Yaml => {
@@ -783,7 +782,8 @@ fn handle_subcommands(args: &[String]) -> bool {
                     }
                 }
                 "list" | "ls" => {
-                    let parsed = CliArgs::parse_from_index(args, 3, &["json", "yaml", "q", "quiet"]);
+                    let parsed =
+                        CliArgs::parse_from_index(args, 3, &["json", "yaml", "q", "quiet"]);
                     let fmt = parsed.output_format();
                     let custom_token = parsed.flag_or("token", "t").map(|s| s.to_string());
                     let tenant_id = parsed.flag("tenant");
@@ -849,7 +849,8 @@ fn handle_subcommands(args: &[String]) -> bool {
                         eprintln!("Usage: aether apikey revoke <id_or_name> [--token <token>]");
                         std::process::exit(1);
                     }
-                    let parsed = CliArgs::parse_from_index(args, 4, &["json", "yaml", "q", "quiet"]);
+                    let parsed =
+                        CliArgs::parse_from_index(args, 4, &["json", "yaml", "q", "quiet"]);
                     let custom_token = parsed.flag_or("token", "t").map(|s| s.to_string());
                     let client = client::DaemonClient::with_token(custom_token);
                     match client.revoke_api_key(&args[3]) {
@@ -923,11 +924,17 @@ fn handle_subcommands(args: &[String]) -> bool {
                 std::process::exit(0);
             }
             if args.len() < 3 {
-                eprintln!("Usage: aether logs <id_or_name> [-f|--follow] [-r|--replica <N>] [-n <lines>] [-g|--grep <REGEX>] [--no-color] [--token <token>]\nRun 'aether help logs' for more details.");
+                eprintln!(
+                    "Usage: aether logs <id_or_name> [-f|--follow] [-r|--replica <N>] [-n <lines>] [-g|--grep <REGEX>] [--no-color] [--token <token>]\nRun 'aether help logs' for more details."
+                );
                 std::process::exit(1);
             }
             let inst_id = top_parsed.positional(0).unwrap_or(args[2].as_str());
-            let parsed = CliArgs::parse_from_index(args, 3, &["f", "follow", "no-color", "json", "yaml", "q", "quiet"]);
+            let parsed = CliArgs::parse_from_index(
+                args,
+                3,
+                &["f", "follow", "no-color", "json", "yaml", "q", "quiet"],
+            );
             let fmt = if parsed.output_format() != OutputFormat::Table {
                 parsed.output_format()
             } else {
@@ -971,7 +978,8 @@ fn handle_subcommands(args: &[String]) -> bool {
             } else {
                 match client.fetch_instance_logs(inst_id, lines, replica) {
                     Ok(log_lines) => {
-                        let filtered = filter_log_lines_by_regex(log_lines, grep_pattern.as_deref());
+                        let filtered =
+                            filter_log_lines_by_regex(log_lines, grep_pattern.as_deref());
                         match fmt {
                             OutputFormat::Json | OutputFormat::Yaml => {
                                 let arr: Vec<ConfigValue> =
@@ -987,7 +995,9 @@ fn handle_subcommands(args: &[String]) -> bool {
                                 for line in filtered {
                                     println!(
                                         "{}",
-                                        aether_common::system::utils::format_log_line(&line, use_color)
+                                        aether_common::system::utils::format_log_line(
+                                            &line, use_color
+                                        )
                                     );
                                 }
                             }
@@ -1007,14 +1017,18 @@ fn handle_subcommands(args: &[String]) -> bool {
                 std::process::exit(0);
             }
             if args.len() < 3 {
-                eprintln!("Usage: aether egress <id_or_name> [options]\nRun 'aether help egress' for more details.");
+                eprintln!(
+                    "Usage: aether egress <id_or_name> [options]\nRun 'aether help egress' for more details."
+                );
                 std::process::exit(1);
             }
             let inst_id = &args[2];
             let parsed = CliArgs::parse_from_index(
                 args,
                 3,
-                &["f", "follow", "blocked", "allowed", "dns", "ip", "raw", "no-color"],
+                &[
+                    "f", "follow", "blocked", "allowed", "dns", "ip", "raw", "no-color",
+                ],
             );
             let follow = parsed.has_flag_or("follow", "f");
             let lines = parsed
@@ -1056,7 +1070,12 @@ fn handle_subcommands(args: &[String]) -> bool {
                                 if raw {
                                     println!("{}", line);
                                 } else {
-                                    println!("{}", aether_common::system::utils::format_egress_line(&line, use_color));
+                                    println!(
+                                        "{}",
+                                        aether_common::system::utils::format_egress_line(
+                                            &line, use_color
+                                        )
+                                    );
                                 }
                             }
                         }
@@ -1075,7 +1094,9 @@ fn handle_subcommands(args: &[String]) -> bool {
                 std::process::exit(0);
             }
             if args.len() < 3 {
-                eprintln!("Usage: aether start <instance_id> [--token <token>]\nRun 'aether help start' for more details.");
+                eprintln!(
+                    "Usage: aether start <instance_id> [--token <token>]\nRun 'aether help start' for more details."
+                );
                 std::process::exit(1);
             }
             let inst_id = &args[2];
@@ -1085,11 +1106,17 @@ fn handle_subcommands(args: &[String]) -> bool {
             println!("Starting instance '{}'...", inst_id);
             match client.start_instance_by_id(inst_id) {
                 Ok(()) => {
-                    println!("\x1b[32mSuccessfully started instance '{}'!\x1b[0m", inst_id);
+                    println!(
+                        "\x1b[32mSuccessfully started instance '{}'!\x1b[0m",
+                        inst_id
+                    );
                     std::process::exit(0);
                 }
                 Err(e) => {
-                    eprintln!("\x1b[31mFailed to start instance '{}': {}\x1b[0m", inst_id, e);
+                    eprintln!(
+                        "\x1b[31mFailed to start instance '{}': {}\x1b[0m",
+                        inst_id, e
+                    );
                     std::process::exit(1);
                 }
             }
@@ -1100,7 +1127,9 @@ fn handle_subcommands(args: &[String]) -> bool {
                 std::process::exit(0);
             }
             if args.len() < 3 {
-                eprintln!("Usage: aether stop <instance_id> [--token <token>]\nRun 'aether help stop' for more details.");
+                eprintln!(
+                    "Usage: aether stop <instance_id> [--token <token>]\nRun 'aether help stop' for more details."
+                );
                 std::process::exit(1);
             }
             let inst_id = &args[2];
@@ -1110,11 +1139,17 @@ fn handle_subcommands(args: &[String]) -> bool {
             println!("Stopping instance '{}'...", inst_id);
             match client.stop_instance_by_id(inst_id) {
                 Ok(()) => {
-                    println!("\x1b[32mSuccessfully stopped instance '{}'!\x1b[0m", inst_id);
+                    println!(
+                        "\x1b[32mSuccessfully stopped instance '{}'!\x1b[0m",
+                        inst_id
+                    );
                     std::process::exit(0);
                 }
                 Err(e) => {
-                    eprintln!("\x1b[31mFailed to stop instance '{}': {}\x1b[0m", inst_id, e);
+                    eprintln!(
+                        "\x1b[31mFailed to stop instance '{}': {}\x1b[0m",
+                        inst_id, e
+                    );
                     std::process::exit(1);
                 }
             }
@@ -1125,11 +1160,14 @@ fn handle_subcommands(args: &[String]) -> bool {
                 std::process::exit(0);
             }
             if args.len() < 3 {
-                eprintln!("Usage: aether restart <instance_id> [--hard | --blue-green] [--token <token>]\nRun 'aether help restart' for more details.");
+                eprintln!(
+                    "Usage: aether restart <instance_id> [--hard | --blue-green] [--token <token>]\nRun 'aether help restart' for more details."
+                );
                 std::process::exit(1);
             }
             let inst_id = &args[2];
-            let parsed = CliArgs::parse_from_index(args, 3, &["hard", "f", "force", "blue-green", "bg"]);
+            let parsed =
+                CliArgs::parse_from_index(args, 3, &["hard", "f", "force", "blue-green", "bg"]);
             let custom_token = parsed.flag_or("token", "t").map(|s| s.to_string());
             let mode = if parsed.has_flag_or("blue-green", "bg") {
                 Some("blue-green")
@@ -1149,11 +1187,17 @@ fn handle_subcommands(args: &[String]) -> bool {
                 println!("  \x1b[36m-->\x1b[0m {}", msg);
             }) {
                 Ok(()) => {
-                    println!("\x1b[32m✔ Successfully restarted instance '{}'!\x1b[0m", inst_id);
+                    println!(
+                        "\x1b[32m✔ Successfully restarted instance '{}'!\x1b[0m",
+                        inst_id
+                    );
                     std::process::exit(0);
                 }
                 Err(e) => {
-                    eprintln!("\x1b[31mFailed to restart instance '{}': {}\x1b[0m", inst_id, e);
+                    eprintln!(
+                        "\x1b[31mFailed to restart instance '{}': {}\x1b[0m",
+                        inst_id, e
+                    );
                     std::process::exit(1);
                 }
             }
@@ -1164,7 +1208,9 @@ fn handle_subcommands(args: &[String]) -> bool {
                 std::process::exit(0);
             }
             if args.len() < 3 {
-                eprintln!("Usage: aether enable <instance_id> [--token <token>]\nRun 'aether help enable' for more details.");
+                eprintln!(
+                    "Usage: aether enable <instance_id> [--token <token>]\nRun 'aether help enable' for more details."
+                );
                 std::process::exit(1);
             }
             let inst_id = &args[2];
@@ -1174,11 +1220,17 @@ fn handle_subcommands(args: &[String]) -> bool {
             println!("Enabling auto-restart for instance '{}'...", inst_id);
             match client.enable_instance(inst_id) {
                 Ok(()) => {
-                    println!("\x1b[32mSuccessfully enabled instance '{}' (will auto-start on daemon boot)!\x1b[0m", inst_id);
+                    println!(
+                        "\x1b[32mSuccessfully enabled instance '{}' (will auto-start on daemon boot)!\x1b[0m",
+                        inst_id
+                    );
                     std::process::exit(0);
                 }
                 Err(e) => {
-                    eprintln!("\x1b[31mFailed to enable instance '{}': {}\x1b[0m", inst_id, e);
+                    eprintln!(
+                        "\x1b[31mFailed to enable instance '{}': {}\x1b[0m",
+                        inst_id, e
+                    );
                     std::process::exit(1);
                 }
             }
@@ -1189,7 +1241,9 @@ fn handle_subcommands(args: &[String]) -> bool {
                 std::process::exit(0);
             }
             if args.len() < 3 {
-                eprintln!("Usage: aether disable <instance_id> [--token <token>]\nRun 'aether help disable' for more details.");
+                eprintln!(
+                    "Usage: aether disable <instance_id> [--token <token>]\nRun 'aether help disable' for more details."
+                );
                 std::process::exit(1);
             }
             let inst_id = &args[2];
@@ -1199,31 +1253,35 @@ fn handle_subcommands(args: &[String]) -> bool {
             println!("Disabling auto-restart for instance '{}'...", inst_id);
             match client.disable_instance(inst_id) {
                 Ok(()) => {
-                    println!("\x1b[32mSuccessfully disabled instance '{}' (will not auto-start on daemon boot)!\x1b[0m", inst_id);
+                    println!(
+                        "\x1b[32mSuccessfully disabled instance '{}' (will not auto-start on daemon boot)!\x1b[0m",
+                        inst_id
+                    );
                     std::process::exit(0);
                 }
                 Err(e) => {
-                    eprintln!("\x1b[31mFailed to disable instance '{}': {}\x1b[0m", inst_id, e);
+                    eprintln!(
+                        "\x1b[31mFailed to disable instance '{}': {}\x1b[0m",
+                        inst_id, e
+                    );
                     std::process::exit(1);
                 }
             }
         }
         "backups" => {
-            if args.iter().any( |a| a == "--help" || a == "-h" )
-            {
-                print_subcommand_help( "backups" );
-                std::process::exit( 0 );
+            if args.iter().any(|a| a == "--help" || a == "-h") {
+                print_subcommand_help("backups");
+                std::process::exit(0);
             }
-            run_list_backups_cli( args );
+            run_list_backups_cli(args);
         }
         "backup" => {
             if args.iter().any(|a| a == "--help" || a == "-h") {
                 print_subcommand_help("backup");
                 std::process::exit(0);
             }
-            if args.iter().any( |a| a == "--list" || a == "-l" )
-            {
-                run_list_backups_cli( args );
+            if args.iter().any(|a| a == "--list" || a == "-l") {
+                run_list_backups_cli(args);
             }
             if let Some(pos) = args.iter().position(|a| a == "--verify" || a == "verify") {
                 let archive = args.get(pos + 1).unwrap_or_else(|| {
@@ -1249,10 +1307,7 @@ fn handle_subcommands(args: &[String]) -> bool {
                 }
             }
             if let Some(pos) = args.iter().position(|a| a == "--prune" || a == "prune") {
-                let keep: usize = args
-                    .get(pos + 1)
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(5);
+                let keep: usize = args.get(pos + 1).and_then(|s| s.parse().ok()).unwrap_or(5);
                 let system_mode = webergency_stack_core::sys::paths::is_root_user();
                 let paths = webergency_stack_core::sys::paths::AppPaths::for_app_with_mode(
                     "aether",
@@ -1277,7 +1332,9 @@ fn handle_subcommands(args: &[String]) -> bool {
                 }
             }
             if args.len() < 3 {
-                eprintln!("Usage: aether backup <instance_id> [--passphrase <password>] [--token <token>]\n       aether backup --list [--token <token>]\n       aether backup --verify <archive_path>\n       aether backup --prune <keep_count>\nRun 'aether help backup' for more details.");
+                eprintln!(
+                    "Usage: aether backup <instance_id> [--passphrase <password>] [--token <token>]\n       aether backup --list [--token <token>]\n       aether backup --verify <archive_path>\n       aether backup --prune <keep_count>\nRun 'aether help backup' for more details."
+                );
                 std::process::exit(1);
             }
             let inst_id = &args[2];
@@ -1306,7 +1363,9 @@ fn handle_subcommands(args: &[String]) -> bool {
                         OutputFormat::Table => {
                             println!("Backup created successfully: {}", path);
                             if secrets_omitted {
-                                println!("Secrets were omitted. Re-run with --passphrase to include environment variables in a portable archive.");
+                                println!(
+                                    "Secrets were omitted. Re-run with --passphrase to include environment variables in a portable archive."
+                                );
                             }
                         }
                     }
@@ -1324,7 +1383,9 @@ fn handle_subcommands(args: &[String]) -> bool {
                 std::process::exit(0);
             }
             if args.len() < 3 {
-                eprintln!("Usage: aether restore <backup_path> [--passphrase <password>] [--token <token>]\nRun 'aether help restore' for more details.");
+                eprintln!(
+                    "Usage: aether restore <backup_path> [--passphrase <password>] [--token <token>]\nRun 'aether help restore' for more details."
+                );
                 std::process::exit(1);
             }
             let backup_path = &args[2];
@@ -1348,7 +1409,9 @@ fn handle_subcommands(args: &[String]) -> bool {
             let parsed = CliArgs::parse_from_index(
                 args,
                 2,
-                &["dry-run", "all", "images", "certs", "y", "yes", "json", "yaml", "q", "quiet"],
+                &[
+                    "dry-run", "all", "images", "certs", "y", "yes", "json", "yaml", "q", "quiet",
+                ],
             );
             let fmt = parsed.output_format();
             if parsed.is_help() {
@@ -1376,7 +1439,9 @@ fn handle_subcommands(args: &[String]) -> bool {
             let assume_yes = parsed.has_flag_or("yes", "y");
 
             if !opts.dry_run && !assume_yes {
-                println!("WARNING: This will permanently delete orphaned instances, storage, Nginx configs, and certificates.");
+                println!(
+                    "WARNING: This will permanently delete orphaned instances, storage, Nginx configs, and certificates."
+                );
                 if !prompt_confirm("Proceed?", false).unwrap_or(false) {
                     println!("Aborted.");
                     std::process::exit(0);
@@ -1446,7 +1511,9 @@ fn handle_subcommands(args: &[String]) -> bool {
             }
 
             if positional.is_empty() {
-                eprintln!("Usage: aether update <instance_id> [new_version] [--env KEY=VAL] [-y|--yes] [--token <token>]\nRun 'aether help update' for more details.");
+                eprintln!(
+                    "Usage: aether update <instance_id> [new_version] [--env KEY=VAL] [-y|--yes] [--token <token>]\nRun 'aether help update' for more details."
+                );
                 std::process::exit(1);
             }
 
@@ -1459,7 +1526,10 @@ fn handle_subcommands(args: &[String]) -> bool {
 
             let client = client::DaemonClient::with_token(custom_token);
 
-            let new_version = if raw_version == "latest" || raw_version.trim().is_empty() || raw_version == "vlatest" {
+            let new_version = if raw_version == "latest"
+                || raw_version.trim().is_empty()
+                || raw_version == "vlatest"
+            {
                 print!("Resolving 'latest' version for instance '{}'... ", inst_id);
                 std::io::Write::flush(&mut std::io::stdout()).ok();
                 match client.resolve_version(inst_id, raw_version) {
@@ -1474,10 +1544,16 @@ fn handle_subcommands(args: &[String]) -> bool {
                     }
                 }
             } else {
-                raw_version.strip_prefix('v').unwrap_or(raw_version).to_string()
+                raw_version
+                    .strip_prefix('v')
+                    .unwrap_or(raw_version)
+                    .to_string()
             };
 
-            println!("Fetching migration preview for '{}' (target v{})...", inst_id, new_version);
+            println!(
+                "Fetching migration preview for '{}' (target v{})...",
+                inst_id, new_version
+            );
             let preview = match client.get_migration_preview(inst_id, &new_version) {
                 Ok(p) => p,
                 Err(e) => {
@@ -1491,23 +1567,34 @@ fn handle_subcommands(args: &[String]) -> bool {
                 let mut missing = Vec::new();
                 for diff in &preview.variable_diffs {
                     if diff.change_type == aether_common::system::VariableChangeType::New
-                        && !explicit_vars.contains_key(&diff.key) {
-                            if let Some(ref def) = diff.default_value {
-                                if def.is_empty() && diff.is_required {
-                                    missing.push(diff.key.clone());
-                                }
-                            } else if diff.is_required {
+                        && !explicit_vars.contains_key(&diff.key)
+                    {
+                        if let Some(ref def) = diff.default_value {
+                            if def.is_empty() && diff.is_required {
                                 missing.push(diff.key.clone());
                             }
+                        } else if diff.is_required {
+                            missing.push(diff.key.clone());
                         }
+                    }
                 }
                 if !missing.is_empty() {
                     missing.sort();
-                    eprintln!("\nError: Cannot perform non-interactive update. Missing required variables without defaults: [{}].", missing.join(", "));
+                    eprintln!(
+                        "\nError: Cannot perform non-interactive update. Missing required variables without defaults: [{}].",
+                        missing.join(", ")
+                    );
                     eprintln!("Supply them using --env KEY=VALUE or run interactively without -y.");
                     std::process::exit(1);
                 }
-                (Some(explicit_vars), if preview.port_diff.auto_migrated { Some(preview.port_diff.auto_migrated_ports.clone()) } else { None })
+                (
+                    Some(explicit_vars),
+                    if preview.port_diff.auto_migrated {
+                        Some(preview.port_diff.auto_migrated_ports.clone())
+                    } else {
+                        None
+                    },
+                )
             } else {
                 // Interactive sequential prompt
                 run_interactive_cli_merge(&preview, &explicit_vars)
@@ -1521,10 +1608,13 @@ fn handle_subcommands(args: &[String]) -> bool {
                 port_override,
                 |msg| {
                     println!("  \x1b[36m-->\x1b[0m {}", msg);
-                }
+                },
             ) {
                 Ok(()) => {
-                    println!("\n\x1b[32mSuccessfully updated instance '{}' to version {} (Zero Downtime)!\x1b[0m", inst_id, new_version);
+                    println!(
+                        "\n\x1b[32mSuccessfully updated instance '{}' to version {} (Zero Downtime)!\x1b[0m",
+                        inst_id, new_version
+                    );
                     std::process::exit(0);
                 }
                 Err(e) => {
@@ -1554,7 +1644,9 @@ fn handle_subcommands(args: &[String]) -> bool {
                 std::process::exit(0);
             }
             if args.len() < 4 {
-                eprintln!("Usage: aether scale <id_or_name> <count> [--mode process|pod] [--token <token>]\nRun 'aether help scale' for more details.");
+                eprintln!(
+                    "Usage: aether scale <id_or_name> <count> [--mode process|pod] [--token <token>]\nRun 'aether help scale' for more details."
+                );
                 std::process::exit(1);
             }
             let inst_id = &args[2];
@@ -1569,13 +1661,22 @@ fn handle_subcommands(args: &[String]) -> bool {
             let mode = parsed.flag_or("mode", "m").map(|s| s.to_string());
             let custom_token = parsed.flag_or("token", "t").map(|s| s.to_string());
             let client = client::DaemonClient::with_token(custom_token);
-            let mode_str = mode.as_deref().map(|m| format!(" (mode: {})", m)).unwrap_or_default();
-            println!("Scaling instance '{}' to {} replicas{}...", inst_id, count, mode_str);
+            let mode_str = mode
+                .as_deref()
+                .map(|m| format!(" (mode: {})", m))
+                .unwrap_or_default();
+            println!(
+                "Scaling instance '{}' to {} replicas{}...",
+                inst_id, count, mode_str
+            );
             match client.scale_instance_with_progress(inst_id, count, mode.as_deref(), |msg| {
                 println!("  \x1b[36m-->\x1b[0m {}", msg);
             }) {
                 Ok(()) => {
-                    println!("\x1b[32m✔ Instance '{}' scaled to {} replicas successfully.\x1b[0m", inst_id, count);
+                    println!(
+                        "\x1b[32m✔ Instance '{}' scaled to {} replicas successfully.\x1b[0m",
+                        inst_id, count
+                    );
                     std::process::exit(0);
                 }
                 Err(e) => {
@@ -1590,7 +1691,9 @@ fn handle_subcommands(args: &[String]) -> bool {
                 std::process::exit(0);
             }
             if args.len() < 3 {
-                eprintln!("Usage: aether allow <id_or_name> [entries...] [--remove] [--restart] [--token <token>]\nRun 'aether help allow' for more details.");
+                eprintln!(
+                    "Usage: aether allow <id_or_name> [entries...] [--remove] [--restart] [--token <token>]\nRun 'aether help allow' for more details."
+                );
                 std::process::exit(1);
             }
 
@@ -1628,15 +1731,25 @@ fn handle_subcommands(args: &[String]) -> bool {
                     eprintln!("Error: specify at least one domain or IP to remove.");
                     std::process::exit(1);
                 }
-                println!("Removing {} entries from allowlist for instance '{}'...", entries.len(), inst_id);
+                println!(
+                    "Removing {} entries from allowlist for instance '{}'...",
+                    entries.len(),
+                    inst_id
+                );
                 match client.update_instance_allowlist(inst_id, None, Some(entries.clone())) {
                     Ok(_) => {
-                        println!("\x1b[32m✔ Successfully updated allowlist for instance '{}'.\x1b[0m", inst_id);
+                        println!(
+                            "\x1b[32m✔ Successfully updated allowlist for instance '{}'.\x1b[0m",
+                            inst_id
+                        );
                         for e in &entries {
                             println!("  \x1b[31m-\x1b[0m {}", e);
                         }
                         if restart {
-                            println!("\nRestarting instance '{}' (Zero-Downtime Blue-Green)...", inst_id);
+                            println!(
+                                "\nRestarting instance '{}' (Zero-Downtime Blue-Green)...",
+                                inst_id
+                            );
                             let _ = client.restart_instance_with_progress(inst_id, None, |msg| {
                                 println!("  \x1b[36m-->\x1b[0m {}", msg);
                             });
@@ -1649,10 +1762,17 @@ fn handle_subcommands(args: &[String]) -> bool {
                     }
                 }
             } else {
-                println!("Adding {} entries to allowlist for instance '{}'...", entries.len(), inst_id);
+                println!(
+                    "Adding {} entries to allowlist for instance '{}'...",
+                    entries.len(),
+                    inst_id
+                );
                 match client.update_instance_allowlist(inst_id, Some(entries.clone()), None) {
                     Ok(_) => {
-                        println!("\x1b[32m✔ Successfully updated allowlist for instance '{}'.\x1b[0m", inst_id);
+                        println!(
+                            "\x1b[32m✔ Successfully updated allowlist for instance '{}'.\x1b[0m",
+                            inst_id
+                        );
                         for e in &entries {
                             if aether_common::system::is_ip_or_cidr_entry(e) {
                                 println!("  \x1b[32m+\x1b[0m {} \x1b[90m(IP/Subnet)\x1b[0m", e);
@@ -1661,7 +1781,10 @@ fn handle_subcommands(args: &[String]) -> bool {
                             }
                         }
                         if restart {
-                            println!("\nRestarting instance '{}' (Zero-Downtime Blue-Green)...", inst_id);
+                            println!(
+                                "\nRestarting instance '{}' (Zero-Downtime Blue-Green)...",
+                                inst_id
+                            );
                             let _ = client.restart_instance_with_progress(inst_id, None, |msg| {
                                 println!("  \x1b[36m-->\x1b[0m {}", msg);
                             });
@@ -1681,7 +1804,9 @@ fn handle_subcommands(args: &[String]) -> bool {
                 std::process::exit(0);
             }
             if args.len() < 4 {
-                eprintln!("Usage: aether disallow <id_or_name> <entries...> [--restart] [--token <token>]\nRun 'aether help disallow' for more details.");
+                eprintln!(
+                    "Usage: aether disallow <id_or_name> <entries...> [--restart] [--token <token>]\nRun 'aether help disallow' for more details."
+                );
                 std::process::exit(1);
             }
 
@@ -1704,15 +1829,25 @@ fn handle_subcommands(args: &[String]) -> bool {
             }
 
             let client = client::DaemonClient::with_token(custom_token);
-            println!("Removing {} entries from allowlist for instance '{}'...", entries.len(), inst_id);
+            println!(
+                "Removing {} entries from allowlist for instance '{}'...",
+                entries.len(),
+                inst_id
+            );
             match client.update_instance_allowlist(inst_id, None, Some(entries.clone())) {
                 Ok(_) => {
-                    println!("\x1b[32m✔ Successfully updated allowlist for instance '{}'.\x1b[0m", inst_id);
+                    println!(
+                        "\x1b[32m✔ Successfully updated allowlist for instance '{}'.\x1b[0m",
+                        inst_id
+                    );
                     for e in &entries {
                         println!("  \x1b[31m-\x1b[0m {}", e);
                     }
                     if restart {
-                        println!("\nRestarting instance '{}' (Zero-Downtime Blue-Green)...", inst_id);
+                        println!(
+                            "\nRestarting instance '{}' (Zero-Downtime Blue-Green)...",
+                            inst_id
+                        );
                         let _ = client.restart_instance_with_progress(inst_id, None, |msg| {
                             println!("  \x1b[36m-->\x1b[0m {}", msg);
                         });
@@ -1793,14 +1928,21 @@ fn handle_subcommands(args: &[String]) -> bool {
             }
         }
         _ => {
-            eprintln!("Unknown command: '{}'\nRun 'aether help' for a list of available commands.", args[1]);
+            eprintln!(
+                "Unknown command: '{}'\nRun 'aether help' for a list of available commands.",
+                args[1]
+            );
             std::process::exit(1);
         }
     }
 }
 
 fn print_prune_summary(res: &aether_common::system::PruneResult) {
-    let mode_str = if res.dry_run { "[DRY RUN] Resources that would be pruned:" } else { "Prune Summary:" };
+    let mode_str = if res.dry_run {
+        "[DRY RUN] Resources that would be pruned:"
+    } else {
+        "Prune Summary:"
+    };
     println!("\n{}", mode_str);
     println!("------------------------------------------------------------");
 
@@ -1811,7 +1953,10 @@ fn print_prune_summary(res: &aether_common::system::PruneResult) {
         }
     }
     if !res.removed_nginx_configs.is_empty() {
-        println!("  Orphaned Nginx Sites ({}):", res.removed_nginx_configs.len());
+        println!(
+            "  Orphaned Nginx Sites ({}):",
+            res.removed_nginx_configs.len()
+        );
         for cfg in &res.removed_nginx_configs {
             println!("    - /etc/nginx/sites-available/{}", cfg);
         }
@@ -1823,7 +1968,10 @@ fn print_prune_summary(res: &aether_common::system::PruneResult) {
         }
     }
     if !res.removed_containers.is_empty() {
-        println!("  Exited/Orphaned Containers ({}):", res.removed_containers.len());
+        println!(
+            "  Exited/Orphaned Containers ({}):",
+            res.removed_containers.len()
+        );
         for c in &res.removed_containers {
             println!("    - {}", c);
         }
@@ -1835,7 +1983,10 @@ fn print_prune_summary(res: &aether_common::system::PruneResult) {
         }
     }
     if !res.removed_netns.is_empty() {
-        println!("  Orphaned Network Namespaces ({}):", res.removed_netns.len());
+        println!(
+            "  Orphaned Network Namespaces ({}):",
+            res.removed_netns.len()
+        );
         for ns in &res.removed_netns {
             println!("    - {}", ns);
         }
@@ -1852,8 +2003,15 @@ fn print_prune_summary(res: &aether_common::system::PruneResult) {
     if total_items == 0 {
         println!("  System is completely clean! No orphaned resources found.");
     } else {
-        println!("  Total Resources {}: {}", if res.dry_run { "Found" } else { "Pruned" }, total_items);
-        println!("  Reclaimed Disk Space: {}", format_bytes(res.reclaimed_bytes));
+        println!(
+            "  Total Resources {}: {}",
+            if res.dry_run { "Found" } else { "Pruned" },
+            total_items
+        );
+        println!(
+            "  Reclaimed Disk Space: {}",
+            format_bytes(res.reclaimed_bytes)
+        );
     }
 
     if !res.errors.is_empty() {
@@ -1874,22 +2032,39 @@ fn run_interactive_cli_merge(
 
     let total_changes = preview.variable_diffs.len();
     if total_changes == 0 && preview.port_diff.auto_migrated {
-        println!("No variable changes detected between v{} and v{}.", preview.current_version, preview.target_version);
+        println!(
+            "No variable changes detected between v{} and v{}.",
+            preview.current_version, preview.target_version
+        );
         return (None, Some(preview.port_diff.auto_migrated_ports.clone()));
     }
 
     println!("\n============================================================");
-    println!(" [Configuration Migration: {} (v{} -> v{})]", preview.instance_id, preview.current_version, preview.target_version);
+    println!(
+        " [Configuration Migration: {} (v{} -> v{})]",
+        preview.instance_id, preview.current_version, preview.target_version
+    );
     if preview.is_downgrade {
-        println!(" Mode: Downgrade (historical snapshot available: {})", if preview.has_history { "yes" } else { "no" });
+        println!(
+            " Mode: Downgrade (historical snapshot available: {})",
+            if preview.has_history { "yes" } else { "no" }
+        );
     } else {
         println!(" Mode: Upgrade");
     }
-    println!(" Found {} configuration variable difference(s):", total_changes);
+    println!(
+        " Found {} configuration variable difference(s):",
+        total_changes
+    );
     println!("============================================================");
 
     for (idx, diff) in preview.variable_diffs.iter().enumerate() {
-        println!("\n[{}/{}] Variable: \x1b[1m{}\x1b[0m", idx + 1, total_changes, diff.key);
+        println!(
+            "\n[{}/{}] Variable: \x1b[1m{}\x1b[0m",
+            idx + 1,
+            total_changes,
+            diff.key
+        );
 
         if let Some(val) = explicit_vars.get(&diff.key) {
             println!("  Supplied via --env: {}", val);
@@ -1899,7 +2074,10 @@ fn run_interactive_cli_merge(
 
         match diff.change_type {
             aether_common::system::VariableChangeType::New => {
-                println!("  Status: \x1b[32mNEW\x1b[0m variable required by v{}", preview.target_version);
+                println!(
+                    "  Status: \x1b[32mNEW\x1b[0m variable required by v{}",
+                    preview.target_version
+                );
                 if let Some(ref def) = diff.default_value
                     && !def.is_empty()
                 {
@@ -1919,8 +2097,14 @@ fn run_interactive_cli_merge(
             }
             aether_common::system::VariableChangeType::Modified => {
                 let curr = diff.current_value.as_deref().unwrap_or("");
-                let hist = diff.historical_value.as_deref().or(diff.default_value.as_deref()).unwrap_or("");
-                println!("  Status: \x1b[33mMODIFIED\x1b[0m between current running pod and target version");
+                let hist = diff
+                    .historical_value
+                    .as_deref()
+                    .or(diff.default_value.as_deref())
+                    .unwrap_or("");
+                println!(
+                    "  Status: \x1b[33mMODIFIED\x1b[0m between current running pod and target version"
+                );
                 println!("  Current active value : {}", curr);
                 println!("  Historical / default : {}", hist);
                 let choice = prompt_input(
@@ -1938,7 +2122,10 @@ fn run_interactive_cli_merge(
             }
             aether_common::system::VariableChangeType::Obsolete => {
                 let curr = diff.current_value.as_deref().unwrap_or("");
-                println!("  Status: \x1b[35mOBSOLETE\x1b[0m (present in running pod, but not defined in v{})", preview.target_version);
+                println!(
+                    "  Status: \x1b[35mOBSOLETE\x1b[0m (present in running pod, but not defined in v{})",
+                    preview.target_version
+                );
                 println!("  Current value: {}", curr);
                 if prompt_confirm("  Keep variable?", true).unwrap_or(true) {
                     reconciled.insert(diff.key.clone(), curr.to_string());
@@ -1962,8 +2149,7 @@ fn run_interactive_cli_merge(
     (Some(reconciled), port_override)
 }
 
-fn main()
-{
+fn main() {
     let args: Vec<String> = std::env::args().collect();
     if handle_subcommands(&args) {
         return;
@@ -1972,10 +2158,9 @@ fn main()
     let mut manager = TerminalManager::new();
     let task_rx = manager.take_task_rx();
 
-    if let Err( err ) = run_tui_app( &mut manager, Some( task_rx ) )
-    {
-        eprintln!( "Fatal error running Aether TUI: {}", err );
-        std::process::exit( 1 );
+    if let Err(err) = run_tui_app(&mut manager, Some(task_rx)) {
+        eprintln!("Fatal error running Aether TUI: {}", err);
+        std::process::exit(1);
     }
 }
 
@@ -2001,9 +2186,10 @@ fn print_instances_table(instances: &[types::InstanceInfo]) {
     for inst in instances {
         let mut name = inst.name.as_deref().unwrap_or("-").to_string();
         if let Some(ref rep) = inst.replicas
-            && rep.count > 1 {
-                name = format!("{} ({}x {})", name, rep.count, rep.mode);
-            }
+            && rep.count > 1
+        {
+            name = format!("{} ({}x {})", name, rep.count, rep.mode);
+        }
         let pkg = inst.package.as_deref().unwrap_or("-");
         let status_color = match inst.status.as_str() {
             "RUNNING" => format!("\x1b[32m{}\x1b[0m", inst.status),
@@ -2040,7 +2226,8 @@ fn print_instances_table(instances: &[types::InstanceInfo]) {
         };
 
         let uptime_secs = if inst.status == "RUNNING" {
-            inst.started_at.as_deref()
+            inst.started_at
+                .as_deref()
                 .map(|s| aether_common::system::utils::calculate_uptime_secs(Some(s)))
                 .or(inst.uptime)
                 .unwrap_or(0)
@@ -2068,7 +2255,8 @@ fn print_instances_table(instances: &[types::InstanceInfo]) {
             if p.is_empty() {
                 "-".to_string()
             } else {
-                let mut entries: Vec<String> = p.iter().map(|(k, v)| format!("{} -> {}", k, v)).collect();
+                let mut entries: Vec<String> =
+                    p.iter().map(|(k, v)| format!("{} -> {}", k, v)).collect();
                 entries.sort();
                 entries.join(", ")
             }
@@ -2078,8 +2266,16 @@ fn print_instances_table(instances: &[types::InstanceInfo]) {
 
         table.add_row(vec![
             inst.id.clone(),
-            if name.len() > 15 { format!("{}...", &name[..12]) } else { name },
-            if pkg.len() > 27 { format!("{}...", &pkg[..24]) } else { pkg.to_string() },
+            if name.len() > 15 {
+                format!("{}...", &name[..12])
+            } else {
+                name
+            },
+            if pkg.len() > 27 {
+                format!("{}...", &pkg[..24])
+            } else {
+                pkg.to_string()
+            },
             inst.version.clone(),
             status_color,
             health_color,
@@ -2104,8 +2300,13 @@ fn print_instance_replicas(client: &client::DaemonClient, id_or_name: &str, out_
         }
     };
 
-    let real_id = client.resolve_instance_id(id_or_name).unwrap_or_else(|_| id_or_name.to_string());
-    let inst = match instances.iter().find(|i| i.id == real_id || i.name.as_deref() == Some(id_or_name)) {
+    let real_id = client
+        .resolve_instance_id(id_or_name)
+        .unwrap_or_else(|_| id_or_name.to_string());
+    let inst = match instances
+        .iter()
+        .find(|i| i.id == real_id || i.name.as_deref() == Some(id_or_name))
+    {
         Some(i) => i,
         None => {
             eprintln!("Instance '{}' not found.", id_or_name);
@@ -2139,12 +2340,18 @@ fn print_instance_replicas(client: &client::DaemonClient, id_or_name: &str, out_
     let replicas_cfg = match inst.replicas {
         Some(ref r) => r,
         None => {
-            println!("Instance '{}' ({}) has no replicas configured (running as single instance).", inst_name, inst.id);
+            println!(
+                "Instance '{}' ({}) has no replicas configured (running as single instance).",
+                inst_name, inst.id
+            );
             return;
         }
     };
 
-    println!("\x1b[1mInstance Replicas:\x1b[0m {} ({})", inst_name, inst.id);
+    println!(
+        "\x1b[1mInstance Replicas:\x1b[0m {} ({})",
+        inst_name, inst.id
+    );
     let mut kv = KeyValueList::new();
     kv.add("Mode", &replicas_cfg.mode);
     kv.add("Count", replicas_cfg.count.to_string());
@@ -2181,7 +2388,10 @@ fn print_instance_replicas(client: &client::DaemonClient, id_or_name: &str, out_
     ]);
 
     for rep in details {
-        let slot_str = rep.slot.map(|s| format!("#{}", s)).unwrap_or_else(|| "-".to_string());
+        let slot_str = rep
+            .slot
+            .map(|s| format!("#{}", s))
+            .unwrap_or_else(|| "-".to_string());
         let endpoint = format!("{}:{}", rep.ip, rep.port);
         let status_color = match rep.status.as_str() {
             "RUNNING" => format!("\x1b[32m● {}\x1b[0m", rep.status),
@@ -2205,13 +2415,20 @@ fn print_instance_replicas(client: &client::DaemonClient, id_or_name: &str, out_
             format_rss_kb(rep.rss)
         };
 
-        let pid_str = rep.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".to_string());
+        let pid_str = rep
+            .pid
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".to_string());
 
         table.add_row(vec![
             rep.index.to_string(),
             slot_str,
             endpoint,
-            if rep.container_name.len() > 27 { format!("{}...", &rep.container_name[..24]) } else { rep.container_name.clone() },
+            if rep.container_name.len() > 27 {
+                format!("{}...", &rep.container_name[..24])
+            } else {
+                rep.container_name.clone()
+            },
             status_color,
             health_color,
             cpu,
@@ -2243,7 +2460,10 @@ fn print_instance_allowlist(id: &str, info: &client::AllowlistInfo, out_fmt: Out
         OutputFormat::Table => {}
     }
 
-    println!("\x1b[1mInstance Allowlist (Egress):\x1b[0m \x1b[36m{}\x1b[0m\n", id);
+    println!(
+        "\x1b[1mInstance Allowlist (Egress):\x1b[0m \x1b[36m{}\x1b[0m\n",
+        id
+    );
 
     println!("  \x1b[1mAllowed Domains:\x1b[0m");
     if info.allowed_domains.is_empty() {
@@ -2265,75 +2485,71 @@ fn print_instance_allowlist(id: &str, info: &client::AllowlistInfo, out_fmt: Out
     println!();
 }
 
-fn run_list_backups_cli( args: &[String] ) -> !
-{
-    let parsed = CliArgs::parse_from_index( args, 2, &["list", "l", "json", "yaml", "q", "quiet"] );
+fn run_list_backups_cli(args: &[String]) -> ! {
+    let parsed = CliArgs::parse_from_index(args, 2, &["list", "l", "json", "yaml", "q", "quiet"]);
     let fmt = parsed.output_format();
-    let custom_token = parsed.flag_or( "token", "t" ).map( |s| s.to_string() );
-    let client = client::DaemonClient::with_token( custom_token );
-    match client.list_backups()
-    {
-        Ok( backups ) =>
-        {
+    let custom_token = parsed.flag_or("token", "t").map(|s| s.to_string());
+    let client = client::DaemonClient::with_token(custom_token);
+    match client.list_backups() {
+        Ok(backups) => {
             match fmt {
                 OutputFormat::Json | OutputFormat::Yaml => {
-                    print_formatted_value( &backups.to_json(), fmt );
+                    print_formatted_value(&backups.to_json(), fmt);
                 }
                 OutputFormat::Quiet => {
                     for b in &backups {
-                        println!( "{}", b.path );
+                        println!("{}", b.path);
                     }
                 }
                 OutputFormat::Table => {
-                    print_backups_table( &backups );
+                    print_backups_table(&backups);
                 }
             }
-            std::process::exit( 0 );
+            std::process::exit(0);
         }
-        Err( e ) =>
-        {
-            eprintln!( "Failed to list backups: {}", e );
-            std::process::exit( 1 );
+        Err(e) => {
+            eprintln!("Failed to list backups: {}", e);
+            std::process::exit(1);
         }
     }
 }
 
-fn print_backups_table( backups: &[aether_common::system::BackupArchiveInfo] )
-{
-    if backups.is_empty()
-    {
-        println!( "No managed backups found in /var/lib/aether/backups/." );
+fn print_backups_table(backups: &[aether_common::system::BackupArchiveInfo]) {
+    if backups.is_empty() {
+        println!("No managed backups found in /var/lib/aether/backups/.");
         return;
     }
 
-    let mut table = AsciiTable::new( vec![
-        TableColumn::new( "FILENAME" ).min_width( 36 ),
-        TableColumn::new( "INSTANCE" ).min_width( 16 ),
-        TableColumn::new( "CREATED AT" ).min_width( 24 ),
-        TableColumn::new( "SIZE" ).min_width( 12 ),
-        TableColumn::new( "SECRETS" ).min_width( 12 ),
-        TableColumn::new( "PATH" ),
-    ] );
+    let mut table = AsciiTable::new(vec![
+        TableColumn::new("FILENAME").min_width(36),
+        TableColumn::new("INSTANCE").min_width(16),
+        TableColumn::new("CREATED AT").min_width(24),
+        TableColumn::new("SIZE").min_width(12),
+        TableColumn::new("SECRETS").min_width(12),
+        TableColumn::new("PATH"),
+    ]);
 
-    for b in backups
-    {
-        let inst = b.instance_id.as_deref().unwrap_or( "-" );
-        let created = b.created_at.as_deref().unwrap_or( "-" );
-        let size = format_bytes( b.size_bytes );
-        let secrets = if b.has_portable_secrets { "Encrypted" } else { "Omitted" };
-        table.add_row( vec![
+    for b in backups {
+        let inst = b.instance_id.as_deref().unwrap_or("-");
+        let created = b.created_at.as_deref().unwrap_or("-");
+        let size = format_bytes(b.size_bytes);
+        let secrets = if b.has_portable_secrets {
+            "Encrypted"
+        } else {
+            "Omitted"
+        };
+        table.add_row(vec![
             b.filename.clone(),
             inst.to_string(),
             created.to_string(),
             size,
             secrets.to_string(),
             b.path.clone(),
-        ] );
+        ]);
     }
 
-    for line in table.render()
-    {
-        println!( "{}", line );
+    for line in table.render() {
+        println!("{}", line);
     }
 }
 
@@ -2527,7 +2743,12 @@ fn run_aether_uninstall_cli(args: &[String]) -> ! {
     println!("Uninstalled Aether daemon service.");
 
     if purge {
-        for dir in [&paths.data_dir, &paths.config_dir, &paths.log_dir, &paths.run_dir] {
+        for dir in [
+            &paths.data_dir,
+            &paths.config_dir,
+            &paths.log_dir,
+            &paths.run_dir,
+        ] {
             if dir.exists() {
                 let _ = std::fs::remove_dir_all(dir);
                 println!("Purged directory: {}", dir.display());
@@ -2560,4 +2781,3 @@ mod tests {
         assert!(reps_help.contains("replicas"));
     }
 }
-

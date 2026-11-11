@@ -1,15 +1,9 @@
+use aether_common::system;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
-use aether_common::system;
 
-const ALLOWED_STATIC_SERVICES: &[&str] = &[
-    "nginx",
-    "podman",
-    "docker",
-    "nftables",
-    "certbot",
-];
+const ALLOWED_STATIC_SERVICES: &[&str] = &["nginx", "podman", "docker", "nftables", "certbot"];
 
 pub fn validate_allowed_service(name: &str) -> Result<String, String> {
     let trimmed = name.trim();
@@ -19,7 +13,11 @@ pub fn validate_allowed_service(name: &str) -> Result<String, String> {
     if trimmed.starts_with('-') {
         return Err("Invalid service name: flag-prefixed names are forbidden".to_string());
     }
-    if trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\0') {
+    if trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
         return Err(format!("Invalid service name '{}'", trimmed));
     }
 
@@ -30,12 +28,12 @@ pub fn validate_allowed_service(name: &str) -> Result<String, String> {
 
     if let Some(suffix) = base.strip_prefix("aether-")
         && !suffix.is_empty()
-            && suffix
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
-        {
-            return Ok(trimmed.to_string());
-        }
+        && suffix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
+    {
+        return Ok(trimmed.to_string());
+    }
 
     Err(format!(
         "Service '{}' is not in the Aether managed service allowlist",
@@ -51,13 +49,14 @@ pub fn collect_managed_pids() -> HashSet<u32> {
     for (inst_id, entry) in &registry {
         let mut target_ids = vec![inst_id.clone()];
         if let Some(ref sb) = entry.sandbox
-            && let Some(ref reps) = sb.replica_sandboxes {
-                for &rid in reps {
-                    if rid != sb.id {
-                        target_ids.push(format!("{}_{}", inst_id, rid));
-                    }
+            && let Some(ref reps) = sb.replica_sandboxes
+        {
+            for &rid in reps {
+                if rid != sb.id {
+                    target_ids.push(format!("{}_{}", inst_id, rid));
                 }
             }
+        }
 
         for proc_info in &fast_procs {
             if target_ids.iter().any(|tid| {
@@ -113,9 +112,10 @@ pub fn is_aether_managed_pid_with_proc_root(
 
     // Check cgroup membership for Aether container scopes (`aether-`), excluding host `.service` units
     if let Ok(cgroup_raw) = fs::read_to_string(pid_dir.join("cgroup"))
-        && cgroup_indicates_managed_sandbox(&cgroup_raw) {
-            return true;
-        }
+        && cgroup_indicates_managed_sandbox(&cgroup_raw)
+    {
+        return true;
+    }
 
     // Check cmdline for aether-sandbox supervisor process
     if let Ok(cmdline_bytes) = fs::read(pid_dir.join("cmdline")) {
@@ -142,9 +142,10 @@ pub fn is_aether_managed_pid_with_proc_root(
         }
         let ppid_dir = proc_root.join(ppid.to_string());
         if let Ok(cgroup_raw) = fs::read_to_string(ppid_dir.join("cgroup"))
-            && cgroup_indicates_managed_sandbox(&cgroup_raw) {
-                return true;
-            }
+            && cgroup_indicates_managed_sandbox(&cgroup_raw)
+        {
+            return true;
+        }
         if let Ok(cmdline_bytes) = fs::read(ppid_dir.join("cmdline")) {
             let cmdline = String::from_utf8_lossy(&cmdline_bytes).replace('\0', " ");
             if cmdline.contains("aether-sandbox") && cmdline.contains("--id") {

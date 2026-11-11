@@ -1,46 +1,45 @@
+use crate::client::DaemonClient;
+use crate::types;
 use std::time::Instant;
 use webergency_stack_core::cli::tui::{
     Activity, ActivityStep, CommandPalette, PaletteItem, TreeNode, TreeView, terminal,
 };
-use crate::types;
-use crate::client::DaemonClient;
 
-pub mod forms;
-pub mod views;
-pub mod confirm;
-pub mod render;
-pub mod header_stats;
-pub mod drawing;
-pub mod table;
 pub mod actions;
+pub mod confirm;
+pub mod drawing;
+pub mod forms;
+pub mod header_stats;
 pub mod input;
+pub mod render;
+pub mod table;
+pub mod views;
 
 use forms::ActiveForm;
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum ClickAction
-{
-    SelectView( ViewMode ),
-    SelectInstanceTab( InstanceTab ),
-    SortProcesses( SortBy ),
-    SortServices( ServiceSort ),
-    SelectProcessRow( usize ),
-    SelectInstanceRow( usize ),
-    SelectServiceRow( usize ),
-    ClickFormField( usize, usize ),
-    SelectRegistryRow( usize ),
-    EditRegistryRow( usize ),
-    SelectOrgRow( usize ),
-    EditOrgRow( usize ),
+pub enum ClickAction {
+    SelectView(ViewMode),
+    SelectInstanceTab(InstanceTab),
+    SortProcesses(SortBy),
+    SortServices(ServiceSort),
+    SelectProcessRow(usize),
+    SelectInstanceRow(usize),
+    SelectServiceRow(usize),
+    ClickFormField(usize, usize),
+    SelectRegistryRow(usize),
+    EditRegistryRow(usize),
+    SelectOrgRow(usize),
+    EditOrgRow(usize),
     ClickAddRegistry,
     ClickAddOrg,
-    SelectDropdownOption( usize ),
-    ContextMenuOption( usize ),
+    SelectDropdownOption(usize),
+    ContextMenuOption(usize),
     FormSubmitActive,
     FormCancelActive,
-    ConfirmChoice( bool ),
-    TriggerKey( char ),
-    SelectCertificateRow( usize ),
+    ConfirmChoice(bool),
+    TriggerKey(char),
+    SelectCertificateRow(usize),
     CloseHelp,
 }
 
@@ -48,20 +47,18 @@ pub type TouchRegion = webergency_stack_core::cli::tui::TouchRegion<ClickAction>
 pub use webergency_stack_core::cli::tui::MenuColor;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum ViewMode
-{
+pub enum ViewMode {
     Processes,
     Instances,
     Services,
     OS,
     Settings,
     Certificates,
-    LogInspect
+    LogInspect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum SettingsFocus
-{
+pub enum SettingsFocus {
     RegistriesList,
     RegistriesAdd,
     OrganizationsList,
@@ -75,9 +72,9 @@ pub struct ContextMenuOption {
 }
 
 pub struct ContextMenu {
-    pub x           : usize,
-    pub y           : usize,
-    pub options     : Vec<ContextMenuOption>,
+    pub x: usize,
+    pub y: usize,
+    pub options: Vec<ContextMenuOption>,
     pub selected_idx: usize,
 }
 
@@ -89,11 +86,13 @@ impl ContextMenu {
             self.options
                 .iter()
                 .enumerate()
-                .map(|(idx, o)| webergency_stack_core::cli::tui::ContextMenuOption {
-                    label: o.label.clone(),
-                    color: o.color,
-                    action: idx,
-                })
+                .map(
+                    |(idx, o)| webergency_stack_core::cli::tui::ContextMenuOption {
+                        label: o.label.clone(),
+                        color: o.color,
+                        action: idx,
+                    },
+                )
                 .collect(),
         );
         core_menu.selected_idx = self.selected_idx;
@@ -101,39 +100,35 @@ impl ContextMenu {
     }
 
     pub fn max_label_len(&self) -> usize {
-        self.options.iter().map(|o| o.label.len()).max().unwrap_or(0)
+        self.options
+            .iter()
+            .map(|o| o.label.len())
+            .max()
+            .unwrap_or(0)
     }
 }
 
-
-
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum ServiceFilter
-{
+pub enum ServiceFilter {
     All,
     Active,
-    Inactive
+    Inactive,
 }
 
-
-
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum ServiceSort
-{
+pub enum ServiceSort {
     Name,
-    Uptime
+    Uptime,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum InstanceAction
-{
+pub enum InstanceAction {
     Stop,
     Restart,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum InstanceTab
-{
+pub enum InstanceTab {
     Details,
     Networking,
     InstanceLog,
@@ -141,13 +136,12 @@ pub enum InstanceTab
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum SortBy
-{
+pub enum SortBy {
     Pid,
     Cpu,
     Mem,
     Rss,
-    Command
+    Command,
 }
 
 #[derive(Debug, Clone)]
@@ -162,10 +156,24 @@ pub struct CertbotPromptState {
 
 #[allow(dead_code)]
 pub enum TaskResult {
-    ActivityStatus { id: String, status: String },
-    ActivityProgress { id: String, percent: u8, status: String },
-    ActivitySuccess { id: String, message: String, result_id: Option<String> },
-    ActivityFailed { id: String, message: String },
+    ActivityStatus {
+        id: String,
+        status: String,
+    },
+    ActivityProgress {
+        id: String,
+        percent: u8,
+        status: String,
+    },
+    ActivitySuccess {
+        id: String,
+        message: String,
+        result_id: Option<String>,
+    },
+    ActivityFailed {
+        id: String,
+        message: String,
+    },
     CertCheckRequired {
         id: String,
         name: String,
@@ -176,93 +184,107 @@ pub enum TaskResult {
     DaemonEvent(types::DaemonEvent),
     StateSnapshot(Box<types::StateResponse>),
     StateSnapshotError,
-    PackageVersionsForCreate { package: String, versions: Vec<String> },
-    PackageVersionsForUpdate { instance_id: String, versions: Vec<String> },
-    InstanceLogsLoaded { title: String, result: Result<Vec<String>, String> },
+    PackageVersionsForCreate {
+        package: String,
+        versions: Vec<String>,
+    },
+    PackageVersionsForUpdate {
+        instance_id: String,
+        versions: Vec<String>,
+    },
+    InstanceLogsLoaded {
+        title: String,
+        result: Result<Vec<String>, String>,
+    },
     OpenTextEditor(crate::editor::TextEditor),
     OpenCapabilitiesEditor(crate::capabilities::CapabilitiesEditor),
     OpenPortVariablesForm(forms::PortVariablesForm),
-    QuickActionComplete { status_msg: String, duration_ms: u64, refresh: bool },
-    RuntimeSwitched { runtime: String },
+    QuickActionComplete {
+        status_msg: String,
+        duration_ms: u64,
+        refresh: bool,
+    },
+    RuntimeSwitched {
+        runtime: String,
+    },
 }
 
-pub struct TerminalManager
-{
-    pub(crate) processes       : Vec<types::ProcessInfo>,
+pub struct TerminalManager {
+    pub(crate) processes: Vec<types::ProcessInfo>,
     pub(crate) filtered_processes: Vec<types::ProcessInfo>,
     pub(crate) selected_connections: Vec<types::ConnectionInfo>,
-    pub(crate) selected_index  : usize,
-    pub(crate) scroll_offset   : usize,
-    pub(crate) sort_by         : SortBy,
-    pub(crate) sort_desc       : bool,
-    pub(crate) filter_query    : String,
-    pub(crate) is_filter_mode  : bool,
-    pub(crate) view_mode       : ViewMode,
-    pub(crate) instances       : Vec<types::InstanceInfo>,
-    pub(crate) selected_instance_index : usize,
-    pub(crate) scroll_instance_offset  : usize,
-    pub(crate) services        : Vec<types::ServiceInfo>,
-    pub(crate) selected_service_index : usize,
-    pub(crate) scroll_service_offset  : usize,
-    pub(crate) instance_log_lines      : Vec<String>,
-    pub(crate) aether_log_lines        : Vec<String>,
-    pub(crate) selected_instance_tab   : InstanceTab,
-    pub(crate) hostname        : String,
-    pub(crate) os_name         : String,
-    pub(crate) os_version      : String,
-    pub(crate) instance_history        : Vec<types::UsageSample>,
+    pub(crate) selected_index: usize,
+    pub(crate) scroll_offset: usize,
+    pub(crate) sort_by: SortBy,
+    pub(crate) sort_desc: bool,
+    pub(crate) filter_query: String,
+    pub(crate) is_filter_mode: bool,
+    pub(crate) view_mode: ViewMode,
+    pub(crate) instances: Vec<types::InstanceInfo>,
+    pub(crate) selected_instance_index: usize,
+    pub(crate) scroll_instance_offset: usize,
+    pub(crate) services: Vec<types::ServiceInfo>,
+    pub(crate) selected_service_index: usize,
+    pub(crate) scroll_service_offset: usize,
+    pub(crate) instance_log_lines: Vec<String>,
+    pub(crate) aether_log_lines: Vec<String>,
+    pub(crate) selected_instance_tab: InstanceTab,
+    pub(crate) hostname: String,
+    pub(crate) os_name: String,
+    pub(crate) os_version: String,
+    pub(crate) instance_history: Vec<types::UsageSample>,
     pub(crate) instance_network_history: Vec<String>,
-    pub(crate) cpu_percentages : Vec<f64>,
-    pub(crate) memory_stats    : Option<types::MemoryStats>,
-    pub(crate) load_average    : Vec<f64>,
-    pub(crate) started_at      : Option<String>,
-    pub(crate) uptime          : Option<u64>,
-    pub(crate) disks           : Vec<types::DiskInfo>,
+    pub(crate) cpu_percentages: Vec<f64>,
+    pub(crate) memory_stats: Option<types::MemoryStats>,
+    pub(crate) load_average: Vec<f64>,
+    pub(crate) started_at: Option<String>,
+    pub(crate) uptime: Option<u64>,
+    pub(crate) disks: Vec<types::DiskInfo>,
     pub(crate) filtered_services: Vec<types::ServiceInfo>,
-    pub(crate) service_filter  : ServiceFilter,
-    pub(crate) service_sort    : ServiceSort,
+    pub(crate) service_filter: ServiceFilter,
+    pub(crate) service_sort: ServiceSort,
     pub(crate) service_sort_desc: bool,
-    pub(crate) has_podman      : bool,
-    pub(crate) has_docker      : bool,
+    pub(crate) has_podman: bool,
+    pub(crate) has_docker: bool,
     pub(crate) configured_runtime: String,
-    pub(crate) api_bind        : String,
-    pub(crate) instances_path  : String,
-    pub(crate) cpu_limit       : Option<f64>,
-    pub(crate) memory_limit    : Option<String>,
-    pub(crate) active_form     : Option<ActiveForm>,
-    pub(crate) active_confirm  : Option<confirm::ConfirmDialog>,
-    pub(crate) toast           : Option<webergency_stack_core::cli::tui::ToastMessage>,
+    pub(crate) api_bind: String,
+    pub(crate) instances_path: String,
+    pub(crate) cpu_limit: Option<f64>,
+    pub(crate) memory_limit: Option<String>,
+    pub(crate) active_form: Option<ActiveForm>,
+    pub(crate) active_confirm: Option<confirm::ConfirmDialog>,
+    pub(crate) toast: Option<webergency_stack_core::cli::tui::ToastMessage>,
     pub(crate) last_backend_poll: Instant,
-    pub(crate) terminal_width  : u16,
-    pub(crate) terminal_height : u16,
-    pub(crate) diff_engine     : webergency_stack_core::cli::tui::ScreenDiffEngine,
+    pub(crate) terminal_width: u16,
+    pub(crate) terminal_height: u16,
+    pub(crate) diff_engine: webergency_stack_core::cli::tui::ScreenDiffEngine,
 
-    pub(crate) npm_registries          : std::collections::HashMap<String, types::NpmRegistryConfig>,
-    pub(crate) npm_organizations       : std::collections::HashMap<String, String>,
-    pub(crate) selected_registry_index : usize,
-    pub(crate) scroll_registry_offset  : usize,
-    pub(crate) selected_org_index      : usize,
-    pub(crate) scroll_org_offset       : usize,
+    pub(crate) npm_registries: std::collections::HashMap<String, types::NpmRegistryConfig>,
+    pub(crate) npm_organizations: std::collections::HashMap<String, String>,
+    pub(crate) selected_registry_index: usize,
+    pub(crate) scroll_registry_offset: usize,
+    pub(crate) selected_org_index: usize,
+    pub(crate) scroll_org_offset: usize,
 
-    pub(crate) activities       : Vec<Activity>,
-    pub(crate) settings_focus  : SettingsFocus,
-    pub(crate) touch_regions   : Vec<TouchRegion>,
-    pub(crate) last_click_time : Option<Instant>,
-    pub(crate) last_click_pos  : Option<(usize, usize)>,
-    pub(crate) context_menu    : Option<ContextMenu>,
-    pub(crate) packages        : Vec<types::PackageInfo>,
-    pub(crate) client          : DaemonClient,
-    pub(crate) task_tx          : std::sync::mpsc::Sender<TaskResult>,
-    pub(crate) task_rx          : std::sync::mpsc::Receiver<TaskResult>,
-    pub(crate) editor_state    : Option<crate::editor::TextEditor>,
-    pub(crate) capabilities_state : Option<crate::capabilities::CapabilitiesEditor>,
-    pub(crate) certificates     : Vec<types::CertificateInfo>,
+    pub(crate) activities: Vec<Activity>,
+    pub(crate) settings_focus: SettingsFocus,
+    pub(crate) touch_regions: Vec<TouchRegion>,
+    pub(crate) last_click_time: Option<Instant>,
+    pub(crate) last_click_pos: Option<(usize, usize)>,
+    pub(crate) context_menu: Option<ContextMenu>,
+    pub(crate) packages: Vec<types::PackageInfo>,
+    pub(crate) client: DaemonClient,
+    pub(crate) task_tx: std::sync::mpsc::Sender<TaskResult>,
+    pub(crate) task_rx: std::sync::mpsc::Receiver<TaskResult>,
+    pub(crate) editor_state: Option<crate::editor::TextEditor>,
+    pub(crate) capabilities_state: Option<crate::capabilities::CapabilitiesEditor>,
+    pub(crate) certificates: Vec<types::CertificateInfo>,
     pub(crate) selected_certificate_index: usize,
     pub(crate) scroll_certificate_offset: usize,
 
-    pub(crate) log_viewer       : webergency_stack_core::cli::tui::LogViewer,
-    pub(crate) show_help        : bool,
-    pub(crate) command_palette  : Option<CommandPalette<ClickAction>>,
+    pub(crate) log_viewer: webergency_stack_core::cli::tui::LogViewer,
+    pub(crate) show_help: bool,
+    pub(crate) command_palette: Option<CommandPalette<ClickAction>>,
     pub(crate) process_tree_mode: bool,
     pub(crate) process_tree_prefixes: std::collections::HashMap<u32, String>,
     pub(crate) process_tree_collapsed: std::collections::HashSet<u32>,
@@ -270,13 +292,10 @@ pub struct TerminalManager
     pub(crate) state_fetch_in_flight: bool,
 }
 
-impl TerminalManager
-{
-    pub fn new() -> Self
-    {
+impl TerminalManager {
+    pub fn new() -> Self {
         let (task_tx, task_rx) = std::sync::mpsc::channel();
-        TerminalManager
-        {
+        TerminalManager {
             client: DaemonClient::new(),
             task_tx,
             task_rx,
@@ -358,14 +377,15 @@ impl TerminalManager
         }
     }
 
-    pub(crate) fn open_confirm( &mut self, kind: confirm::ConfirmKind, yes_selected: bool )
-    {
-        self.active_confirm = Some( confirm::ConfirmDialog::new( kind, yes_selected ) );
+    pub(crate) fn open_confirm(&mut self, kind: confirm::ConfirmKind, yes_selected: bool) {
+        self.active_confirm = Some(confirm::ConfirmDialog::new(kind, yes_selected));
     }
 
     pub(crate) fn format_instance_display_name(&self, id: &str) -> String {
         if let Some(inst) = self.instances.iter().find(|i| i.id == id) {
-            let friendly_name = inst.name.as_deref()
+            let friendly_name = inst
+                .name
+                .as_deref()
                 .or(inst.package.as_deref())
                 .unwrap_or("");
             if !friendly_name.is_empty() {
@@ -378,9 +398,8 @@ impl TerminalManager
         }
     }
 
-    pub fn take_task_rx( &mut self ) -> std::sync::mpsc::Receiver<TaskResult>
-    {
-        self.client.subscribe_events( self.task_tx.clone() );
+    pub fn take_task_rx(&mut self) -> std::sync::mpsc::Receiver<TaskResult> {
+        self.client.subscribe_events(self.task_tx.clone());
         let _ = self.update_data();
         let (_dummy_tx, dummy_rx) = std::sync::mpsc::channel();
         std::mem::replace(&mut self.task_rx, dummy_rx)
@@ -393,12 +412,20 @@ impl TerminalManager
                     act.push_step(ActivityStep::Spinner { status });
                 }
             }
-            TaskResult::ActivityProgress { id, percent, status } => {
+            TaskResult::ActivityProgress {
+                id,
+                percent,
+                status,
+            } => {
                 if let Some(act) = self.activities.iter_mut().find(|a| a.id == id) {
                     act.push_step(ActivityStep::Progress { percent, status });
                 }
             }
-            TaskResult::ActivitySuccess { id, message, result_id } => {
+            TaskResult::ActivitySuccess {
+                id,
+                message,
+                result_id,
+            } => {
                 if let Some(act) = self.activities.iter_mut().find(|a| a.id == id) {
                     act.complete(message.clone());
                 }
@@ -462,7 +489,13 @@ impl TerminalManager
                 }
                 self.show_status(&format!("FAILED: {}", message.to_uppercase()), 6000);
             }
-            TaskResult::CertCheckRequired { id, name, image, command, missing_domains } => {
+            TaskResult::CertCheckRequired {
+                id,
+                name,
+                image,
+                command,
+                missing_domains,
+            } => {
                 if let Some(act) = self.activities.iter_mut().find(|a| a.id == id) {
                     act.fail("SSL Certificate Required".to_string());
                 }
@@ -470,7 +503,7 @@ impl TerminalManager
                 if let Some(inst) = self.instances.iter_mut().find(|p| p.id == name) {
                     inst.status = "STOPPED".to_string();
                 }
-                
+
                 self.open_confirm(
                     confirm::ConfirmKind::CertbotPrompt(CertbotPromptState {
                         instance_id: name,
@@ -484,70 +517,98 @@ impl TerminalManager
                 );
                 self.show_status("SSL CERTIFICATE GENERATION REQUIRED", 5000);
             }
-            TaskResult::DaemonEvent(event) => {
-                match event {
-                    types::DaemonEvent::Connected { version: _, timestamp: _ } => {
+            TaskResult::DaemonEvent(event) => match event {
+                types::DaemonEvent::Connected {
+                    version: _,
+                    timestamp: _,
+                } => {
+                    self.request_state_snapshot_async();
+                }
+                types::DaemonEvent::InstanceStatusChanged {
+                    id,
+                    status,
+                    pid,
+                    started_at,
+                    uptime,
+                } => {
+                    if let Some(inst) = self.instances.iter_mut().find(|p| p.id == id) {
+                        inst.status = status.clone();
+                        if let Some(p) = pid {
+                            inst.pid = Some(p);
+                        } else if status == "STOPPED" || status == "EXITED" || status == "FAILED" {
+                            inst.pid = None;
+                        }
+                        if started_at.is_some() {
+                            inst.started_at = started_at;
+                        } else if status == "STOPPED" || status == "EXITED" || status == "FAILED" {
+                            inst.started_at = None;
+                        }
+                        if uptime.is_some() {
+                            inst.uptime = uptime;
+                        } else if status == "STOPPED" || status == "EXITED" || status == "FAILED" {
+                            inst.uptime = None;
+                        }
+                    } else {
                         self.request_state_snapshot_async();
                     }
-                    types::DaemonEvent::InstanceStatusChanged { id, status, pid, started_at, uptime } => {
-                        if let Some(inst) = self.instances.iter_mut().find(|p| p.id == id) {
-                            inst.status = status.clone();
-                            if let Some(p) = pid {
-                                inst.pid = Some(p);
-                            } else if status == "STOPPED" || status == "EXITED" || status == "FAILED" {
-                                inst.pid = None;
-                            }
-                            if started_at.is_some() {
-                                inst.started_at = started_at;
-                            } else if status == "STOPPED" || status == "EXITED" || status == "FAILED" {
-                                inst.started_at = None;
-                            }
-                            if uptime.is_some() {
-                                inst.uptime = uptime;
-                            } else if status == "STOPPED" || status == "EXITED" || status == "FAILED" {
-                                inst.uptime = None;
-                            }
+                }
+                types::DaemonEvent::InstanceHealthChanged {
+                    id: _,
+                    health_status: _,
+                    message: _,
+                } => {
+                    self.request_state_snapshot_async();
+                }
+                types::DaemonEvent::InstanceRegistryUpdated { count: _ } => {
+                    self.request_state_snapshot_async();
+                }
+                types::DaemonEvent::RollingUpdateProgress {
+                    id,
+                    stage: _,
+                    message,
+                    percent,
+                } => {
+                    let act_id = format!("update-{}", id);
+                    if let Some(act) = self.activities.iter_mut().find(|a| a.id == act_id) {
+                        if let Some(p) = percent {
+                            act.push_step(ActivityStep::Progress {
+                                percent: p,
+                                status: message,
+                            });
                         } else {
-                            self.request_state_snapshot_async();
-                        }
-                    }
-                    types::DaemonEvent::InstanceHealthChanged { id: _, health_status: _, message: _ } => {
-                        self.request_state_snapshot_async();
-                    }
-                    types::DaemonEvent::InstanceRegistryUpdated { count: _ } => {
-                        self.request_state_snapshot_async();
-                    }
-                    types::DaemonEvent::RollingUpdateProgress { id, stage: _, message, percent } => {
-                        let act_id = format!("update-{}", id);
-                        if let Some(act) = self.activities.iter_mut().find(|a| a.id == act_id) {
-                            if let Some(p) = percent {
-                                act.push_step(ActivityStep::Progress { percent: p, status: message });
-                            } else {
-                                act.push_step(ActivityStep::Spinner { status: message });
-                            }
-                        }
-                    }
-                    types::DaemonEvent::ProcessExited { pid: _, instance_id, exit_code: _ } => {
-                        if let Some(inst_id) = instance_id
-                            && let Some(inst) = self.instances.iter_mut().find(|p| p.id == inst_id) {
-                                inst.status = "STOPPED".to_string();
-                                inst.pid = None;
-                                inst.started_at = None;
-                                inst.uptime = None;
-                            }
-                    }
-                    types::DaemonEvent::SystemMetricsTick { cpu_percentages, ram_used, ram_total } => {
-                        self.cpu_percentages = cpu_percentages;
-                        if let Some(ref mut ms) = self.memory_stats {
-                            ms.used = ram_used;
-                            ms.total = ram_total;
-                            if ram_total > 0 {
-                                ms.percentage = (ram_used as f64 / ram_total as f64) * 100.0;
-                            }
+                            act.push_step(ActivityStep::Spinner { status: message });
                         }
                     }
                 }
-            }
+                types::DaemonEvent::ProcessExited {
+                    pid: _,
+                    instance_id,
+                    exit_code: _,
+                } => {
+                    if let Some(inst_id) = instance_id
+                        && let Some(inst) = self.instances.iter_mut().find(|p| p.id == inst_id)
+                    {
+                        inst.status = "STOPPED".to_string();
+                        inst.pid = None;
+                        inst.started_at = None;
+                        inst.uptime = None;
+                    }
+                }
+                types::DaemonEvent::SystemMetricsTick {
+                    cpu_percentages,
+                    ram_used,
+                    ram_total,
+                } => {
+                    self.cpu_percentages = cpu_percentages;
+                    if let Some(ref mut ms) = self.memory_stats {
+                        ms.used = ram_used;
+                        ms.total = ram_total;
+                        if ram_total > 0 {
+                            ms.percentage = (ram_used as f64 / ram_total as f64) * 100.0;
+                        }
+                    }
+                }
+            },
             TaskResult::StateSnapshot(resp) => {
                 self.state_fetch_in_flight = false;
                 self.apply_state_response(*resp);
@@ -564,43 +625,46 @@ impl TerminalManager
                 }
                 self.show_status("PACKAGE VERSIONS LOADED", 2000);
             }
-            TaskResult::PackageVersionsForUpdate { instance_id: _, versions } => {
+            TaskResult::PackageVersionsForUpdate {
+                instance_id: _,
+                versions,
+            } => {
                 let mut select = forms::SelectField::new(versions, "latest");
                 select.selected_idx = 0;
                 select.active_idx = 0;
-                self.active_form = Some(ActiveForm::UpdateInstance(forms::UpdateInstanceForm::new(select)));
+                self.active_form = Some(ActiveForm::UpdateInstance(
+                    forms::UpdateInstanceForm::new(select),
+                ));
                 self.show_status("VERSIONS LOADED", 2000);
             }
-            TaskResult::InstanceLogsLoaded { title, result } => {
-                match result {
-                    Ok(lines) => {
-                        let preserved_query = if !self.log_viewer.search_query.is_empty() {
-                            self.log_viewer.search_query.clone()
-                        } else if !self.filter_query.is_empty() {
-                            self.filter_query.clone()
-                        } else {
-                            String::new()
-                        };
-                        let preserved_filter_only = self.log_viewer.filter_only;
-                        let preserved_follow = if self.view_mode == ViewMode::LogInspect {
-                            self.log_viewer.follow_tail
-                        } else {
-                            true
-                        };
-                        self.log_viewer.open(title, lines);
-                        self.log_viewer.filter_only = preserved_filter_only;
-                        self.log_viewer.follow_tail = preserved_follow;
-                        if !preserved_query.is_empty() {
-                            self.log_viewer.set_search(&preserved_query);
-                        }
-                        self.view_mode = ViewMode::LogInspect;
-                        self.show_status("LOGS LOADED", 2000);
+            TaskResult::InstanceLogsLoaded { title, result } => match result {
+                Ok(lines) => {
+                    let preserved_query = if !self.log_viewer.search_query.is_empty() {
+                        self.log_viewer.search_query.clone()
+                    } else if !self.filter_query.is_empty() {
+                        self.filter_query.clone()
+                    } else {
+                        String::new()
+                    };
+                    let preserved_filter_only = self.log_viewer.filter_only;
+                    let preserved_follow = if self.view_mode == ViewMode::LogInspect {
+                        self.log_viewer.follow_tail
+                    } else {
+                        true
+                    };
+                    self.log_viewer.open(title, lines);
+                    self.log_viewer.filter_only = preserved_filter_only;
+                    self.log_viewer.follow_tail = preserved_follow;
+                    if !preserved_query.is_empty() {
+                        self.log_viewer.set_search(&preserved_query);
                     }
-                    Err(err) => {
-                        self.show_status(&format!("Error: {}", err), 4000);
-                    }
+                    self.view_mode = ViewMode::LogInspect;
+                    self.show_status("LOGS LOADED", 2000);
                 }
-            }
+                Err(err) => {
+                    self.show_status(&format!("Error: {}", err), 4000);
+                }
+            },
             TaskResult::OpenTextEditor(editor) => {
                 self.editor_state = Some(editor);
             }
@@ -610,7 +674,11 @@ impl TerminalManager
             TaskResult::OpenPortVariablesForm(port_form) => {
                 self.active_form = Some(ActiveForm::PortVariables(port_form));
             }
-            TaskResult::QuickActionComplete { status_msg, duration_ms, refresh } => {
+            TaskResult::QuickActionComplete {
+                status_msg,
+                duration_ms,
+                refresh,
+            } => {
                 self.show_status(&status_msg, duration_ms);
                 if refresh {
                     self.request_state_snapshot_async();
@@ -624,20 +692,19 @@ impl TerminalManager
         }
     }
 
-    pub fn update_data( &mut self ) -> Result<(), Box<dyn std::error::Error>>
-    {
+    pub fn update_data(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         while let Ok(res) = self.task_rx.try_recv() {
             self.handle_task_result(res);
         }
 
-        if let Ok(( w, h )) = terminal::size()
-            &&( w != self.terminal_width || h != self.terminal_height )
-            {
-                self.terminal_width = w;
-                self.terminal_height = h;
-                self.diff_engine.invalidate();
-                print!( "\x1b[2J\x1b[H" );
-            }
+        if let Ok((w, h)) = terminal::size()
+            && (w != self.terminal_width || h != self.terminal_height)
+        {
+            self.terminal_width = w;
+            self.terminal_height = h;
+            self.diff_engine.invalidate();
+            print!("\x1b[2J\x1b[H");
+        }
 
         if self.context_menu.is_some()
             || self.active_confirm.is_some()
@@ -658,9 +725,21 @@ impl TerminalManager
         }
         self.state_fetch_in_flight = true;
 
-        let selected_instance = self.instances.get(self.selected_instance_index).map(|p| p.id.clone()).unwrap_or_default();
-        let selected_pid = self.filtered_processes.get(self.selected_index).map(|p| p.pid).unwrap_or(0);
-        let selected_service = self.filtered_services.get(self.selected_service_index).map(|s| s.name.clone()).unwrap_or_default();
+        let selected_instance = self
+            .instances
+            .get(self.selected_instance_index)
+            .map(|p| p.id.clone())
+            .unwrap_or_default();
+        let selected_pid = self
+            .filtered_processes
+            .get(self.selected_index)
+            .map(|p| p.pid)
+            .unwrap_or(0);
+        let selected_service = self
+            .filtered_services
+            .get(self.selected_service_index)
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
         let log_lines_count = if self.selected_instance_tab == InstanceTab::InstanceLog
             || self.selected_instance_tab == InstanceTab::AetherLog
             || self.view_mode == ViewMode::LogInspect
@@ -701,10 +780,14 @@ impl TerminalManager
     }
 
     pub(crate) fn apply_state_response(&mut self, response: types::StateResponse) {
-        let selected_instance_id = self.instances.get( self.selected_instance_index ).map( |p| p.id.clone() ).unwrap_or_default();
+        let selected_instance_id = self
+            .instances
+            .get(self.selected_instance_index)
+            .map(|p| p.id.clone())
+            .unwrap_or_default();
 
         self.cpu_percentages = response.cpu_percentages;
-        self.memory_stats = Some( response.memory_stats );
+        self.memory_stats = Some(response.memory_stats);
         if !response.processes.is_empty() || self.view_mode == ViewMode::Processes {
             self.processes = response.processes;
         }
@@ -735,23 +818,27 @@ impl TerminalManager
         self.npm_organizations = response.npm.organizations;
         self.packages = response.packages;
         self.certificates = response.certificates.unwrap_or_default();
-        if self.selected_certificate_index >= self.certificates.len() && !self.certificates.is_empty() {
+        if self.selected_certificate_index >= self.certificates.len()
+            && !self.certificates.is_empty()
+        {
             self.selected_certificate_index = self.certificates.len() - 1;
         }
 
         self.update_filtered_services();
 
-        if( self.view_mode == ViewMode::Processes )
-        {
+        if (self.view_mode == ViewMode::Processes) {
             self.update_filtered_list();
-        }
-        else if( self.view_mode == ViewMode::Instances || self.view_mode == ViewMode::LogInspect )
+        } else if (self.view_mode == ViewMode::Instances || self.view_mode == ViewMode::LogInspect)
         {
             if !selected_instance_id.is_empty()
-                && let Some(new_idx) = self.instances.iter().position(|p| p.id == selected_instance_id) {
-                    self.selected_instance_index = new_idx;
-                }
-            if( self.selected_instance_index >= self.instances.len() && !self.instances.is_empty() )
+                && let Some(new_idx) = self
+                    .instances
+                    .iter()
+                    .position(|p| p.id == selected_instance_id)
+            {
+                self.selected_instance_index = new_idx;
+            }
+            if (self.selected_instance_index >= self.instances.len() && !self.instances.is_empty())
             {
                 self.selected_instance_index = self.instances.len() - 1;
             }
@@ -789,24 +876,24 @@ impl TerminalManager
         }
     }
 
-    pub(crate) fn update_filtered_list( &mut self )
-    {
-        let selected_pid = self.filtered_processes.get( self.selected_index ).map( |p| p.pid );
+    pub(crate) fn update_filtered_list(&mut self) {
+        let selected_pid = self
+            .filtered_processes
+            .get(self.selected_index)
+            .map(|p| p.pid);
 
-        if( self.filter_query.is_empty() )
-        {
+        if (self.filter_query.is_empty()) {
             self.filtered_processes = self.processes.clone();
-        }
-        else
-        {
+        } else {
             let q = self.filter_query.to_lowercase();
 
-            self.filtered_processes = self.processes
+            self.filtered_processes = self
+                .processes
                 .iter()
-                .filter( |p| {
-                    p.name.to_lowercase().contains( &q )
-                        || p.pid.to_string().contains( &q )
-                        || p.command.to_lowercase().contains( &q )
+                .filter(|p| {
+                    p.name.to_lowercase().contains(&q)
+                        || p.pid.to_string().contains(&q)
+                        || p.command.to_lowercase().contains(&q)
                 })
                 .cloned()
                 .collect();
@@ -818,12 +905,14 @@ impl TerminalManager
             self.sort_processes();
         }
 
-        if let Some( pid ) = selected_pid
-            && let Some( new_idx ) = self.filtered_processes.iter().position( |p| p.pid == pid ) {
-                self.selected_index = new_idx;
-            }
+        if let Some(pid) = selected_pid
+            && let Some(new_idx) = self.filtered_processes.iter().position(|p| p.pid == pid)
+        {
+            self.selected_index = new_idx;
+        }
 
-        if( self.selected_index >= self.filtered_processes.len() && !self.filtered_processes.is_empty() )
+        if (self.selected_index >= self.filtered_processes.len()
+            && !self.filtered_processes.is_empty())
         {
             self.selected_index = self.filtered_processes.len() - 1;
         }
@@ -880,22 +969,12 @@ impl TerminalManager
                 && (p.ppid == p.pid || !by_pid.contains_key(&p.ppid))
                 && !visited.contains(&pid)
             {
-                roots.push(build_node(
-                    pid,
-                    &by_pid,
-                    &children_map,
-                    &mut visited,
-                ));
+                roots.push(build_node(pid, &by_pid, &children_map, &mut visited));
             }
         }
         for &pid in &pids {
             if !visited.contains(&pid) {
-                roots.push(build_node(
-                    pid,
-                    &by_pid,
-                    &children_map,
-                    &mut visited,
-                ));
+                roots.push(build_node(pid, &by_pid, &children_map, &mut visited));
             }
         }
 
@@ -936,115 +1015,222 @@ impl TerminalManager
 
     pub(crate) fn open_command_palette(&mut self) {
         let items = vec![
-            PaletteItem::new("Navigation", "Switch to Host Processes View", Some("Tab"), ClickAction::SelectView(ViewMode::Processes)),
-            PaletteItem::new("Navigation", "Switch to Sandbox Instances View", Some("Tab"), ClickAction::SelectView(ViewMode::Instances)),
-            PaletteItem::new("Navigation", "Switch to Systemd Services View", Some("Tab"), ClickAction::SelectView(ViewMode::Services)),
-            PaletteItem::new("Navigation", "Switch to Host OS Maintenance View", Some("Tab"), ClickAction::SelectView(ViewMode::OS)),
-            PaletteItem::new("Navigation", "Switch to Daemon & NPM Settings View", Some("Tab"), ClickAction::SelectView(ViewMode::Settings)),
-            PaletteItem::new("Navigation", "Switch to SSL Certificates View", Some("Tab"), ClickAction::SelectView(ViewMode::Certificates)),
-            PaletteItem::new("Instances", "Create New Sandbox Instance", Some("c"), ClickAction::TriggerKey('c')),
-            PaletteItem::new("Instances", "Rolling Update Selected Instance", Some("u"), ClickAction::TriggerKey('u')),
-            PaletteItem::new("Instances", "Start / Stop Selected Instance", Some("s"), ClickAction::TriggerKey('s')),
-            PaletteItem::new("Instances", "Restart Selected Instance", Some("r"), ClickAction::TriggerKey('r')),
-            PaletteItem::new("Instances", "Edit Instance .env Variables", Some("e"), ClickAction::TriggerKey('e')),
-            PaletteItem::new("Instances", "Configure Instance Port Variables", Some("p"), ClickAction::TriggerKey('p')),
-            PaletteItem::new("Instances", "Edit Instance Security Capabilities", Some("a"), ClickAction::TriggerKey('a')),
-            PaletteItem::new("Instances", "Open Full-Screen Log Inspector", Some("l"), ClickAction::TriggerKey('l')),
-            PaletteItem::new("Instances", "Filter Instance Logs by Regex", Some("/"), ClickAction::TriggerKey('/')),
-            PaletteItem::new("Processes", "Toggle Hierarchical Process Tree (PPID)", Some("t"), ClickAction::TriggerKey('t')),
-            PaletteItem::new("Processes", "Search / Filter Processes", Some("/"), ClickAction::TriggerKey('/')),
-            PaletteItem::new("Processes", "Terminate Selected Process (SIGKILL)", Some("k"), ClickAction::TriggerKey('k')),
-            PaletteItem::new("Settings", "Add New NPM Registry", None, ClickAction::ClickAddRegistry),
-            PaletteItem::new("Settings", "Add New NPM Organization Scope", None, ClickAction::ClickAddOrg),
-            PaletteItem::new("Help", "Show Keyboard Shortcut Reference", Some("?"), ClickAction::TriggerKey('?')),
+            PaletteItem::new(
+                "Navigation",
+                "Switch to Host Processes View",
+                Some("Tab"),
+                ClickAction::SelectView(ViewMode::Processes),
+            ),
+            PaletteItem::new(
+                "Navigation",
+                "Switch to Sandbox Instances View",
+                Some("Tab"),
+                ClickAction::SelectView(ViewMode::Instances),
+            ),
+            PaletteItem::new(
+                "Navigation",
+                "Switch to Systemd Services View",
+                Some("Tab"),
+                ClickAction::SelectView(ViewMode::Services),
+            ),
+            PaletteItem::new(
+                "Navigation",
+                "Switch to Host OS Maintenance View",
+                Some("Tab"),
+                ClickAction::SelectView(ViewMode::OS),
+            ),
+            PaletteItem::new(
+                "Navigation",
+                "Switch to Daemon & NPM Settings View",
+                Some("Tab"),
+                ClickAction::SelectView(ViewMode::Settings),
+            ),
+            PaletteItem::new(
+                "Navigation",
+                "Switch to SSL Certificates View",
+                Some("Tab"),
+                ClickAction::SelectView(ViewMode::Certificates),
+            ),
+            PaletteItem::new(
+                "Instances",
+                "Create New Sandbox Instance",
+                Some("c"),
+                ClickAction::TriggerKey('c'),
+            ),
+            PaletteItem::new(
+                "Instances",
+                "Rolling Update Selected Instance",
+                Some("u"),
+                ClickAction::TriggerKey('u'),
+            ),
+            PaletteItem::new(
+                "Instances",
+                "Start / Stop Selected Instance",
+                Some("s"),
+                ClickAction::TriggerKey('s'),
+            ),
+            PaletteItem::new(
+                "Instances",
+                "Restart Selected Instance",
+                Some("r"),
+                ClickAction::TriggerKey('r'),
+            ),
+            PaletteItem::new(
+                "Instances",
+                "Edit Instance .env Variables",
+                Some("e"),
+                ClickAction::TriggerKey('e'),
+            ),
+            PaletteItem::new(
+                "Instances",
+                "Configure Instance Port Variables",
+                Some("p"),
+                ClickAction::TriggerKey('p'),
+            ),
+            PaletteItem::new(
+                "Instances",
+                "Edit Instance Security Capabilities",
+                Some("a"),
+                ClickAction::TriggerKey('a'),
+            ),
+            PaletteItem::new(
+                "Instances",
+                "Open Full-Screen Log Inspector",
+                Some("l"),
+                ClickAction::TriggerKey('l'),
+            ),
+            PaletteItem::new(
+                "Instances",
+                "Filter Instance Logs by Regex",
+                Some("/"),
+                ClickAction::TriggerKey('/'),
+            ),
+            PaletteItem::new(
+                "Processes",
+                "Toggle Hierarchical Process Tree (PPID)",
+                Some("t"),
+                ClickAction::TriggerKey('t'),
+            ),
+            PaletteItem::new(
+                "Processes",
+                "Search / Filter Processes",
+                Some("/"),
+                ClickAction::TriggerKey('/'),
+            ),
+            PaletteItem::new(
+                "Processes",
+                "Terminate Selected Process (SIGKILL)",
+                Some("k"),
+                ClickAction::TriggerKey('k'),
+            ),
+            PaletteItem::new(
+                "Settings",
+                "Add New NPM Registry",
+                None,
+                ClickAction::ClickAddRegistry,
+            ),
+            PaletteItem::new(
+                "Settings",
+                "Add New NPM Organization Scope",
+                None,
+                ClickAction::ClickAddOrg,
+            ),
+            PaletteItem::new(
+                "Help",
+                "Show Keyboard Shortcut Reference",
+                Some("?"),
+                ClickAction::TriggerKey('?'),
+            ),
         ];
         self.command_palette = Some(CommandPalette::new(" AETHER COMMAND PALETTE ", items));
     }
 
-    fn sort_processes( &mut self )
-    {
-        self.filtered_processes.sort_by( |a, b| {
-            let cmp = match( self.sort_by )
-            {
-                SortBy::Pid => a.pid.cmp( &b.pid ),
-                SortBy::Cpu => a.cpu.partial_cmp( &b.cpu ).unwrap_or( std::cmp::Ordering::Equal ),
-                SortBy::Mem => a.mem.partial_cmp( &b.mem ).unwrap_or( std::cmp::Ordering::Equal ),
-                SortBy::Rss => a.rss.cmp( &b.rss ),
-                SortBy::Command => a.command.to_lowercase().cmp( &b.command.to_lowercase() )
+    fn sort_processes(&mut self) {
+        self.filtered_processes.sort_by(|a, b| {
+            let cmp = match (self.sort_by) {
+                SortBy::Pid => a.pid.cmp(&b.pid),
+                SortBy::Cpu => a
+                    .cpu
+                    .partial_cmp(&b.cpu)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+                SortBy::Mem => a
+                    .mem
+                    .partial_cmp(&b.mem)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+                SortBy::Rss => a.rss.cmp(&b.rss),
+                SortBy::Command => a.command.to_lowercase().cmp(&b.command.to_lowercase()),
             };
 
-            if( self.sort_desc )
-            {
-                cmp.reverse()
-            }
-            else
-            {
-                cmp
-            }
+            if (self.sort_desc) { cmp.reverse() } else { cmp }
         });
     }
 
-    fn update_filtered_services( &mut self )
-    {
-        let selected_name = self.filtered_services.get( self.selected_service_index ).map( |s| s.name.clone() );
+    fn update_filtered_services(&mut self) {
+        let selected_name = self
+            .filtered_services
+            .get(self.selected_service_index)
+            .map(|s| s.name.clone());
 
         // 1. Filter
-        self.filtered_services = self.services
+        self.filtered_services = self
+            .services
             .iter()
-            .filter( |s| {
-                match( self.service_filter )
-                {
-                    ServiceFilter::All => true,
-                    ServiceFilter::Active => s.active.to_lowercase() == "active",
-                    ServiceFilter::Inactive => s.active.to_lowercase() != "active"
-                }
+            .filter(|s| match (self.service_filter) {
+                ServiceFilter::All => true,
+                ServiceFilter::Active => s.active.to_lowercase() == "active",
+                ServiceFilter::Inactive => s.active.to_lowercase() != "active",
             })
             .cloned()
             .collect();
 
         // 2. Sort
-        self.filtered_services.sort_by( |a, b| {
-            let cmp = match( self.service_sort )
-            {
-                ServiceSort::Name => a.name.to_lowercase().cmp( &b.name.to_lowercase() ),
+        self.filtered_services.sort_by(|a, b| {
+            let cmp = match (self.service_sort) {
+                ServiceSort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
                 ServiceSort::Uptime => {
-                    let a_up = aether_common::system::utils::calculate_uptime_secs(a.started_at.as_deref());
-                    let b_up = aether_common::system::utils::calculate_uptime_secs(b.started_at.as_deref());
+                    let a_up = aether_common::system::utils::calculate_uptime_secs(
+                        a.started_at.as_deref(),
+                    );
+                    let b_up = aether_common::system::utils::calculate_uptime_secs(
+                        b.started_at.as_deref(),
+                    );
                     a_up.cmp(&b_up)
                 }
             };
 
-            if( self.service_sort_desc )
-            {
+            if (self.service_sort_desc) {
                 cmp.reverse()
-            }
-            else
-            {
+            } else {
                 cmp
             }
         });
 
-        if let Some( name ) = selected_name
-            && let Some( new_idx ) = self.filtered_services.iter().position( |s| s.name == name ) {
-                self.selected_service_index = new_idx;
-            }
+        if let Some(name) = selected_name
+            && let Some(new_idx) = self.filtered_services.iter().position(|s| s.name == name)
+        {
+            self.selected_service_index = new_idx;
+        }
 
         // Keep selection index bounded
-        if( self.selected_service_index >= self.filtered_services.len() && !self.filtered_services.is_empty() )
+        if (self.selected_service_index >= self.filtered_services.len()
+            && !self.filtered_services.is_empty())
         {
             self.selected_service_index = self.filtered_services.len() - 1;
         }
     }
 
-    pub(crate) fn show_status( &mut self, msg: &str, duration_ms: u64 )
-    {
+    pub(crate) fn show_status(&mut self, msg: &str, duration_ms: u64) {
         use webergency_stack_core::cli::tui::{ToastLevel, ToastMessage};
         let upper = msg.to_uppercase();
         let level = if upper.contains("FAILED") || upper.contains("ERROR") {
             ToastLevel::Error
         } else if upper.contains("REQUIRED") || upper.contains("WARNING") {
             ToastLevel::Warning
-        } else if upper.contains("SUCCESS") || upper.contains("SAVED") || upper.contains("CLEARED") || upper.contains("CREATED") {
+        } else if upper.contains("SUCCESS")
+            || upper.contains("SAVED")
+            || upper.contains("CLEARED")
+            || upper.contains("CREATED")
+        {
             ToastLevel::Success
         } else {
             ToastLevel::Info
@@ -1056,14 +1242,15 @@ impl TerminalManager
         ));
     }
 
-    pub(crate) fn is_linux_host( &self ) -> bool
-    {
+    pub(crate) fn is_linux_host(&self) -> bool {
         let name = self.os_name.to_lowercase();
-        !name.is_empty() && !name.contains( "mac" ) && !name.contains( "darwin" ) && !name.contains( "windows" )
+        !name.is_empty()
+            && !name.contains("mac")
+            && !name.contains("darwin")
+            && !name.contains("windows")
     }
 
-    pub fn is_context_menu_active( &self ) -> bool
-    {
+    pub fn is_context_menu_active(&self) -> bool {
         self.context_menu.is_some()
     }
 
@@ -1072,8 +1259,7 @@ impl TerminalManager
         self.diff_engine.compute_diff(final_buffer)
     }
 
-    pub fn render_frame( &mut self ) -> String
-    {
+    pub fn render_frame(&mut self) -> String {
         if let Some(ref toast) = self.toast
             && toast.is_expired()
         {
@@ -1085,32 +1271,29 @@ impl TerminalManager
         } else if let Some(ref mut cap_editor) = self.capabilities_state {
             cap_editor.render(self.terminal_width as usize, self.terminal_height as usize)
         } else {
-            let mut touch_regions = std::mem::take( &mut self.touch_regions );
-            let buf = render::render( self, &mut touch_regions );
+            let mut touch_regions = std::mem::take(&mut self.touch_regions);
+            let buf = render::render(self, &mut touch_regions);
             self.touch_regions = touch_regions;
             buf
         }
     }
 }
 
-impl webergency_stack_core::cli::tui::TuiApplication for TerminalManager
-{
+impl webergency_stack_core::cli::tui::TuiApplication for TerminalManager {
     type Message = TaskResult;
 
-    fn on_resize( &mut self, width: u16, height: u16 )
-    {
+    fn on_resize(&mut self, width: u16, height: u16) {
         self.terminal_width = width;
         self.terminal_height = height;
         self.diff_engine.invalidate();
     }
 
-    fn on_event( &mut self, event: webergency_stack_core::cli::tui::Event ) -> bool
-    {
-        let should_exit = self.handle_event( event );
+    fn on_event(&mut self, event: webergency_stack_core::cli::tui::Event) -> bool {
+        let should_exit = self.handle_event(event);
         if !should_exit
             && (self.has_active_activities()
                 || (!self.is_context_menu_active()
-                    && self.last_backend_poll.elapsed() >= std::time::Duration::from_secs( 2 )))
+                    && self.last_backend_poll.elapsed() >= std::time::Duration::from_secs(2)))
         {
             let _ = self.update_data();
             self.last_backend_poll = Instant::now();
@@ -1118,13 +1301,11 @@ impl webergency_stack_core::cli::tui::TuiApplication for TerminalManager
         should_exit
     }
 
-    fn on_message( &mut self, msg: Self::Message )
-    {
-        self.handle_task_result( msg );
+    fn on_message(&mut self, msg: Self::Message) {
+        self.handle_task_result(msg);
     }
 
-    fn on_tick( &mut self )
-    {
+    fn on_tick(&mut self) {
         self.tick_activities();
         if let Some(ref toast) = self.toast
             && toast.is_expired()
@@ -1132,52 +1313,44 @@ impl webergency_stack_core::cli::tui::TuiApplication for TerminalManager
             self.toast = None;
         }
         if !self.is_context_menu_active()
-            && self.last_backend_poll.elapsed() >= std::time::Duration::from_secs( 2 )
+            && self.last_backend_poll.elapsed() >= std::time::Duration::from_secs(2)
         {
             let _ = self.update_data();
             self.last_backend_poll = Instant::now();
         }
     }
 
-    fn tick_interval( &self ) -> std::time::Duration
-    {
-        if self.has_active_activities()
-        {
-            std::time::Duration::from_millis( 100 )
-        }
-        else
-        {
-            std::time::Duration::from_millis( 250 )
+    fn tick_interval(&self) -> std::time::Duration {
+        if self.has_active_activities() {
+            std::time::Duration::from_millis(100)
+        } else {
+            std::time::Duration::from_millis(250)
         }
     }
 
-    fn render( &mut self, width: u16, height: u16 ) -> String
-    {
+    fn render(&mut self, width: u16, height: u16) -> String {
         self.terminal_width = width;
         self.terminal_height = height;
         self.render_frame()
     }
 
-    fn take_force_redraw( &mut self ) -> bool
-    {
-        std::mem::take( &mut self.diff_engine.force_full_redraw )
+    fn take_force_redraw(&mut self) -> bool {
+        std::mem::take(&mut self.diff_engine.force_full_redraw)
     }
 }
 
 #[cfg(test)]
-mod tests
-{
+mod tests {
     use super::*;
-    use std::time::Duration;
     use crate::types::MemoryStats;
+    use std::time::Duration;
 
     #[test]
-    fn test_cpu_metrics_calculation()
-    {
+    fn test_cpu_metrics_calculation() {
         let mut manager = TerminalManager::new();
         // 12 cpus with 50% load each = 600% total cpu load
         manager.cpu_percentages = vec![50.0; 12];
-        manager.memory_stats = Some( MemoryStats {
+        manager.memory_stats = Some(MemoryStats {
             total: 16 * 1024 * 1024 * 1024,
             free: 12 * 1024 * 1024 * 1024,
             used: 4 * 1024 * 1024 * 1024,
@@ -1190,17 +1363,16 @@ mod tests
         let total_cpu_percent: f64 = manager.cpu_percentages.iter().sum();
         let max_cpu_percent = num_cpus as f64 * 100.0;
 
-        assert_eq!( num_cpus, 12 );
-        assert_eq!( total_cpu_percent, 600.0 );
-        assert_eq!( max_cpu_percent, 1200.0 );
+        assert_eq!(num_cpus, 12);
+        assert_eq!(total_cpu_percent, 600.0);
+        assert_eq!(max_cpu_percent, 1200.0);
 
         // Verify that render_frame can be called without panic
         let _ = manager.render_frame();
     }
 
     #[test]
-    fn test_instance_status_event_with_started_at()
-    {
+    fn test_instance_status_event_with_started_at() {
         let mut manager = TerminalManager::new();
         let inst = types::InstanceInfo {
             id: "inst-1".to_string(),
@@ -1231,34 +1403,37 @@ mod tests
         manager.instances.push(inst);
 
         let started_timestamp = "2026-09-04T12:00:00Z".to_string();
-        manager.handle_task_result(TaskResult::DaemonEvent(types::DaemonEvent::InstanceStatusChanged {
-            id: "inst-1".to_string(),
-            status: "RUNNING".to_string(),
-            pid: Some(1234),
-            started_at: Some(started_timestamp.clone()),
-            uptime: None,
-        }));
+        manager.handle_task_result(TaskResult::DaemonEvent(
+            types::DaemonEvent::InstanceStatusChanged {
+                id: "inst-1".to_string(),
+                status: "RUNNING".to_string(),
+                pid: Some(1234),
+                started_at: Some(started_timestamp.clone()),
+                uptime: None,
+            },
+        ));
 
         assert_eq!(manager.instances[0].status, "RUNNING");
         assert_eq!(manager.instances[0].pid, Some(1234));
         assert_eq!(manager.instances[0].started_at, Some(started_timestamp));
 
         // When stopping
-        manager.handle_task_result(TaskResult::DaemonEvent(types::DaemonEvent::InstanceStatusChanged {
-            id: "inst-1".to_string(),
-            status: "STOPPED".to_string(),
-            pid: None,
-            started_at: None,
-            uptime: None,
-        }));
+        manager.handle_task_result(TaskResult::DaemonEvent(
+            types::DaemonEvent::InstanceStatusChanged {
+                id: "inst-1".to_string(),
+                status: "STOPPED".to_string(),
+                pid: None,
+                started_at: None,
+                uptime: None,
+            },
+        ));
 
         assert_eq!(manager.instances[0].status, "STOPPED");
         assert_eq!(manager.instances[0].started_at, None);
     }
 
     #[test]
-    fn test_types_deserialization_without_uptime()
-    {
+    fn test_types_deserialization_without_uptime() {
         let json_data = r#"{
             "id": "inst-1",
             "version": "1.0.0",
@@ -1274,15 +1449,15 @@ mod tests
             "startedAt": "2026-09-04T12:00:00Z"
         }"#;
 
-        let parsed: types::InstanceInfo = webergency_stack_core::codec::json::from_str(json_data).expect("Must deserialize");
+        let parsed: types::InstanceInfo =
+            webergency_stack_core::codec::json::from_str(json_data).expect("Must deserialize");
         assert_eq!(parsed.id, "inst-1");
         assert_eq!(parsed.started_at, Some("2026-09-04T12:00:00Z".to_string()));
         assert_eq!(parsed.uptime, None);
     }
 
     #[test]
-    fn test_differential_render_no_changes()
-    {
+    fn test_differential_render_no_changes() {
         let mut manager = TerminalManager::new();
         let frame = "LINE 1\r\nLINE 2\r\nLINE 3";
 
@@ -1297,12 +1472,14 @@ mod tests
 
         // Second frame with same content: must be None (zero bytes sent!)
         let diff2 = manager.compute_render_diff(frame);
-        assert!(diff2.is_none(), "Identical frame must yield None (zero bytes)");
+        assert!(
+            diff2.is_none(),
+            "Identical frame must yield None (zero bytes)"
+        );
     }
 
     #[test]
-    fn test_differential_render_single_line_change()
-    {
+    fn test_differential_render_single_line_change() {
         let mut manager = TerminalManager::new();
         let frame1 = "LINE 1\r\nLINE 2\r\nLINE 3";
         let _ = manager.compute_render_diff(frame1);
@@ -1323,8 +1500,7 @@ mod tests
     }
 
     #[test]
-    fn test_force_full_redraw()
-    {
+    fn test_force_full_redraw() {
         let mut manager = TerminalManager::new();
         let frame = "LINE 1\r\nLINE 2";
         let _ = manager.compute_render_diff(frame);
@@ -1340,8 +1516,7 @@ mod tests
     }
 
     #[test]
-    fn test_periodic_keyframe_triggers_full_redraw()
-    {
+    fn test_periodic_keyframe_triggers_full_redraw() {
         let mut manager = TerminalManager::new();
         let frame = "ROW A\r\nROW B";
         let _ = manager.compute_render_diff(frame);
@@ -1362,8 +1537,7 @@ mod tests
     }
 
     #[test]
-    fn test_threshold_promotes_to_full_render_and_resets_timer()
-    {
+    fn test_threshold_promotes_to_full_render_and_resets_timer() {
         let mut manager = TerminalManager::new();
         let frame1 = "LINE 1\r\nLINE 2\r\nLINE 3\r\nLINE 4";
         let _ = manager.compute_render_diff(frame1);
@@ -1374,22 +1548,30 @@ mod tests
         let diff_sub = manager.compute_render_diff(frame_sub_threshold).unwrap();
         assert!(diff_sub.contains("\x1b[2;1HLINE 2 UPDATED"));
         assert!(!diff_sub.contains("LINE 1"));
-        assert!(manager.diff_engine.last_keyframe.elapsed() >= Duration::from_secs(29), "Sub-threshold diff must NOT reset timer");
+        assert!(
+            manager.diff_engine.last_keyframe.elapsed() >= Duration::from_secs(29),
+            "Sub-threshold diff must NOT reset timer"
+        );
 
         // Case B: 2 lines changed out of 4 (50% >= 50%) -> Promoted to full render, timer IS reset
         let frame_majority = "LINE 1\r\nLINE 2 CHANGED\r\nLINE 3 CHANGED\r\nLINE 4";
         let diff_maj = manager.compute_render_diff(frame_majority).unwrap();
-        assert!(diff_maj.starts_with("\x1b[H"), "Majority change must be full render");
+        assert!(
+            diff_maj.starts_with("\x1b[H"),
+            "Majority change must be full render"
+        );
         assert!(diff_maj.contains("LINE 1"));
         assert!(diff_maj.contains("LINE 2 CHANGED"));
         assert!(diff_maj.contains("LINE 3 CHANGED"));
         assert!(diff_maj.contains("LINE 4"));
-        assert!(manager.diff_engine.last_keyframe.elapsed() < Duration::from_secs(2), "Majority change must reset keyframe timer");
+        assert!(
+            manager.diff_engine.last_keyframe.elapsed() < Duration::from_secs(2),
+            "Majority change must reset keyframe timer"
+        );
     }
 
     #[test]
-    fn test_process_exited_clears_pid_and_uptime()
-    {
+    fn test_process_exited_clears_pid_and_uptime() {
         let mut manager = TerminalManager::new();
         let inst = types::InstanceInfo {
             id: "inst-test".to_string(),
@@ -1432,8 +1614,7 @@ mod tests
     }
 
     #[test]
-    fn test_update_filtered_list_preserves_selected_pid()
-    {
+    fn test_update_filtered_list_preserves_selected_pid() {
         let mut manager = TerminalManager::new();
         manager.processes = vec![
             types::ProcessInfo {
@@ -1479,8 +1660,7 @@ mod tests
     }
 
     #[test]
-    fn test_update_filtered_services_preserves_selected_name()
-    {
+    fn test_update_filtered_services_preserves_selected_name() {
         let mut manager = TerminalManager::new();
         manager.services = vec![
             types::ServiceInfo {
@@ -1508,20 +1688,25 @@ mod tests
         manager.service_sort_desc = false;
         manager.selected_service_index = 0; // alpha
         manager.update_filtered_services();
-        assert_eq!(manager.filtered_services[manager.selected_service_index].name, "alpha.service");
+        assert_eq!(
+            manager.filtered_services[manager.selected_service_index].name,
+            "alpha.service"
+        );
 
         // Sort descending: beta at 0, alpha at 1
         manager.service_sort_desc = true;
         manager.update_filtered_services();
 
         // Selected index must follow "alpha.service" to index 1
-        assert_eq!(manager.filtered_services[manager.selected_service_index].name, "alpha.service");
+        assert_eq!(
+            manager.filtered_services[manager.selected_service_index].name,
+            "alpha.service"
+        );
         assert_eq!(manager.selected_service_index, 1);
     }
 
     #[test]
-    fn test_format_rss()
-    {
+    fn test_format_rss() {
         let manager = TerminalManager::new();
         assert_eq!(manager.format_rss(512), "512K");
         assert_eq!(manager.format_rss(1024), "1.0M");
@@ -1532,8 +1717,7 @@ mod tests
     }
 
     #[test]
-    fn test_unified_confirm_dialog_and_toast_footer()
-    {
+    fn test_unified_confirm_dialog_and_toast_footer() {
         let mut manager = TerminalManager::new();
         manager.terminal_width = 120;
         manager.terminal_height = 30;
@@ -1541,7 +1725,10 @@ mod tests
         manager.show_status("SAVED SUCCESSFULLY!", 5000);
         assert!(manager.toast.is_some());
 
-        manager.open_confirm(confirm::ConfirmKind::DeleteRegistry("npm-private".to_string()), false);
+        manager.open_confirm(
+            confirm::ConfirmKind::DeleteRegistry("npm-private".to_string()),
+            false,
+        );
         assert!(manager.active_confirm.is_some());
 
         let frame = manager.render_frame();
@@ -1565,8 +1752,7 @@ mod tests
     }
 
     #[test]
-    fn test_mouse_wheel_scrolling_and_clickable_footer_regions()
-    {
+    fn test_mouse_wheel_scrolling_and_clickable_footer_regions() {
         use webergency_stack_core::cli::tui::{MouseButton, MouseEvent, MouseEventKind};
 
         let mut manager = TerminalManager::new();
@@ -1625,8 +1811,7 @@ mod tests
     }
 
     #[test]
-    fn test_instances_view_live_regex_log_filtering_and_log_inspect_streaming()
-    {
+    fn test_instances_view_live_regex_log_filtering_and_log_inspect_streaming() {
         use webergency_stack_core::cli::tui::{KeyCode, KeyEvent, KeyModifiers, strip_ansi};
 
         let mut manager = TerminalManager::new();
@@ -1709,4 +1894,3 @@ mod tests
         assert_eq!(cli_filtered.len(), 2);
     }
 }
-

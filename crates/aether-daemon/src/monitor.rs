@@ -1,15 +1,17 @@
-use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use webergency_stack_core::codec::ToJson;
-use webergency_stack_core::rt::task::{spawn, spawn_blocking};
-use webergency_stack_core::rt::time::sleep;
-use aether_common::system::{self, System, Pid};
 use crate::state::{
     DaemonEvent, DaemonState, UsageSample, any_instance_updating, broadcast_event,
     compute_packages_from_instances, is_instance_updating, read_state, sync_instance_state,
     write_state,
 };
+use aether_common::system::{self, Pid, System};
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use webergency_stack_core::codec::ToJson;
+use webergency_stack_core::rt::select;
+use webergency_stack_core::rt::sync::CancellationToken;
+use webergency_stack_core::rt::task::{JoinHandle, spawn, spawn_blocking};
+use webergency_stack_core::rt::time::sleep;
 
 pub async fn handle_fast_crash_event(inst_id: &str, state: &Arc<RwLock<DaemonState>>) {
     // If this specific instance is updating, ignore crash restart (rollout manages container lifecycle)
@@ -28,9 +30,10 @@ pub async fn handle_fast_crash_event(inst_id: &str, state: &Arc<RwLock<DaemonSta
         }
         let now = std::time::Instant::now();
         if let Some(last) = s.last_crash_restart.get(inst_id)
-            && (*last > now || now.duration_since(*last) < Duration::from_millis(2000)) {
-                return;
-            }
+            && (*last > now || now.duration_since(*last) < Duration::from_millis(2000))
+        {
+            return;
+        }
         s.last_crash_restart.insert(inst_id.to_string(), now);
     }
 
@@ -68,9 +71,9 @@ pub async fn handle_fast_crash_event(inst_id: &str, state: &Arc<RwLock<DaemonSta
     let mut still_running = false;
     for _ in 0..6 {
         let procs = system::metrics::find_instance_processes_fast();
-        still_running = procs.iter().any(|p| {
-            system::container::matches_instance_process(&p.command, inst_id, None)
-        });
+        still_running = procs
+            .iter()
+            .any(|p| system::container::matches_instance_process(&p.command, inst_id, None));
         if !still_running {
             break;
         }
@@ -167,117 +170,345 @@ pub async fn handle_fast_crash_event(inst_id: &str, state: &Arc<RwLock<DaemonSta
     }
 }
 
-pub fn start_container_event_monitor(state: Arc<RwLock<DaemonState>>) {
-    std::thread::Builder::new()
-        .name("container-event-monitor".to_string())
-        .spawn(move || {
-            use std::io::BufRead;
-            loop {
-                let config = system::load_daemon_config();
-                let runtime = if config.runtime == "docker" {
-                    "docker"
-                } else {
-                    "podman"
-                };
+#[cfg(unix)]
+fn set_fd_nonblocking(fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
+    unsafe extern "C" {
+        fn fcntl(fd: std::ffi::c_int, cmd: std::ffi::c_int, ...) -> std::ffi::c_int;
+    }
 
-                let mut cmd = std::process::Command::new(runtime);
-                cmd.args([
-                    "events",
-                    "--filter",
-                    "type=container",
-                    "--filter",
-                    "event=died",
-                    "--filter",
-                    "event=die",
-                    "--format",
-                    "{{json .}}",
-                ]);
-                cmd.stdout(std::process::Stdio::piped());
-                cmd.stderr(std::process::Stdio::null());
+    const F_GETFL: std::ffi::c_int = 3;
+    const F_SETFL: std::ffi::c_int = 4;
+    #[cfg(target_os = "linux")]
+    const O_NONBLOCK: std::ffi::c_int = 0x800;
+    #[cfg(not(target_os = "linux"))]
+    const O_NONBLOCK: std::ffi::c_int = 0x0004;
 
-                let mut child = match cmd.spawn() {
-                    Ok(c) => c,
-                    Err(e) => {
-                        eprintln!(
-                            "[EVENTS] Failed to spawn container event listener ({}): {}. Retrying in 3s...",
-                            runtime, e
-                        );
-                        std::thread::sleep(Duration::from_secs(3));
-                        continue;
+    // SAFETY: `fd` is a valid open file descriptor owned by the caller.
+    unsafe {
+        let flags = fcntl(fd, F_GETFL);
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PollLoopExit {
+    Cancelled,
+    Eof,
+    Error,
+}
+
+#[cfg(unix)]
+pub(crate) fn poll_nonblocking_lines<R, F>(
+    reader: &mut R,
+    cancel_token: &CancellationToken,
+    poll_timeout_ms: i32,
+    allow_broken_pipe_resync: bool,
+    mut on_line: F,
+) -> PollLoopExit
+where
+    R: std::io::Read + std::os::unix::io::AsRawFd,
+    F: FnMut(&str),
+{
+    #[repr(C)]
+    struct PollFd {
+        fd: std::ffi::c_int,
+        events: std::ffi::c_short,
+        revents: std::ffi::c_short,
+    }
+
+    #[cfg(target_os = "macos")]
+    type NfdsT = std::ffi::c_uint;
+    #[cfg(not(target_os = "macos"))]
+    type NfdsT = std::ffi::c_ulong;
+
+    unsafe extern "C" {
+        fn poll(fds: *mut PollFd, nfds: NfdsT, timeout: std::ffi::c_int) -> std::ffi::c_int;
+    }
+
+    const POLLIN: std::ffi::c_short = 0x0001;
+    const POLLERR: std::ffi::c_short = 0x0008;
+    const POLLHUP: std::ffi::c_short = 0x0010;
+    const POLLNVAL: std::ffi::c_short = 0x0020;
+
+    let fd = reader.as_raw_fd();
+    let mut pending: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 8192];
+
+    loop {
+        if cancel_token.is_cancelled() {
+            return PollLoopExit::Cancelled;
+        }
+
+        let mut pfd = PollFd {
+            fd,
+            events: POLLIN,
+            revents: 0,
+        };
+
+        // SAFETY: `pfd` points to a single valid `PollFd` on the stack for the duration of `poll`.
+        let rc = unsafe { poll(&mut pfd as *mut PollFd, 1, poll_timeout_ms) };
+        if cancel_token.is_cancelled() {
+            return PollLoopExit::Cancelled;
+        }
+
+        if rc == 0 {
+            continue;
+        }
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return PollLoopExit::Error;
+        }
+
+        loop {
+            if cancel_token.is_cancelled() {
+                return PollLoopExit::Cancelled;
+            }
+
+            match reader.read(&mut buf) {
+                Ok(0) => {
+                    if !pending.is_empty() {
+                        let tail = String::from_utf8_lossy(&pending);
+                        let cleaned = tail.trim_end_matches(['\r', '\n']);
+                        if !cleaned.is_empty() {
+                            on_line(cleaned);
+                        }
                     }
-                };
-
-                let stdout = match child.stdout.take() {
-                    Some(s) => s,
-                    None => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        std::thread::sleep(Duration::from_secs(3));
-                        continue;
-                    }
-                };
-
-                let reader = std::io::BufReader::new(stdout);
-                println!("[EVENTS] Container event stream active ({})", runtime);
-
-                for line_res in reader.lines() {
-                    let line = match line_res {
-                        Ok(l) => l,
-                        Err(_) => break,
-                    };
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-
-                    if let Ok(val) = webergency_stack_core::codec::json::from_str::<webergency_stack_core::codec::ConfigValue>(trimmed) {
-                        let name = val
-                            .get("Name")
-                            .and_then(|n| n.as_str())
-                            .or_else(|| {
-                                val.get("Actor")
-                                    .and_then(|a| a.get("Attributes"))
-                                    .and_then(|attr| attr.get("name"))
-                                    .and_then(|n| n.as_str())
-                            });
-
-                        if let Some(raw_name) = name
-                            && let Some((inst_id, _suffix)) =
-                                system::container::extract_instance_id_from_container_name(raw_name)
-                            {
-                                let status = val
-                                    .get("Status")
-                                    .and_then(|s| s.as_str())
-                                    .or_else(|| val.get("Action").and_then(|a| a.as_str()))
-                                    .unwrap_or("");
-
-                                if status == "died" || status == "die" {
-                                    let state_clone = state.clone();
-                                    spawn(async move {
-                                        handle_fast_crash_event(&inst_id, &state_clone).await;
-                                    });
-                                }
-                            }
+                    return PollLoopExit::Eof;
+                }
+                Ok(n) => {
+                    pending.extend_from_slice(&buf[..n]);
+                    while let Some(nl_pos) = pending.iter().position(|&b| b == b'\n') {
+                        let raw_line: Vec<u8> = pending.drain(..=nl_pos).collect();
+                        let text = String::from_utf8_lossy(&raw_line);
+                        let cleaned = text.trim_end_matches(['\r', '\n']);
+                        on_line(cleaned);
                     }
                 }
-
-                let _ = child.kill();
-                let _ = child.wait();
-
-                eprintln!("[EVENTS] Event stream closed. Reconnecting in 2s...");
-                std::thread::sleep(Duration::from_secs(2));
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::Interrupted =>
+                {
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0
+                    {
+                        return PollLoopExit::Eof;
+                    }
+                    break;
+                }
+                Err(e)
+                    if allow_broken_pipe_resync && e.kind() == std::io::ErrorKind::BrokenPipe =>
+                {
+                    // `/dev/kmsg` returns EPIPE when ring buffer entries were overwritten;
+                    // the kernel automatically advances the descriptor to the next valid record.
+                    continue;
+                }
+                Err(_) => {
+                    return PollLoopExit::Error;
+                }
             }
-        })
-        .expect("Failed to spawn container-event-monitor thread");
+        }
+    }
+}
+
+fn sleep_cancellable_blocking(cancel_token: &CancellationToken, total: Duration) -> bool {
+    let deadline = std::time::Instant::now() + total;
+    while std::time::Instant::now() < deadline {
+        if cancel_token.is_cancelled() {
+            return true;
+        }
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        std::thread::sleep(rem.min(Duration::from_millis(50)));
+    }
+    cancel_token.is_cancelled()
+}
+
+pub(crate) fn dispatch_container_event_line(line: &str, state: &Arc<RwLock<DaemonState>>) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+
+    if let Ok(val) = webergency_stack_core::codec::json::from_str::<
+        webergency_stack_core::codec::ConfigValue,
+    >(trimmed)
+    {
+        let name = val.get("Name").and_then(|n| n.as_str()).or_else(|| {
+            val.get("Actor")
+                .and_then(|a| a.get("Attributes"))
+                .and_then(|attr| attr.get("name"))
+                .and_then(|n| n.as_str())
+        });
+
+        if let Some(raw_name) = name
+            && let Some((inst_id, _suffix)) =
+                system::container::extract_instance_id_from_container_name(raw_name)
+        {
+            let status = val
+                .get("Status")
+                .and_then(|s| s.as_str())
+                .or_else(|| val.get("Action").and_then(|a| a.as_str()))
+                .unwrap_or("");
+
+            if status == "died" || status == "die" {
+                let state_clone = state.clone();
+                spawn(async move {
+                    handle_fast_crash_event(&inst_id, &state_clone).await;
+                });
+            }
+        }
+    }
+}
+
+/// Spawns `program` with `args`, monitors its JSON event lines cooperatively until EOF or
+/// `cancel_token` cancellation, and guarantees `child.kill()` + `child.wait()` so the event
+/// monitor subprocess is terminated and reaped without zombie/orphan processes.
+/// Returns `(Option<child_pid>, was_cancelled)`.
+pub(crate) fn run_event_monitor_process(
+    program: &str,
+    args: &[&str],
+    state: &Arc<RwLock<DaemonState>>,
+    cancel_token: &CancellationToken,
+) -> Result<(u32, bool), std::io::Error> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::null());
+
+    let mut child = cmd.spawn()?;
+    let child_pid = child.id();
+
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok((child_pid, cancel_token.is_cancelled()));
+    };
+
+    #[cfg(unix)]
+    let cancelled = {
+        use std::os::unix::io::AsRawFd;
+        if set_fd_nonblocking(stdout.as_raw_fd()).is_ok() {
+            let exit = poll_nonblocking_lines(&mut stdout, cancel_token, 100, false, |line| {
+                dispatch_container_event_line(line, state);
+            });
+            exit == PollLoopExit::Cancelled
+        } else {
+            use std::io::BufRead;
+            let reader = std::io::BufReader::new(stdout);
+            for line_res in reader.lines() {
+                if cancel_token.is_cancelled() {
+                    break;
+                }
+                match line_res {
+                    Ok(line) => dispatch_container_event_line(&line, state),
+                    Err(_) => break,
+                }
+            }
+            cancel_token.is_cancelled()
+        }
+    };
+
+    #[cfg(not(unix))]
+    let cancelled = {
+        use std::io::BufRead;
+        let reader = std::io::BufReader::new(stdout);
+        for line_res in reader.lines() {
+            if cancel_token.is_cancelled() {
+                break;
+            }
+            match line_res {
+                Ok(line) => dispatch_container_event_line(&line, state),
+                Err(_) => break,
+            }
+        }
+        cancel_token.is_cancelled()
+    };
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    Ok((child_pid, cancelled))
+}
+
+pub fn start_container_event_monitor(
+    state: Arc<RwLock<DaemonState>>,
+    cancel_token: CancellationToken,
+) -> JoinHandle<()> {
+    spawn_blocking(move || {
+        let event_args = [
+            "events",
+            "--filter",
+            "type=container",
+            "--filter",
+            "event=died",
+            "--filter",
+            "event=die",
+            "--format",
+            "{{json .}}",
+        ];
+
+        while !cancel_token.is_cancelled() {
+            let config = system::load_daemon_config();
+            let runtime = if config.runtime == "docker" {
+                "docker"
+            } else {
+                "podman"
+            };
+
+            println!("[EVENTS] Starting container event listener ({})", runtime);
+            match run_event_monitor_process(runtime, &event_args, &state, &cancel_token) {
+                Ok((_, true)) => break,
+                Ok((_, false)) => {
+                    if cancel_token.is_cancelled() {
+                        break;
+                    }
+                    eprintln!("[EVENTS] Event stream closed. Reconnecting in 2s...");
+                    if sleep_cancellable_blocking(&cancel_token, Duration::from_secs(2)) {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    if cancel_token.is_cancelled() {
+                        break;
+                    }
+                    eprintln!(
+                        "[EVENTS] Failed to spawn container event listener ({}): {}. Retrying in 3s...",
+                        runtime, e
+                    );
+                    if sleep_cancellable_blocking(&cancel_token, Duration::from_secs(3)) {
+                        break;
+                    }
+                }
+            }
+        }
+    })
 }
 
 #[cfg(target_os = "linux")]
-pub fn start_kmsg_egress_listener(instances_path: std::path::PathBuf) {
+pub fn start_kmsg_egress_listener(
+    instances_path: std::path::PathBuf,
+    cancel_token: CancellationToken,
+) -> JoinHandle<()> {
     spawn_blocking(move || {
-        use std::fs::File;
-        use std::io::{BufRead, Seek, SeekFrom, Write};
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::unix::fs::OpenOptionsExt;
 
-        let mut file = match File::open("/dev/kmsg") {
+        const O_NONBLOCK: i32 = 0x800;
+
+        let mut file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK)
+            .open("/dev/kmsg")
+        {
             Ok(f) => f,
             Err(e) => {
                 eprintln!(
@@ -289,20 +520,15 @@ pub fn start_kmsg_egress_listener(instances_path: std::path::PathBuf) {
         };
 
         let _ = file.seek(SeekFrom::End(0));
-        let reader = std::io::BufReader::new(file);
 
-        for line_res in reader.lines() {
-            let line = match line_res {
-                Ok(l) => l,
-                Err(_) => continue,
-            };
-
-            if let Some(ev) = system::parse_kernel_egress_log(&line) {
+        let _ = poll_nonblocking_lines(&mut file, &cancel_token, 200, true, |line| {
+            if let Some(ev) = system::parse_kernel_egress_log(line) {
                 if system::validate_safe_identifier(&ev.instance_id).is_err() {
-                    continue;
+                    return;
                 }
                 let inst_egress_log = instances_path.join(&ev.instance_id).join("egress.log");
-                let ts = webergency_stack_core::rt::time::UtcDateTime::now().format("%Y-%m-%d %H:%M:%S");
+                let ts =
+                    webergency_stack_core::rt::time::UtcDateTime::now().format("%Y-%m-%d %H:%M:%S");
                 let entry_line = ev.to_egress_log_line(&ts);
 
                 if let Ok(mut out_f) = std::fs::OpenOptions::new()
@@ -314,12 +540,17 @@ pub fn start_kmsg_egress_listener(instances_path: std::path::PathBuf) {
                     let _ = writeln!(out_f, "{}", entry_line);
                 }
             }
-        }
-    });
+        });
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn start_kmsg_egress_listener(_instances_path: std::path::PathBuf) {}
+pub fn start_kmsg_egress_listener(
+    _instances_path: std::path::PathBuf,
+    _cancel_token: CancellationToken,
+) -> JoinHandle<()> {
+    spawn(async {})
+}
 
 pub fn start_background_monitor(
     state_clone: Arc<RwLock<DaemonState>>,
@@ -328,7 +559,8 @@ pub fn start_background_monitor(
     os_version_for_loop: String,
     has_podman: bool,
     has_docker: bool,
-) {
+    cancel_token: CancellationToken,
+) -> JoinHandle<()> {
     spawn(async move {
         let mut sys = System::new();
         let mut iter_count: u32 = 0;
@@ -348,6 +580,10 @@ pub fn start_background_monitor(
         let mut metrics_tick: u32 = 0;
 
         loop {
+            if cancel_token.is_cancelled() {
+                break;
+            }
+
             // Reap only explicitly tracked detached sandbox PIDs (R18)
             system::reap_tracked_sandbox_pids();
 
@@ -396,18 +632,23 @@ pub fn start_background_monitor(
                 for mut p in fast_procs {
                     let pid_val = Pid::from_u32(p.pid);
                     if sys.refresh_process(pid_val)
-                        && let Some(sp) = sys.process(pid_val) {
-                            p.cpu = sp.cpu_usage() as f64 / cpu_divisor;
-                            p.mem = if total_mem > 0 {
-                                (sp.memory() as f64 / total_mem as f64) * 100.0
-                            } else {
-                                0.0
-                            };
-                            p.rss = sp.memory() / 1024;
-                            p.started_at =
-                                Some(webergency_stack_core::rt::time::UtcDateTime::from_unix_secs(sp.start_time()).to_rfc3339());
-                            p.uptime = None;
-                        }
+                        && let Some(sp) = sys.process(pid_val)
+                    {
+                        p.cpu = sp.cpu_usage() as f64 / cpu_divisor;
+                        p.mem = if total_mem > 0 {
+                            (sp.memory() as f64 / total_mem as f64) * 100.0
+                        } else {
+                            0.0
+                        };
+                        p.rss = sp.memory() / 1024;
+                        p.started_at = Some(
+                            webergency_stack_core::rt::time::UtcDateTime::from_unix_secs(
+                                sp.start_time(),
+                            )
+                            .to_rfc3339(),
+                        );
+                        p.uptime = None;
+                    }
                     procs.push(p);
                 }
                 Arc::new(procs)
@@ -421,18 +662,19 @@ pub fn start_background_monitor(
             for inst in &instances {
                 let current = (inst.status.clone(), inst.pid);
                 if let Some(prev) = previous_instance_statuses.get(&inst.id)
-                    && *prev != current {
-                        broadcast_event(
-                            &state_clone,
-                            DaemonEvent::InstanceStatusChanged {
-                                id: inst.id.clone(),
-                                status: inst.status.clone(),
-                                pid: inst.pid,
-                                started_at: inst.started_at.clone(),
-                                uptime: inst.uptime,
-                            },
-                        );
-                    }
+                    && *prev != current
+                {
+                    broadcast_event(
+                        &state_clone,
+                        DaemonEvent::InstanceStatusChanged {
+                            id: inst.id.clone(),
+                            status: inst.status.clone(),
+                            pid: inst.pid,
+                            started_at: inst.started_at.clone(),
+                            uptime: inst.uptime,
+                        },
+                    );
+                }
                 previous_instance_statuses.insert(inst.id.clone(), current);
             }
             previous_instance_statuses.retain(|id, _| instances.iter().any(|i| i.id == *id));
@@ -469,7 +711,8 @@ pub fn start_background_monitor(
                 disk_tick = 0;
             }
 
-            let should_watch_services = is_any_updating || (client_attached && client_wants_services);
+            let should_watch_services =
+                is_any_updating || (client_attached && client_wants_services);
             if should_watch_services {
                 let service_threshold = if client_attached { 10 } else { 300 };
                 service_tick += 1;
@@ -487,11 +730,12 @@ pub fn start_background_monitor(
                 conn_tick = 0;
                 for instance in &instances {
                     if let Some(instance_pid) = instance.pid
-                        && instance.status == "RUNNING" {
-                            let current_conns =
-                                system::get_pod_connections(instance_pid, &last_processes).await;
-                            all_instance_conns.insert(instance.id.clone(), current_conns);
-                        }
+                        && instance.status == "RUNNING"
+                    {
+                        let current_conns =
+                            system::get_pod_connections(instance_pid, &last_processes).await;
+                        all_instance_conns.insert(instance.id.clone(), current_conns);
+                    }
                 }
             }
 
@@ -516,12 +760,15 @@ pub fn start_background_monitor(
                         continue;
                     }
 
-                    if entry.enabled && entry.events.started.is_some() && entry.events.stopped.is_none()
+                    if entry.enabled
+                        && entry.events.started.is_some()
+                        && entry.events.stopped.is_none()
                     {
                         let policy = entry.restart_policy.as_deref().unwrap_or("on-failure");
                         if policy == "no" || policy == "never" {
                             if entry.crash_diagnosis.is_none()
-                                && let Some(diag) = system::inspect_container_exit_diagnosis(inst_id)
+                                && let Some(diag) =
+                                    system::inspect_container_exit_diagnosis(inst_id)
                             {
                                 entry.last_exit_code = Some(diag.exit_code);
                                 entry.crash_diagnosis = Some(diag.summary);
@@ -655,132 +902,119 @@ pub fn start_background_monitor(
                 let mut nginx_sync_ids: Vec<String> = Vec::new();
 
                 for (inst_id, entry) in reg.iter_mut() {
-                    if entry.enabled && entry.events.started.is_some() && entry.events.stopped.is_none()
+                    if entry.enabled
+                        && entry.events.started.is_some()
+                        && entry.events.stopped.is_none()
                         && let Some(ref sb) = entry.sandbox
-                            && let Some(ref hc) = sb.health_check {
-                                let base_port = hc
-                                    .port
-                                    .or_else(|| {
-                                        sb.ports.keys().next().and_then(|k| k.parse::<u16>().ok())
+                        && let Some(ref hc) = sb.health_check
+                    {
+                        let base_port = hc
+                            .port
+                            .or_else(|| sb.ports.keys().next().and_then(|k| k.parse::<u16>().ok()))
+                            .unwrap_or(80);
+                        let timeout = std::cmp::max(hc.timeout_seconds, 1) as u64;
+                        let expected_status = hc.expected_status;
+                        let (_, container_ip) = system::get_sandbox_ips(sb.id);
+
+                        let replica_targets: Vec<(usize, String)> = if let Some(ref rep) =
+                            sb.replicas
+                        {
+                            let count = std::cmp::max(rep.count, 1) as usize;
+                            let step = rep.port_step;
+                            if count > 1 && rep.mode == "pod" {
+                                (0..count)
+                                    .map(|idx| {
+                                        let s_id = sb
+                                            .replica_sandboxes
+                                            .as_ref()
+                                            .and_then(|sbxs| sbxs.get(idx).copied())
+                                            .unwrap_or(sb.id + idx as u32);
+                                        let (_, pod_ip) = system::get_sandbox_ips(s_id);
+                                        let port = base_port + (idx as u16 * step);
+                                        (idx, format!("http://{}:{}{}", pod_ip, port, hc.path))
                                     })
-                                    .unwrap_or(80);
-                                let timeout = std::cmp::max(hc.timeout_seconds, 1) as u64;
-                                let expected_status = hc.expected_status;
-                                let (_, container_ip) = system::get_sandbox_ips(sb.id);
-
-                                let replica_targets: Vec<(usize, String)> =
-                                    if let Some(ref rep) = sb.replicas {
-                                        let count = std::cmp::max(rep.count, 1) as usize;
-                                        let step = rep.port_step;
-                                        if count > 1 && rep.mode == "pod" {
-                                            (0..count)
-                                                .map(|idx| {
-                                                    let s_id = sb
-                                                        .replica_sandboxes
-                                                        .as_ref()
-                                                        .and_then(|sbxs| sbxs.get(idx).copied())
-                                                        .unwrap_or(sb.id + idx as u32);
-                                                    let (_, pod_ip) = system::get_sandbox_ips(s_id);
-                                                    let port = base_port + (idx as u16 * step);
-                                                    (idx, format!("http://{}:{}{}", pod_ip, port, hc.path))
-                                                })
-                                                .collect()
-                                        } else if count > 1 && rep.mode == "process" {
-                                            (0..count)
-                                                .map(|idx| {
-                                                    let port = base_port + (idx as u16 * step);
-                                                    (
-                                                        idx,
-                                                        format!(
-                                                            "http://{}:{}{}",
-                                                            container_ip, port, hc.path
-                                                        ),
-                                                    )
-                                                })
-                                                .collect()
-                                        } else {
-                                            vec![(
-                                                0,
-                                                format!(
-                                                    "http://{}:{}{}",
-                                                    container_ip, base_port, hc.path
-                                                ),
-                                            )]
-                                        }
-                                    } else {
-                                        vec![(
-                                            0,
-                                            format!(
-                                                "http://{}:{}{}",
-                                                container_ip, base_port, hc.path
-                                            ),
-                                        )]
-                                    };
-
-                                let probe_results: Vec<(usize, bool)> =
-                                    spawn_blocking(move || {
-                                        let probe_client = webergency_stack_core::net::http::HttpClient::new()
-                                            .timeout(Duration::from_secs(timeout));
-                                        replica_targets
-                                            .into_iter()
-                                            .map(|(idx, url)| {
-                                                let status = probe_client
-                                                    .get(&url)
-                                                    .map(|res| res.status())
-                                                    .unwrap_or(0);
-                                                (idx, status == expected_status)
-                                            })
-                                            .collect()
+                                    .collect()
+                            } else if count > 1 && rep.mode == "process" {
+                                (0..count)
+                                    .map(|idx| {
+                                        let port = base_port + (idx as u16 * step);
+                                        (
+                                            idx,
+                                            format!("http://{}:{}{}", container_ip, port, hc.path),
+                                        )
                                     })
-                                    .await
-                                    .unwrap_or_default();
-
-                                let total_reps = probe_results.len();
-                                let healthy_reps =
-                                    probe_results.iter().filter(|(_, ok)| *ok).count();
-
-                                let mut rep_map = entry.replica_health.clone().unwrap_or_default();
-                                let mut rep_health_changed = false;
-                                for (idx, ok) in &probe_results {
-                                    let status_str = if *ok { "HEALTHY" } else { "UNHEALTHY" };
-                                    let old =
-                                        rep_map.insert(idx.to_string(), status_str.to_string());
-                                    if old.as_deref() != Some(status_str) {
-                                        rep_health_changed = true;
-                                    }
-                                }
-                                entry.replica_health = Some(rep_map);
-
-                                let new_status = if total_reps == 0 {
-                                    "UNHEALTHY".to_string()
-                                } else if healthy_reps == total_reps {
-                                    "HEALTHY".to_string()
-                                } else if healthy_reps > 0 {
-                                    format!("DEGRADED ({}/{})", healthy_reps, total_reps)
-                                } else {
-                                    "UNHEALTHY".to_string()
-                                };
-
-                                if entry.health_status.as_deref() != Some(&new_status)
-                                    || rep_health_changed
-                                {
-                                    if entry.health_status.as_deref() != Some(&new_status) {
-                                        entry.health_status = Some(new_status.clone());
-                                        broadcast_event(
-                                            &state_clone,
-                                            DaemonEvent::InstanceHealthChanged {
-                                                id: inst_id.clone(),
-                                                health_status: new_status,
-                                                message: None,
-                                            },
-                                        );
-                                    }
-                                    if rep_health_changed {
-                                        nginx_sync_ids.push(inst_id.clone());
-                                    }
-                                    reg_changed = true;
-                                }
+                                    .collect()
+                            } else {
+                                vec![(
+                                    0,
+                                    format!("http://{}:{}{}", container_ip, base_port, hc.path),
+                                )]
                             }
+                        } else {
+                            vec![(
+                                0,
+                                format!("http://{}:{}{}", container_ip, base_port, hc.path),
+                            )]
+                        };
+
+                        let probe_results: Vec<(usize, bool)> = spawn_blocking(move || {
+                            let probe_client = webergency_stack_core::net::http::HttpClient::new()
+                                .timeout(Duration::from_secs(timeout));
+                            replica_targets
+                                .into_iter()
+                                .map(|(idx, url)| {
+                                    let status =
+                                        probe_client.get(&url).map(|res| res.status()).unwrap_or(0);
+                                    (idx, status == expected_status)
+                                })
+                                .collect()
+                        })
+                        .await
+                        .unwrap_or_default();
+
+                        let total_reps = probe_results.len();
+                        let healthy_reps = probe_results.iter().filter(|(_, ok)| *ok).count();
+
+                        let mut rep_map = entry.replica_health.clone().unwrap_or_default();
+                        let mut rep_health_changed = false;
+                        for (idx, ok) in &probe_results {
+                            let status_str = if *ok { "HEALTHY" } else { "UNHEALTHY" };
+                            let old = rep_map.insert(idx.to_string(), status_str.to_string());
+                            if old.as_deref() != Some(status_str) {
+                                rep_health_changed = true;
+                            }
+                        }
+                        entry.replica_health = Some(rep_map);
+
+                        let new_status = if total_reps == 0 {
+                            "UNHEALTHY".to_string()
+                        } else if healthy_reps == total_reps {
+                            "HEALTHY".to_string()
+                        } else if healthy_reps > 0 {
+                            format!("DEGRADED ({}/{})", healthy_reps, total_reps)
+                        } else {
+                            "UNHEALTHY".to_string()
+                        };
+
+                        if entry.health_status.as_deref() != Some(&new_status) || rep_health_changed
+                        {
+                            if entry.health_status.as_deref() != Some(&new_status) {
+                                entry.health_status = Some(new_status.clone());
+                                broadcast_event(
+                                    &state_clone,
+                                    DaemonEvent::InstanceHealthChanged {
+                                        id: inst_id.clone(),
+                                        health_status: new_status,
+                                        message: None,
+                                    },
+                                );
+                            }
+                            if rep_health_changed {
+                                nginx_sync_ids.push(inst_id.clone());
+                            }
+                            reg_changed = true;
+                        }
+                    }
                 }
 
                 if reg_changed {
@@ -987,87 +1221,60 @@ pub fn start_background_monitor(
                     "osVersion".into(),
                     webergency_stack_core::codec::ConfigValue::String(os_version_for_loop.clone()),
                 );
-                snapshot.insert("hasPodman".into(), webergency_stack_core::codec::ConfigValue::Bool(has_podman));
-                snapshot.insert("hasDocker".into(), webergency_stack_core::codec::ConfigValue::Bool(has_docker));
+                snapshot.insert(
+                    "hasPodman".into(),
+                    webergency_stack_core::codec::ConfigValue::Bool(has_podman),
+                );
+                snapshot.insert(
+                    "hasDocker".into(),
+                    webergency_stack_core::codec::ConfigValue::Bool(has_docker),
+                );
                 snapshot.insert(
                     "configuredRuntime".into(),
                     config_for_loop.runtime.to_json(),
                 );
-                snapshot.insert(
-                    "apiBind".into(),
-                    config_for_loop.api_bind.to_json(),
-                );
+                snapshot.insert("apiBind".into(), config_for_loop.api_bind.to_json());
                 snapshot.insert(
                     "instancesPath".into(),
                     config_for_loop.instances_path.to_json(),
                 );
-                snapshot.insert(
-                    "cpuLimit".into(),
-                    config_for_loop.cpu_limit.to_json(),
-                );
-                snapshot.insert(
-                    "memoryLimit".into(),
-                    config_for_loop.memory_limit.to_json(),
-                );
-                snapshot.insert(
-                    "npm".into(),
-                    config_for_loop.npm.to_json(),
-                );
-                snapshot.insert(
-                    "cpuPercentages".into(),
-                    cpu_percentages.to_json(),
-                );
-                snapshot.insert(
-                    "memoryStats".into(),
-                    memory_stats.to_json(),
-                );
+                snapshot.insert("cpuLimit".into(), config_for_loop.cpu_limit.to_json());
+                snapshot.insert("memoryLimit".into(), config_for_loop.memory_limit.to_json());
+                snapshot.insert("npm".into(), config_for_loop.npm.to_json());
+                snapshot.insert("cpuPercentages".into(), cpu_percentages.to_json());
+                snapshot.insert("memoryStats".into(), memory_stats.to_json());
                 let procs_to_serialize = if client_wants_processes {
                     &*last_processes
                 } else {
                     &[] as &[system::ProcessInfo]
                 };
-                snapshot.insert(
-                    "processes".into(),
-                    procs_to_serialize.to_json(),
-                );
-                snapshot.insert(
-                    "instances".into(),
-                    instances.to_json(),
-                );
-                snapshot.insert(
-                    "services".into(),
-                    cached_services.to_json(),
-                );
-                snapshot.insert(
-                    "disks".into(),
-                    cached_disks.to_json(),
-                );
-                snapshot.insert(
-                    "loadAverage".into(),
-                    load_average.to_json(),
-                );
-                let host_boot_time =
-                    webergency_stack_core::rt::time::UtcDateTime::now() - std::time::Duration::from_secs(uptime);
+                snapshot.insert("processes".into(), procs_to_serialize.to_json());
+                snapshot.insert("instances".into(), instances.to_json());
+                snapshot.insert("services".into(), cached_services.to_json());
+                snapshot.insert("disks".into(), cached_disks.to_json());
+                snapshot.insert("loadAverage".into(), load_average.to_json());
+                let host_boot_time = webergency_stack_core::rt::time::UtcDateTime::now()
+                    - std::time::Duration::from_secs(uptime);
                 let host_started_at = host_boot_time.to_rfc3339();
-                snapshot.insert(
-                    "startedAt".into(),
-                    host_started_at.to_json(),
-                );
-                snapshot.insert(
-                    "packages".into(),
-                    packages.to_json(),
-                );
-                snapshot.insert(
-                    "certificates".into(),
-                    cached_certs.to_json(),
-                );
+                snapshot.insert("startedAt".into(), host_started_at.to_json());
+                snapshot.insert("packages".into(), packages.to_json());
+                snapshot.insert("certificates".into(), cached_certs.to_json());
                 snapshot.insert(
                     "selectedConnections".into(),
                     webergency_stack_core::codec::ConfigValue::Array(vec![]),
                 );
-                snapshot.insert("instanceLogLines".into(), webergency_stack_core::codec::ConfigValue::Array(vec![]));
-                snapshot.insert("aetherLogLines".into(), webergency_stack_core::codec::ConfigValue::Array(vec![]));
-                snapshot.insert("instanceHistory".into(), webergency_stack_core::codec::ConfigValue::Array(vec![]));
+                snapshot.insert(
+                    "instanceLogLines".into(),
+                    webergency_stack_core::codec::ConfigValue::Array(vec![]),
+                );
+                snapshot.insert(
+                    "aetherLogLines".into(),
+                    webergency_stack_core::codec::ConfigValue::Array(vec![]),
+                );
+                snapshot.insert(
+                    "instanceHistory".into(),
+                    webergency_stack_core::codec::ConfigValue::Array(vec![]),
+                );
                 snapshot.insert(
                     "instanceNetworkHistory".into(),
                     webergency_stack_core::codec::ConfigValue::Array(vec![]),
@@ -1078,7 +1285,125 @@ pub fn start_background_monitor(
             }
 
             let sleep_ms = if client_attached { 1000 } else { 2500 };
-            sleep(Duration::from_millis(sleep_ms)).await;
+            select! {
+                _ = cancel_token.cancelled() => {
+                    break;
+                },
+                _ = sleep(Duration::from_millis(sleep_ms)) => {},
+            }
         }
-    });
+    })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::state::SignInRateLimiter;
+    use std::collections::{BTreeMap, HashSet};
+    use std::io::Write;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    use std::sync::Mutex;
+
+    fn dummy_daemon_state(cancel_token: CancellationToken) -> Arc<RwLock<DaemonState>> {
+        let dir = std::env::temp_dir().join(format!(
+            "aether-mon-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let (event_tx, _) = webergency_stack_core::rt::sync::broadcast::channel(8);
+        Arc::new(RwLock::new(DaemonState {
+            instance_history: HashMap::new(),
+            instance_network_history: HashMap::new(),
+            previous_connections: HashMap::new(),
+            instances: Arc::new(Vec::new()),
+            cached_snapshot: Arc::new(BTreeMap::new()),
+            last_client_active: std::sync::atomic::AtomicU64::new(0),
+            updating_instances: Arc::new(Mutex::new(HashSet::new())),
+            client_wants_services: std::sync::atomic::AtomicBool::new(false),
+            client_wants_processes: std::sync::atomic::AtomicBool::new(false),
+            last_crash_restart: HashMap::new(),
+            restarting_instances: HashSet::new(),
+            event_tx,
+            identity: Arc::new(system::IdentityStore::open(dir)),
+            machine_token: None,
+            sign_in_limiter: Arc::new(SignInRateLimiter::new()),
+            argon2_semaphore: Arc::new(webergency_stack_core::rt::sync::Semaphore::new(2)),
+            cancel_token,
+        }))
+    }
+
+    #[test]
+    fn event_monitor_process_kills_and_reaps_child_on_cancellation() {
+        let cancel_token = CancellationToken::new();
+        let state = dummy_daemon_state(cancel_token.clone());
+        let cancel_trigger = cancel_token.clone();
+
+        let killer_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            cancel_trigger.cancel();
+        });
+
+        let started = std::time::Instant::now();
+        let (child_pid, was_cancelled) =
+            run_event_monitor_process("/bin/sleep", &["30"], &state, &cancel_token)
+                .expect("spawn /bin/sleep monitor substitute");
+        killer_thread.join().unwrap();
+
+        assert!(was_cancelled, "expected cancellation exit");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "monitor process should terminate promptly on cancellation"
+        );
+        assert!(
+            !webergency_stack_core::sys::service::is_pid_alive(child_pid),
+            "monitor child PID {} must be killed and reaped without zombies",
+            child_pid
+        );
+    }
+
+    #[test]
+    fn poll_nonblocking_lines_reads_frames_and_wakes_on_cancel() {
+        unsafe extern "C" {
+            fn pipe(fds: *mut std::ffi::c_int) -> std::ffi::c_int;
+        }
+
+        let mut fds = [-1i32; 2];
+        // SAFETY: `fds` points to a 2-element array for POSIX `pipe(2)`.
+        assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
+
+        // SAFETY: `fds[0]` and `fds[1]` are newly created valid pipe descriptors.
+        let mut reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        // SAFETY: `fds[1]` is the write end of the newly created pipe.
+        let mut writer = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+        set_fd_nonblocking(reader.as_raw_fd()).unwrap();
+
+        let cancel_token = CancellationToken::new();
+        let cancel_for_writer = cancel_token.clone();
+
+        let writer_handle = std::thread::spawn(move || {
+            writeln!(writer, "alpha-line").unwrap();
+            writeln!(writer, "beta-line").unwrap();
+            writer.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(120));
+            cancel_for_writer.cancel();
+            // Keep `writer` open until after `cancel()` to prove `poll(2)` wakes on an idle fd!
+            std::thread::sleep(Duration::from_millis(150));
+            drop(writer);
+        });
+
+        let mut seen = Vec::new();
+        let exit = poll_nonblocking_lines(&mut reader, &cancel_token, 50, true, |line| {
+            seen.push(line.to_string());
+        });
+
+        assert_eq!(exit, PollLoopExit::Cancelled);
+        assert_eq!(
+            seen,
+            vec!["alpha-line".to_string(), "beta-line".to_string()]
+        );
+        writer_handle.join().unwrap();
+    }
 }

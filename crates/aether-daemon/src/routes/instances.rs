@@ -1,13 +1,3 @@
-use std::path::Path;
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
-use webergency_stack_core::rt::task::{spawn, spawn_blocking};
-use webergency_stack_core::rt::sync::mpsc;
-use crate::web::{IntoResponse, Json, Path as AxumPath, Query, Response, State, StatusCode};
-use webergency_stack_core::codec::{ConfigValue, FromJson, ToJson};
-use webergency_stack_core::codec::json as json_engine;
-use webergency_stack_core::json;
-use aether_common::system;
 use crate::auth::{Caller, forbidden};
 use crate::procfs::{collect_managed_pids, is_aether_managed_pid};
 use crate::routes::system::{
@@ -16,13 +6,20 @@ use crate::routes::system::{
 };
 use crate::state::{
     ActionResponse, DaemonEvent, DaemonState, StartInstanceResponse, broadcast_event,
-    mark_instance_updating, read_state, sync_instance_state, unmark_instance_updating,
-    write_state,
+    mark_instance_updating, read_state, sync_instance_state, unmark_instance_updating, write_state,
 };
+use crate::web::{IntoResponse, Json, Path as AxumPath, Query, Response, State, StatusCode};
+use aether_common::system;
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use webergency_stack_core::codec::json as json_engine;
+use webergency_stack_core::codec::{ConfigValue, FromJson, ToJson};
+use webergency_stack_core::json;
+use webergency_stack_core::rt::sync::mpsc;
+use webergency_stack_core::rt::task::{spawn, spawn_blocking};
 
-pub(crate) fn resolve_valid_instance_id(
-    raw_id: &str,
-) -> Result<String, (StatusCode, String)> {
+pub(crate) fn resolve_valid_instance_id(raw_id: &str) -> Result<String, (StatusCode, String)> {
     let trimmed = raw_id.trim();
     if trimmed.is_empty() {
         return Err((
@@ -33,8 +30,7 @@ pub(crate) fn resolve_valid_instance_id(
     if let Err(err) = system::validate_safe_identifier(trimmed) {
         return Err((StatusCode::BAD_REQUEST, err));
     }
-    system::resolve_registered_instance_id(trimmed)
-        .map_err(|err| (StatusCode::NOT_FOUND, err))
+    system::resolve_registered_instance_id(trimmed).map_err(|err| (StatusCode::NOT_FOUND, err))
 }
 
 #[derive(Debug, Clone)]
@@ -47,7 +43,11 @@ pub struct StartPayload {
 impl FromJson for StartPayload {
     fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(StartPayload {
-            id: val.get_flexible("id").or_else(|| val.get_flexible("name")).and_then(|v| v.as_str().map(|s| s.to_string())).unwrap_or_default(),
+            id: val
+                .get_flexible("id")
+                .or_else(|| val.get_flexible("name"))
+                .and_then(|v| v.as_str().map(|s| s.to_string()))
+                .unwrap_or_default(),
             image: val.get_as_opt("image")?,
             command: val.get_as_opt("command")?,
         })
@@ -65,7 +65,10 @@ impl FromJson for PidPayload {
     fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(PidPayload {
             pid: val.get_or_default("pid"),
-            instance_id: val.get_flexible("instanceId").or_else(|| val.get_flexible("instance_id")).and_then(|v| v.as_str().map(|s| s.to_string())),
+            instance_id: val
+                .get_flexible("instanceId")
+                .or_else(|| val.get_flexible("instance_id"))
+                .and_then(|v| v.as_str().map(|s| s.to_string())),
             id: val.get_as_opt("id")?,
         })
     }
@@ -179,11 +182,10 @@ pub async fn handle_start(
     let id_for_task = id.clone();
     let img_for_task = image.clone();
     let cmd_for_task = command.clone();
-    let success = spawn_blocking(move || {
-        system::start_pod(&id_for_task, &img_for_task, &cmd_for_task)
-    })
-    .await
-    .unwrap_or(false);
+    let success =
+        spawn_blocking(move || system::start_pod(&id_for_task, &img_for_task, &cmd_for_task))
+            .await
+            .unwrap_or(false);
 
     system::log_audit(
         "INSTANCE_START",
@@ -209,7 +211,13 @@ pub async fn handle_start(
                     system::container::matches_instance_process(&p.command, &id_for_info, None)
                 })
                 .collect();
-            matching.sort_by_key(|p| if p.command.contains("aether-sandbox") { 0 } else { 1 });
+            matching.sort_by_key(|p| {
+                if p.command.contains("aether-sandbox") {
+                    0
+                } else {
+                    1
+                }
+            });
             let pid = matching.first().map(|p| p.pid);
             (started_at, pid, reg.len())
         })
@@ -329,8 +337,13 @@ pub async fn handle_stop(
                     system::container::matches_instance_process(&p.command, &inst_id_lookup, None)
                 })
                 .collect();
-            matching_procs
-                .sort_by_key(|p| if p.command.contains("aether-sandbox") { 0 } else { 1 });
+            matching_procs.sort_by_key(|p| {
+                if p.command.contains("aether-sandbox") {
+                    0
+                } else {
+                    1
+                }
+            });
             matching_procs.first().map(|rp| rp.pid)
         })
         .await
@@ -532,9 +545,7 @@ pub async fn handle_kill(
     }
 }
 
-pub async fn handle_get_instance_config_raw(
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub async fn handle_get_instance_config_raw(AxumPath(id): AxumPath<String>) -> Response {
     let id = match resolve_valid_instance_id(&id) {
         Ok(id) => id,
         Err((status, err)) => {
@@ -681,9 +692,7 @@ pub async fn handle_post_instance_config_raw(
     }
 }
 
-pub async fn handle_get_instance_env_raw(
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub async fn handle_get_instance_env_raw(AxumPath(id): AxumPath<String>) -> Response {
     let id = match resolve_valid_instance_id(&id) {
         Ok(id) => id,
         Err((status, err)) => {
@@ -761,7 +770,14 @@ pub async fn handle_post_instance_env_raw(
 
         let _ = system::resolve_instance_sandbox_config(&id);
 
-        system::log_audit("INSTANCE_ENV_UPDATE", "client", Some(&id), "SUCCESS", None, None);
+        system::log_audit(
+            "INSTANCE_ENV_UPDATE",
+            "client",
+            Some(&id),
+            "SUCCESS",
+            None,
+            None,
+        );
         ActionResponse {
             success: true,
             error: None,
@@ -782,9 +798,7 @@ pub async fn handle_post_instance_env_raw(
     }
 }
 
-pub async fn handle_get_instance_env_example_raw(
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub async fn handle_get_instance_env_example_raw(AxumPath(id): AxumPath<String>) -> Response {
     let id = match resolve_valid_instance_id(&id) {
         Ok(id) => id,
         Err((status, err)) => {
@@ -877,8 +891,12 @@ impl ToJson for CreateInstanceResponse {
     fn to_json(&self) -> ConfigValue {
         let mut map = std::collections::BTreeMap::new();
         map.insert("success".to_string(), self.success.to_json());
-        if let Some(ref v) = self.id { map.insert("id".to_string(), v.to_json()); }
-        if let Some(ref v) = self.error { map.insert("error".to_string(), v.to_json()); }
+        if let Some(ref v) = self.id {
+            map.insert("id".to_string(), v.to_json());
+        }
+        if let Some(ref v) = self.error {
+            map.insert("error".to_string(), v.to_json());
+        }
         ConfigValue::Object(map)
     }
 }
@@ -938,7 +956,8 @@ pub async fn handle_create_instance(
     let id_for_task = instance_id.clone();
     let ver_for_task = version.clone();
     let res = spawn_blocking(move || -> Result<String, String> {
-        let created_id = system::create_instance(&pkg_for_task, &id_for_task, ver_for_task.as_deref(), start)?;
+        let created_id =
+            system::create_instance(&pkg_for_task, &id_for_task, ver_for_task.as_deref(), start)?;
         system::set_instance_tenant(&created_id, &tenant_for_task);
         Ok(created_id)
     })
@@ -1050,14 +1069,10 @@ pub async fn handle_update_preview(
     };
     let version = payload.version;
 
-    let res = spawn_blocking(move || system::compute_migration_preview(&id, &version))
-        .await;
+    let res = spawn_blocking(move || system::compute_migration_preview(&id, &version)).await;
 
     match res {
-        Ok(Ok(preview)) => (
-            StatusCode::OK,
-            Json(preview.to_json()),
-        ),
+        Ok(Ok(preview)) => (StatusCode::OK, Json(preview.to_json())),
         Ok(Err(e)) => (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -1104,9 +1119,15 @@ impl ToJson for ResolveVersionResponse {
     fn to_json(&self) -> ConfigValue {
         let mut map = std::collections::BTreeMap::new();
         map.insert("success".to_string(), self.success.to_json());
-        if let Some(ref v) = self.version { map.insert("version".to_string(), v.to_json()); }
-        if let Some(ref v) = self.package { map.insert("package".to_string(), v.to_json()); }
-        if let Some(ref v) = self.error { map.insert("error".to_string(), v.to_json()); }
+        if let Some(ref v) = self.version {
+            map.insert("version".to_string(), v.to_json());
+        }
+        if let Some(ref v) = self.package {
+            map.insert("package".to_string(), v.to_json());
+        }
+        if let Some(ref v) = self.error {
+            map.insert("error".to_string(), v.to_json());
+        }
         ConfigValue::Object(map)
     }
 }
@@ -1115,17 +1136,18 @@ pub async fn handle_resolve_version(
     Json(payload): Json<ResolveVersionPayload>,
 ) -> (StatusCode, Json<ResolveVersionResponse>) {
     if let Some(ref raw_id) = payload.id
-        && let Err(err) = system::validate_safe_identifier(raw_id) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ResolveVersionResponse {
-                    success: false,
-                    version: None,
-                    package: None,
-                    error: Some(err),
-                }),
-            );
-        }
+        && let Err(err) = system::validate_safe_identifier(raw_id)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ResolveVersionResponse {
+                success: false,
+                version: None,
+                package: None,
+                error: Some(err),
+            }),
+        );
+    }
 
     let req_version = payload.version.unwrap_or_else(|| "latest".to_string());
     let res = spawn_blocking(move || {
@@ -1434,9 +1456,7 @@ pub async fn handle_update_instance(
                             percent: None,
                         },
                     );
-                    let _ = tx.send(
-                        json!({ "success": false, "error": err_msg }).to_string(),
-                    );
+                    let _ = tx.send(json!({ "success": false, "error": err_msg }).to_string());
                 }
             }
         });
@@ -1495,8 +1515,13 @@ pub async fn handle_update_instance(
                             system::container::matches_instance_process(&p.command, &id, None)
                         })
                         .collect();
-                    matching
-                        .sort_by_key(|p| if p.command.contains("aether-sandbox") { 0 } else { 1 });
+                    matching.sort_by_key(|p| {
+                        if p.command.contains("aether-sandbox") {
+                            0
+                        } else {
+                            1
+                        }
+                    });
                     matching.first().map(|p| p.pid)
                 };
                 broadcast_event(
@@ -1629,7 +1654,14 @@ pub async fn handle_remove_instance(
                     uptime: None,
                 },
             );
-            system::log_audit("INSTANCE_REMOVE", "client", Some(&id), "SUCCESS", None, None);
+            system::log_audit(
+                "INSTANCE_REMOVE",
+                "client",
+                Some(&id),
+                "SUCCESS",
+                None,
+                None,
+            );
             sync_instance_state(&state).await;
             Json(ActionResponse {
                 success: true,
@@ -1762,7 +1794,10 @@ impl FromJson for RestartInstancePayload {
         Ok(RestartInstancePayload {
             id: val.get_as("id")?,
             mode: val.get_as_opt("mode")?,
-            blue_green: val.get_flexible("blueGreen").or_else(|| val.get_flexible("blue_green")).and_then(|v| v.as_bool()),
+            blue_green: val
+                .get_flexible("blueGreen")
+                .or_else(|| val.get_flexible("blue_green"))
+                .and_then(|v| v.as_bool()),
             hard: val.get_as_opt("hard")?,
         })
     }
@@ -2031,9 +2066,7 @@ pub async fn handle_restart_instance(
                             })
                             .to_string(),
                         );
-                        let _ = tx.send(
-                            json!({ "success": false, "error": e }).to_string(),
-                        );
+                        let _ = tx.send(json!({ "success": false, "error": e }).to_string());
                     }
                     Err(e) => {
                         let err_msg = format!("Task join error: {}", e);
@@ -2045,9 +2078,7 @@ pub async fn handle_restart_instance(
                             })
                             .to_string(),
                         );
-                        let _ = tx.send(
-                            json!({ "success": false, "error": err_msg }).to_string(),
-                        );
+                        let _ = tx.send(json!({ "success": false, "error": err_msg }).to_string());
                     }
                 }
             });
@@ -2088,8 +2119,13 @@ pub async fn handle_restart_instance(
                             system::container::matches_instance_process(&p.command, &id, None)
                         })
                         .collect();
-                    matching
-                        .sort_by_key(|p| if p.command.contains("aether-sandbox") { 0 } else { 1 });
+                    matching.sort_by_key(|p| {
+                        if p.command.contains("aether-sandbox") {
+                            0
+                        } else {
+                            1
+                        }
+                    });
                     matching.first().map(|p| p.pid)
                 };
                 broadcast_event(
@@ -2164,8 +2200,13 @@ pub async fn handle_restart_instance(
                 })
                 .collect();
 
-            matching_procs
-                .sort_by_key(|p| if p.command.contains("aether-sandbox") { 0 } else { 1 });
+            matching_procs.sort_by_key(|p| {
+                if p.command.contains("aether-sandbox") {
+                    0
+                } else {
+                    1
+                }
+            });
 
             if let Some(rp) = matching_procs.first() {
                 let _ = system::stop_pod(rp.pid, &id_for_task);
@@ -2209,8 +2250,13 @@ pub async fn handle_restart_instance(
                             system::container::matches_instance_process(&p.command, &id, None)
                         })
                         .collect();
-                    matching
-                        .sort_by_key(|p| if p.command.contains("aether-sandbox") { 0 } else { 1 });
+                    matching.sort_by_key(|p| {
+                        if p.command.contains("aether-sandbox") {
+                            0
+                        } else {
+                            1
+                        }
+                    });
                     matching.first().map(|p| p.pid)
                 };
                 broadcast_event(
@@ -2405,22 +2451,20 @@ pub async fn handle_scale_instance(
         let config_path = instances_path.join(&id_for_cfg).join("config.json");
         if config_path.exists()
             && let Ok(content) = std::fs::read_to_string(&config_path)
-                && let Ok(mut config_val) = json_engine::from_str::<ConfigValue>(&content)
-                    && let ConfigValue::Object(ref mut obj) = config_val {
-                        obj.remove("variables");
-                        obj.insert(
-                            "replicas".to_string(),
-                            json!({
-                                "count": count_for_cfg,
-                                "mode": mode_for_cfg,
-                                "portStep": port_step,
-                            }),
-                        );
-                        let _ = std::fs::write(
-                            &config_path,
-                            json_engine::to_string_pretty(&config_val),
-                        );
-                    }
+            && let Ok(mut config_val) = json_engine::from_str::<ConfigValue>(&content)
+            && let ConfigValue::Object(ref mut obj) = config_val
+        {
+            obj.remove("variables");
+            obj.insert(
+                "replicas".to_string(),
+                json!({
+                    "count": count_for_cfg,
+                    "mode": mode_for_cfg,
+                    "portStep": port_step,
+                }),
+            );
+            let _ = std::fs::write(&config_path, json_engine::to_string_pretty(&config_val));
+        }
         system::save_instance_registry(&registry);
     })
     .await;
@@ -2574,7 +2618,9 @@ pub async fn handle_scale_instance(
                         Some(&id),
                         "SUCCESS",
                         None,
-                        Some(json!({ "count": target_count, "mode": mode_task, "state": "running" })),
+                        Some(
+                            json!({ "count": target_count, "mode": mode_task, "state": "running" }),
+                        ),
                     );
                     let _ = tx.send(
                         json!({
@@ -2637,9 +2683,7 @@ pub async fn handle_scale_instance(
                         })
                         .to_string(),
                     );
-                    let _ = tx.send(
-                        json!({ "success": false, "error": err_msg }).to_string(),
-                    );
+                    let _ = tx.send(json!({ "success": false, "error": err_msg }).to_string());
                 }
             }
         });
@@ -2675,8 +2719,13 @@ pub async fn handle_scale_instance(
                             system::container::matches_instance_process(&p.command, &id, None)
                         })
                         .collect();
-                    matching
-                        .sort_by_key(|p| if p.command.contains("aether-sandbox") { 0 } else { 1 });
+                    matching.sort_by_key(|p| {
+                        if p.command.contains("aether-sandbox") {
+                            0
+                        } else {
+                            1
+                        }
+                    });
                     matching.first().map(|p| p.pid)
                 };
                 broadcast_event(
@@ -2780,15 +2829,17 @@ impl ToJson for ActionResponseWithLogs {
     fn to_json(&self) -> ConfigValue {
         let mut map = std::collections::BTreeMap::new();
         map.insert("success".to_string(), self.success.to_json());
-        if let Some(ref v) = self.error { map.insert("error".to_string(), v.to_json()); }
-        if let Some(ref v) = self.logs { map.insert("logs".to_string(), v.to_json()); }
+        if let Some(ref v) = self.error {
+            map.insert("error".to_string(), v.to_json());
+        }
+        if let Some(ref v) = self.logs {
+            map.insert("logs".to_string(), v.to_json());
+        }
         ConfigValue::Object(map)
     }
 }
 
-pub async fn handle_instance_logs(
-    Json(payload): Json<InstanceLogsPayload>,
-) -> Response {
+pub async fn handle_instance_logs(Json(payload): Json<InstanceLogsPayload>) -> Response {
     let id = match resolve_valid_instance_id(&payload.id) {
         Ok(id) => id,
         Err((status, err)) => {
@@ -2846,40 +2897,35 @@ pub async fn handle_instance_logs(
     }
 }
 
-pub struct LogsStreamQuery
-{
+pub struct LogsStreamQuery {
     pub replica: Option<usize>,
 }
 
-impl FromJson for LogsStreamQuery
-{
-    fn from_json( value: &ConfigValue ) -> Result<Self, webergency_stack_core::error::CodecError>
-    {
-        Ok( Self {
-            replica: value.get_as_opt( "replica" )?,
-        } )
+impl FromJson for LogsStreamQuery {
+    fn from_json(value: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
+        Ok(Self {
+            replica: value.get_as_opt("replica")?,
+        })
     }
 }
 
 pub async fn handle_instance_logs_stream(
+    State(state): State<Arc<RwLock<DaemonState>>>,
     AxumPath(id): AxumPath<String>,
     Query(query): Query<LogsStreamQuery>,
 ) -> Response {
     let resolved_id = match resolve_valid_instance_id(&id) {
         Ok(id) => id,
         Err((status, err)) => {
-            return (
-                status,
-                Json(json!({ "success": false, "error": err })),
-            )
-                .into_response();
+            return (status, Json(json!({ "success": false, "error": err }))).into_response();
         }
     };
 
+    let cancel_token = read_state(&state).cancel_token.clone();
     let config = system::load_daemon_config();
     let instances_path = std::path::Path::new(&config.instances_path);
     let log_path = instances_path.join(&resolved_id).join("instance.log");
-    create_log_stream_filtered(log_path, query.replica)
+    create_log_stream_filtered(log_path, query.replica, cancel_token)
         .await
         .into_response()
 }
@@ -2895,7 +2941,10 @@ impl FromJson for BackupPayload {
     fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(BackupPayload {
             id: val.get_as("id")?,
-            output_path: val.get_flexible("outputPath").or_else(|| val.get_flexible("output_path")).and_then(|v| v.as_str().map(|s| s.to_string())),
+            output_path: val
+                .get_flexible("outputPath")
+                .or_else(|| val.get_flexible("output_path"))
+                .and_then(|v| v.as_str().map(|s| s.to_string())),
             passphrase: val.get_as_opt("passphrase")?,
         })
     }
@@ -2913,38 +2962,43 @@ impl ToJson for BackupResponse {
     fn to_json(&self) -> ConfigValue {
         let mut map = std::collections::BTreeMap::new();
         map.insert("success".to_string(), self.success.to_json());
-        if let Some(ref v) = self.path { map.insert("path".to_string(), v.to_json()); }
-        if let Some(ref v) = self.secrets_omitted { map.insert("secretsOmitted".to_string(), v.to_json()); }
-        if let Some(ref v) = self.error { map.insert("error".to_string(), v.to_json()); }
+        if let Some(ref v) = self.path {
+            map.insert("path".to_string(), v.to_json());
+        }
+        if let Some(ref v) = self.secrets_omitted {
+            map.insert("secretsOmitted".to_string(), v.to_json());
+        }
+        if let Some(ref v) = self.error {
+            map.insert("error".to_string(), v.to_json());
+        }
         ConfigValue::Object(map)
     }
 }
 
-pub async fn handle_instance_backup(
-    Json(payload): Json<BackupPayload>,
-) -> Response {
+pub async fn handle_instance_backup(Json(payload): Json<BackupPayload>) -> Response {
     if let Some(ref out_p) = payload.output_path
         && !out_p.trim().is_empty()
-            && let Err(err) = system::resolve_managed_backup_path(Path::new(out_p)) {
-                system::log_audit(
-                    "BACKUP_CREATE",
-                    "client",
-                    Some(payload.id.trim()),
-                    "FAILURE",
-                    Some(&err),
-                    Some(json!({ "outputPath": out_p })),
-                );
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(BackupResponse {
-                        success: false,
-                        path: None,
-                        secrets_omitted: None,
-                        error: Some(err),
-                    }),
-                )
-                    .into_response();
-            }
+        && let Err(err) = system::resolve_managed_backup_path(Path::new(out_p))
+    {
+        system::log_audit(
+            "BACKUP_CREATE",
+            "client",
+            Some(payload.id.trim()),
+            "FAILURE",
+            Some(&err),
+            Some(json!({ "outputPath": out_p })),
+        );
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(BackupResponse {
+                success: false,
+                path: None,
+                secrets_omitted: None,
+                error: Some(err),
+            }),
+        )
+            .into_response();
+    }
 
     let id = match resolve_valid_instance_id(&payload.id) {
         Ok(id) => id,
@@ -3035,7 +3089,11 @@ pub struct RestorePayload {
 impl FromJson for RestorePayload {
     fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(RestorePayload {
-            backup_path: val.get_flexible("backupPath").or_else(|| val.get_flexible("backup_path")).and_then(|v| v.as_str().map(|s| s.to_string())).unwrap_or_default(),
+            backup_path: val
+                .get_flexible("backupPath")
+                .or_else(|| val.get_flexible("backup_path"))
+                .and_then(|v| v.as_str().map(|s| s.to_string()))
+                .unwrap_or_default(),
             passphrase: val.get_as_opt("passphrase")?,
         })
     }
@@ -3052,15 +3110,17 @@ impl ToJson for RestoreResponse {
     fn to_json(&self) -> ConfigValue {
         let mut map = std::collections::BTreeMap::new();
         map.insert("success".to_string(), self.success.to_json());
-        if let Some(ref v) = self.instance_id { map.insert("instanceId".to_string(), v.to_json()); }
-        if let Some(ref v) = self.error { map.insert("error".to_string(), v.to_json()); }
+        if let Some(ref v) = self.instance_id {
+            map.insert("instanceId".to_string(), v.to_json());
+        }
+        if let Some(ref v) = self.error {
+            map.insert("error".to_string(), v.to_json());
+        }
         ConfigValue::Object(map)
     }
 }
 
-pub async fn handle_instance_restore(
-    Json(payload): Json<RestorePayload>,
-) -> Response {
+pub async fn handle_instance_restore(Json(payload): Json<RestorePayload>) -> Response {
     if payload.backup_path.trim().is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -3150,55 +3210,51 @@ pub async fn handle_instance_restore(
 }
 
 #[derive(Debug, Clone)]
-pub struct ListBackupsResponse
-{
+pub struct ListBackupsResponse {
     pub success: bool,
     pub backups: Vec<system::BackupArchiveInfo>,
     pub error: Option<String>,
 }
 
-impl ToJson for ListBackupsResponse
-{
-    fn to_json(&self) -> ConfigValue
-    {
+impl ToJson for ListBackupsResponse {
+    fn to_json(&self) -> ConfigValue {
         let mut map = std::collections::BTreeMap::new();
         map.insert("success".to_string(), self.success.to_json());
         map.insert("backups".to_string(), self.backups.to_json());
-        if let Some(ref v) = self.error { map.insert("error".to_string(), v.to_json()); }
+        if let Some(ref v) = self.error {
+            map.insert("error".to_string(), v.to_json());
+        }
         ConfigValue::Object(map)
     }
 }
 
-pub async fn handle_list_backups() -> Response
-{
-    let res = spawn_blocking( system::list_managed_backups ).await;
+pub async fn handle_list_backups() -> Response {
+    let res = spawn_blocking(system::list_managed_backups).await;
 
-    match res
-    {
-        Ok( Ok( backups ) ) => Json( ListBackupsResponse {
+    match res {
+        Ok(Ok(backups)) => Json(ListBackupsResponse {
             success: true,
             backups,
             error: None,
-        } )
+        })
         .into_response(),
-        Ok( Err( e ) ) => (
+        Ok(Err(e)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json( ListBackupsResponse {
+            Json(ListBackupsResponse {
                 success: false,
                 backups: Vec::new(),
-                error: Some( e ),
-            } ),
+                error: Some(e),
+            }),
         )
             .into_response(),
-        Err( e ) => (
+        Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json( ListBackupsResponse {
+            Json(ListBackupsResponse {
                 success: false,
                 backups: Vec::new(),
-                error: Some( format!( "Join error: {}", e ) ),
-            } ),
+                error: Some(format!("Join error: {}", e)),
+            }),
         )
             .into_response(),
     }
 }
-

@@ -1,24 +1,23 @@
+use aether_common::system;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use aether_common::system;
 
 pub struct StagedEnvFile {
     pub path: PathBuf,
 }
 
 impl StagedEnvFile {
-    pub fn create(
-        instance_id: &str,
-        variables: &HashMap<String, String>,
-    ) -> Option<Self> {
+    pub fn create(instance_id: &str, variables: &HashMap<String, String>) -> Option<Self> {
         system::validate_safe_identifier(instance_id).ok()?;
         #[cfg(target_os = "linux")]
         let target_dir = {
             let shm = Path::new("/dev/shm");
             if !shm.is_dir() {
-                eprintln!("[aether-sandbox] CRITICAL: /dev/shm is unavailable; refusing to stage secrets to disk");
+                eprintln!(
+                    "[aether-sandbox] CRITICAL: /dev/shm is unavailable; refusing to stage secrets to disk"
+                );
                 return None;
             }
             shm.to_path_buf()
@@ -45,7 +44,8 @@ impl StagedEnvFile {
             return None;
         }
 
-        let random_bytes = webergency_stack_core::security::crypto::random_bytes(16).unwrap_or_else(|_| vec![0u8; 16]);
+        let random_bytes = webergency_stack_core::security::crypto::random_bytes(16)
+            .unwrap_or_else(|_| vec![0u8; 16]);
         let rand_hex = webergency_stack_core::security::crypto::to_hex(&random_bytes);
 
         let filename = format!("aether_{}_{}.env", instance_id, rand_hex);

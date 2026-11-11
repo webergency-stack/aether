@@ -1,16 +1,22 @@
+use crate::routes::system::default_sse_keepalive;
+use crate::state::{DaemonState, read_state};
+use crate::web::{
+    CancellationToken, IntoResponse, Json, Path as AxumPath, Query, Response, Sse, State,
+    StatusCode,
+};
+use aether_common::system;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use webergency_stack_core::rt::task::{spawn, spawn_blocking};
-use webergency_stack_core::rt::sync::mpsc;
-use webergency_stack_core::rt::time::{interval, MissedTickBehavior};
-use webergency_stack_core::rt::select;
-use aether_common::system;
-use webergency_stack_core::codec::{ConfigValue, FromJson, ToJson};
 use webergency_stack_core::codec::json as json_engine;
+use webergency_stack_core::codec::{ConfigValue, FromJson, ToJson};
 use webergency_stack_core::json;
-use crate::web::{IntoResponse, Json, Path as AxumPath, Query, Response, StatusCode};
+use webergency_stack_core::rt::select;
+use webergency_stack_core::rt::sync::mpsc;
+use webergency_stack_core::rt::task::{spawn, spawn_blocking};
+use webergency_stack_core::rt::time::{MissedTickBehavior, interval};
 
 #[derive(Debug, Clone)]
 pub struct UpdateAllowlistPayload {
@@ -43,14 +49,14 @@ impl ToJson for AllowlistResponse {
         map.insert("success".to_string(), self.success.to_json());
         map.insert("allowedDomains".to_string(), self.allowed_domains.to_json());
         map.insert("allowedIPs".to_string(), self.allowed_ips.to_json());
-        if let Some(ref v) = self.error { map.insert("error".to_string(), v.to_json()); }
+        if let Some(ref v) = self.error {
+            map.insert("error".to_string(), v.to_json());
+        }
         ConfigValue::Object(map)
     }
 }
 
-pub async fn handle_get_allowlist(
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+pub async fn handle_get_allowlist(AxumPath(id): AxumPath<String>) -> Response {
     let id = match crate::routes::instances::resolve_valid_instance_id(&id) {
         Ok(id) => id,
         Err((status, err)) => {
@@ -76,36 +82,38 @@ pub async fn handle_get_allowlist(
 
         if config_path.exists()
             && let Ok(content) = std::fs::read_to_string(&config_path)
-                && let Ok(val) = json_engine::from_str::<ConfigValue>(&content) {
-                    if let Some(doms) = val
-                        .get("allowedDomains")
-                        .or_else(|| val.get("domains"))
-                        .and_then(|v| v.as_array())
-                    {
-                        allowed_domains = doms
-                            .iter()
-                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                            .collect();
-                    }
-                    if let Some(ips) = val
-                        .get("allowedIPs")
-                        .or_else(|| val.get("ips"))
-                        .and_then(|v| v.as_array())
-                    {
-                        allowed_ips = ips
-                            .iter()
-                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                            .collect();
-                    }
-                }
+            && let Ok(val) = json_engine::from_str::<ConfigValue>(&content)
+        {
+            if let Some(doms) = val
+                .get("allowedDomains")
+                .or_else(|| val.get("domains"))
+                .and_then(|v| v.as_array())
+            {
+                allowed_domains = doms
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect();
+            }
+            if let Some(ips) = val
+                .get("allowedIPs")
+                .or_else(|| val.get("ips"))
+                .and_then(|v| v.as_array())
+            {
+                allowed_ips = ips
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect();
+            }
+        }
 
         if allowed_domains.is_empty() && allowed_ips.is_empty() {
             let registry = system::load_instance_registry();
             if let Some(entry) = registry.get(&id)
-                && let Some(ref sb) = entry.sandbox {
-                    allowed_domains = sb.allowed_domains.clone();
-                    allowed_ips = sb.allowed_ips.clone();
-                }
+                && let Some(ref sb) = entry.sandbox
+            {
+                allowed_domains = sb.allowed_domains.clone();
+                allowed_ips = sb.allowed_ips.clone();
+            }
         }
 
         AllowlistResponse {
@@ -132,9 +140,7 @@ pub async fn handle_get_allowlist(
     }
 }
 
-pub async fn handle_update_allowlist(
-    Json(payload): Json<UpdateAllowlistPayload>,
-) -> Response {
+pub async fn handle_update_allowlist(Json(payload): Json<UpdateAllowlistPayload>) -> Response {
     let id = match crate::routes::instances::resolve_valid_instance_id(&payload.id) {
         Ok(id) => id,
         Err((status, err)) => {
@@ -168,7 +174,8 @@ pub async fn handle_update_allowlist(
 
         let config_path = inst_dir.join("config.json");
         let mut config_json: ConfigValue = if config_path.exists() {
-            let content = std::fs::read_to_string(&config_path).unwrap_or_else(|_| "{}".to_string());
+            let content =
+                std::fs::read_to_string(&config_path).unwrap_or_else(|_| "{}".to_string());
             json_engine::from_str(&content).unwrap_or_else(|_| json!({}))
         } else {
             json!({})
@@ -290,13 +297,14 @@ pub async fn handle_update_allowlist(
             let mut target_ids = vec![id.clone()];
             if let Some(entry) = registry.get(&id)
                 && let Some(ref sb) = entry.sandbox
-                    && let Some(ref reps) = sb.replica_sandboxes {
-                        for rid in reps {
-                            if *rid != sb.id {
-                                target_ids.push(format!("{}_{}", id, rid));
-                            }
-                        }
+                && let Some(ref reps) = sb.replica_sandboxes
+            {
+                for rid in reps {
+                    if *rid != sb.id {
+                        target_ids.push(format!("{}_{}", id, rid));
                     }
+                }
+            }
 
             for target_id in &target_ids {
                 for ip in &added_ips {
@@ -349,20 +357,17 @@ pub async fn handle_update_allowlist(
     }
 }
 
-pub struct EgressQuery
-{
+pub struct EgressQuery {
     pub limit: Option<usize>,
     pub filter: Option<String>,
 }
 
-impl FromJson for EgressQuery
-{
-    fn from_json( value: &ConfigValue ) -> Result<Self, webergency_stack_core::error::CodecError>
-    {
-        Ok( Self {
-            limit: value.get_as_opt( "limit" )?,
-            filter: value.get_as_opt( "filter" )?,
-        } )
+impl FromJson for EgressQuery {
+    fn from_json(value: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
+        Ok(Self {
+            limit: value.get_as_opt("limit")?,
+            filter: value.get_as_opt("filter")?,
+        })
     }
 }
 
@@ -378,9 +383,15 @@ impl ToJson for EgressResponse {
     fn to_json(&self) -> ConfigValue {
         let mut map = std::collections::BTreeMap::new();
         map.insert("success".to_string(), self.success.to_json());
-        if let Some(ref v) = self.error { map.insert("error".to_string(), v.to_json()); }
-        if let Some(ref v) = self.lines { map.insert("lines".to_string(), v.to_json()); }
-        if let Some(ref v) = self.events { map.insert("events".to_string(), v.to_json()); }
+        if let Some(ref v) = self.error {
+            map.insert("error".to_string(), v.to_json());
+        }
+        if let Some(ref v) = self.lines {
+            map.insert("lines".to_string(), v.to_json());
+        }
+        if let Some(ref v) = self.events {
+            map.insert("events".to_string(), v.to_json());
+        }
         ConfigValue::Object(map)
     }
 }
@@ -560,24 +571,22 @@ pub async fn handle_instance_egress_get(
 }
 
 pub async fn handle_instance_egress_stream(
+    State(state): State<Arc<RwLock<DaemonState>>>,
     AxumPath(id): AxumPath<String>,
     Query(query): Query<EgressStreamQuery>,
 ) -> Response {
     let resolved_id = match crate::routes::instances::resolve_valid_instance_id(&id) {
         Ok(id) => id,
         Err((status, err)) => {
-            return (
-                status,
-                Json(json!({ "success": false, "error": err })),
-            )
-                .into_response();
+            return (status, Json(json!({ "success": false, "error": err }))).into_response();
         }
     };
 
+    let cancel_token = read_state(&state).cancel_token.clone();
     let config = system::load_daemon_config();
     let instances_path = std::path::Path::new(&config.instances_path);
     let log_path = instances_path.join(&resolved_id).join("egress.log");
-    create_egress_stream_filtered(log_path, query.filter)
+    create_egress_stream_filtered(log_path, query.filter, cancel_token)
         .await
         .into_response()
 }
@@ -585,58 +594,53 @@ pub async fn handle_instance_egress_stream(
 async fn create_egress_stream_filtered(
     log_path: std::path::PathBuf,
     filter: Option<String>,
-) -> Response
-{
-    let ( tx, rx ) = mpsc::channel::<Vec<u8>>( 64 );
+    cancel_token: CancellationToken,
+) -> Response {
+    let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+    let cancel_for_task = cancel_token.clone();
 
-    spawn( async move {
+    spawn(async move {
         let mut last_offset = 0u64;
-        let mut current_file: Option<std::fs::File> = std::fs::File::open( &log_path ).ok();
+        let mut current_file: Option<std::fs::File> = std::fs::File::open(&log_path).ok();
 
-        if let Some( ref mut file ) = current_file
-            && let Ok( metadata ) = file.metadata()
-            {
-                let file_len = metadata.len();
-                let seek_start = file_len.saturating_sub(16384);
-                let _ = file.seek( SeekFrom::Start( seek_start ) );
-                let mut buf = vec![0u8; ( file_len - seek_start ) as usize];
+        if let Some(ref mut file) = current_file
+            && let Ok(metadata) = file.metadata()
+        {
+            let file_len = metadata.len();
+            let seek_start = file_len.saturating_sub(16384);
+            let _ = file.seek(SeekFrom::Start(seek_start));
+            let mut buf = vec![0u8; (file_len - seek_start) as usize];
 
-                if( file.read_exact( &mut buf ).is_ok() )
-                {
-                    let content = String::from_utf8_lossy( &buf );
+            if (file.read_exact(&mut buf).is_ok()) {
+                let content = String::from_utf8_lossy(&buf);
 
-                    for line in content.lines()
+                for line in content.lines() {
+                    if (!matches_egress_filter(line, filter.as_deref())) {
+                        continue;
+                    }
+
+                    let data = json!( { "line": line } ).to_string();
+
+                    if (tx
+                        .send(format!("data: {}\n\n", data).into_bytes())
+                        .await
+                        .is_err())
                     {
-                        if( !matches_egress_filter( line, filter.as_deref() ) )
-                        {
-                            continue;
-                        }
-
-                        let data = json!( { "line": line } ).to_string();
-
-                        if( tx.send( format!( "data: {}\n\n", data ).into_bytes() ).await.is_err() )
-                        {
-                            return;
-                        }
+                        return;
                     }
                 }
-
-                last_offset = file_len;
             }
 
-        let mut poll_interval = interval( Duration::from_millis( 250 ) );
-        poll_interval.set_missed_tick_behavior( MissedTickBehavior::Skip );
-        let mut keepalive_timer = interval( Duration::from_secs( 15 ) );
-        keepalive_timer.set_missed_tick_behavior( MissedTickBehavior::Skip );
+            last_offset = file_len;
+        }
 
-        loop
-        {
+        let mut poll_interval = interval(Duration::from_millis(250));
+        poll_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+        loop {
             select! {
-                _ = keepalive_timer.tick() => {
-                    if( tx.send( b": keepalive\n\n".to_vec() ).await.is_err() )
-                    {
-                        break;
-                    }
+                _ = cancel_for_task.cancelled() => {
+                    break;
                 },
                 _ = poll_interval.tick() => {
                     if( current_file.is_none() )
@@ -696,7 +700,10 @@ async fn create_egress_stream_filtered(
                 },
             }
         }
-    } );
+    });
 
-    Response::sse( rx )
+    Sse::new(Response::sse(rx))
+        .keep_alive(default_sse_keepalive())
+        .with_cancel_token(cancel_token)
+        .into_response()
 }

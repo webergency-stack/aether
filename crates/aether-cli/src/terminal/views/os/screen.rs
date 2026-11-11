@@ -1,5 +1,5 @@
-use aether_common::system::utils::format_duration_from_timestamp;
 use crate::terminal::{ClickAction, TerminalManager};
+use aether_common::system::utils::format_duration_from_timestamp;
 use webergency_stack_core::cli::tui::{InteractiveLine, UiNode, format_uptime};
 
 pub fn build_left_pane(
@@ -23,14 +23,26 @@ pub fn build_left_pane(
         InteractiveLine::plain(String::new()),
         InteractiveLine::plain(" \x1b[1;33mAVAILABLE OS MAINTENANCE ACTIONS\x1b[0m"),
         InteractiveLine::plain(String::new()),
-        InteractiveLine::plain("   \x1b[1m[u] OS Packages Update\x1b[0m")
-            .with_span(3..25, 0, ClickAction::TriggerKey('u')),
-        InteractiveLine::plain("       Runs package manager updates to sync all installed packages."),
-        InteractiveLine::plain("       Command: apt-get update && apt-get upgrade -y (or dnf/yum equivalent)"),
+        InteractiveLine::plain("   \x1b[1m[u] OS Packages Update\x1b[0m").with_span(
+            3..25,
+            0,
+            ClickAction::TriggerKey('u'),
+        ),
+        InteractiveLine::plain(
+            "       Runs package manager updates to sync all installed packages.",
+        ),
+        InteractiveLine::plain(
+            "       Command: apt-get update && apt-get upgrade -y (or dnf/yum equivalent)",
+        ),
         InteractiveLine::plain(String::new()),
-        InteractiveLine::plain("   \x1b[1m[g] OS Distro Release Upgrade\x1b[0m")
-            .with_span(3..32, 0, ClickAction::TriggerKey('g')),
-        InteractiveLine::plain("       Performs full distribution release upgrade to next OS version."),
+        InteractiveLine::plain("   \x1b[1m[g] OS Distro Release Upgrade\x1b[0m").with_span(
+            3..32,
+            0,
+            ClickAction::TriggerKey('g'),
+        ),
+        InteractiveLine::plain(
+            "       Performs full distribution release upgrade to next OS version.",
+        ),
         InteractiveLine::plain("       Command: do-release-upgrade"),
     ];
 
@@ -39,8 +51,10 @@ pub fn build_left_pane(
     if show_podman_warning {
         lines.push(InteractiveLine::plain(String::new()));
         lines.push(
-            InteractiveLine::plain("   \x1b[1m[i]\x1b[0m \x1b[1;31mInstall Podman Container Tool\x1b[0m")
-                .with_span(3..36, 0, ClickAction::TriggerKey('i')),
+            InteractiveLine::plain(
+                "   \x1b[1m[i]\x1b[0m \x1b[1;31mInstall Podman Container Tool\x1b[0m",
+            )
+            .with_span(3..36, 0, ClickAction::TriggerKey('i')),
         );
         lines.push(InteractiveLine::plain(
             "       Installs Podman container dependencies on the host machine.",

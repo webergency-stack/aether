@@ -442,6 +442,8 @@ pub struct AetherConfig {
     pub vpn_interface: String,
     pub api_token: Option<String>,
     pub domain: Option<String>,
+    pub tls_cert: Option<String>,
+    pub tls_key: Option<String>,
 }
 
 impl fmt::Debug for AetherConfig {
@@ -457,6 +459,8 @@ impl fmt::Debug for AetherConfig {
             .field("vpn_interface", &self.vpn_interface)
             .field("api_token", &redact_opt(&self.api_token))
             .field("domain", &self.domain)
+            .field("tls_cert", &self.tls_cert)
+            .field("tls_key", &self.tls_key)
             .finish()
     }
 }
@@ -476,6 +480,12 @@ impl ToJson for AetherConfig {
         map.insert("vpn_interface".to_string(), self.vpn_interface.to_json());
         map.insert("api_token".to_string(), self.api_token.to_json());
         map.insert("domain".to_string(), self.domain.to_json());
+        if let Some(ref cert) = self.tls_cert {
+            map.insert("tls_cert".to_string(), cert.to_json());
+        }
+        if let Some(ref key) = self.tls_key {
+            map.insert("tls_key".to_string(), key.to_json());
+        }
         ConfigValue::Object(map)
     }
 }
@@ -518,6 +528,12 @@ impl FromJson for AetherConfig {
                 .get_as_opt("apiToken")?
                 .or_else(|| val.get_as_opt("api_token").ok().flatten()),
             domain: val.get_as_opt("domain")?,
+            tls_cert: val
+                .get_as_opt("tlsCert")?
+                .or_else(|| val.get_as_opt("tls_cert").ok().flatten()),
+            tls_key: val
+                .get_as_opt("tlsKey")?
+                .or_else(|| val.get_as_opt("tls_key").ok().flatten()),
         })
     }
 }
@@ -570,6 +586,8 @@ impl Default for AetherConfig {
             vpn_interface: default_vpn_interface(),
             api_token: None,
             domain: None,
+            tls_cert: None,
+            tls_key: None,
         }
     }
 }

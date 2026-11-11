@@ -86,8 +86,9 @@ impl TextEditor {
         height: usize,
         client: &DaemonClient,
     ) -> bool {
-        self.inner
-            .handle_mouse_event(mouse, width, height, |ed| Self::save_with_client(ed, client))
+        self.inner.handle_mouse_event(mouse, width, height, |ed| {
+            Self::save_with_client(ed, client)
+        })
     }
 
     pub fn render(&mut self, width: usize, height: usize) -> String {

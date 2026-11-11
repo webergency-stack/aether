@@ -1,7 +1,7 @@
+use aether_common::system;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use aether_common::system;
 
 #[allow(clippy::too_many_arguments)]
 pub fn get_podman_args(
@@ -16,9 +16,10 @@ pub fn get_podman_args(
     env_file: Option<&Path>,
     extra_env: Option<&[(&str, String)]>,
     container_name_override: Option<&str>,
-) -> Vec<String>
-{
-    let container_name = container_name_override.map( |s| s.to_string() ).unwrap_or_else( || format!( "aether-{}", instance_id ) );
+) -> Vec<String> {
+    let container_name = container_name_override
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("aether-{}", instance_id));
 
     let mut args = vec![
         "run".to_string(),
@@ -36,83 +37,78 @@ pub fn get_podman_args(
         "".to_string(),
         "--name".to_string(),
         container_name,
-        format!( "--network=ns:/var/run/netns/aether_ns_{}", instance_id ),
-        format!( "--dns=10.200.{}.1", sandbox_id ),
+        format!("--network=ns:/var/run/netns/aether_ns_{}", instance_id),
+        format!("--dns=10.200.{}.1", sandbox_id),
     ];
 
     if let Some(env_p) = env_file {
-        args.push( format!( "--env-file={}", env_p.to_string_lossy() ) );
+        args.push(format!("--env-file={}", env_p.to_string_lossy()));
     }
 
     if let Some(extras) = extra_env {
         for (k, v) in extras {
-            args.push( "-e".to_string() );
-            args.push( format!( "{}={}", k, v ) );
+            args.push("-e".to_string());
+            args.push(format!("{}={}", k, v));
         }
     }
 
     if !package.is_empty() {
-        args.push( "-e".to_string() );
-        args.push( format!( "npm_package_name={}", package ) );
+        args.push("-e".to_string());
+        args.push(format!("npm_package_name={}", package));
     }
     if !version.is_empty() {
-        args.push( "-e".to_string() );
-        args.push( format!( "npm_package_version={}", version ) );
+        args.push("-e".to_string());
+        args.push(format!("npm_package_version={}", version));
     }
 
     let daemon_config = system::load_daemon_config();
     let cpu_limit = limits.and_then(|l| l.cpu).or(daemon_config.cpu_limit);
-    let memory_limit = limits.and_then(|l| l.memory.clone()).or(daemon_config.memory_limit);
-    args.extend(system::runtime_limit_args(cpu_limit, memory_limit.as_deref()));
+    let memory_limit = limits
+        .and_then(|l| l.memory.clone())
+        .or(daemon_config.memory_limit);
+    args.extend(system::runtime_limit_args(
+        cpu_limit,
+        memory_limit.as_deref(),
+    ));
 
-    for vol in volumes
-    {
-        args.push( "-v".to_string() );
-        args.push( vol.to_string() );
+    for vol in volumes {
+        args.push("-v".to_string());
+        args.push(vol.to_string());
     }
 
-    args.push( image.to_string() );
-    args.extend( command.iter().cloned() );
+    args.push(image.to_string());
+    args.extend(command.iter().cloned());
     args
 }
 
-pub fn run_cmd_args( program: &str, args: &[&str], is_dry_run: bool ) -> String
-{
-    let display_cmd = format!( "{} {}", program, args.join( " " ) );
-    if is_dry_run
-    {
-        println!( "[DRY RUN] Would execute: {}", display_cmd );
+pub fn run_cmd_args(program: &str, args: &[&str], is_dry_run: bool) -> String {
+    let display_cmd = format!("{} {}", program, args.join(" "));
+    if is_dry_run {
+        println!("[DRY RUN] Would execute: {}", display_cmd);
         String::new()
-    }
-    else
-    {
-        println!( "Executing: {}", display_cmd );
+    } else {
+        println!("Executing: {}", display_cmd);
 
-        let output = Command::new( program )
-            .args( args )
-            .output();
+        let output = Command::new(program).args(args).output();
 
-        match output
-        {
-            Ok( out ) => {
-                if !out.status.success()
-                {
-                    let err = String::from_utf8_lossy( &out.stderr ).to_string();
-                    eprintln!( "Error executing command \"{}\": {}", display_cmd, err );
+        match output {
+            Ok(out) => {
+                if !out.status.success() {
+                    let err = String::from_utf8_lossy(&out.stderr).to_string();
+                    eprintln!("Error executing command \"{}\": {}", display_cmd, err);
                 }
-                String::from_utf8_lossy( &out.stdout ).trim().to_string()
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
             }
-            Err( err ) => {
-                eprintln!( "Failed to run command \"{}\": {}", display_cmd, err );
+            Err(err) => {
+                eprintln!("Failed to run command \"{}\": {}", display_cmd, err);
                 String::new()
             }
         }
     }
 }
 
-pub fn parse_yaml( content: &str ) -> Option<webergency_stack_core::codec::ConfigValue>
-{
-    webergency_stack_core::codec::parse_yaml( content ).ok()
+pub fn parse_yaml(content: &str) -> Option<webergency_stack_core::codec::ConfigValue> {
+    webergency_stack_core::codec::parse_yaml(content).ok()
 }
 
 pub fn get_current_timestamp() -> String {
@@ -123,7 +119,6 @@ pub fn write_log_marker(log_path: &Path, event: &str) {
     use std::io::Write;
     if let Ok(mut file) = fs::OpenOptions::new()
         .create(true)
-        
         .append(true)
         .open(log_path)
     {
@@ -148,7 +143,11 @@ pub fn write_egress_event(
 ) {
     use std::io::Write;
     let ts = get_current_timestamp();
-    let status_padded = if status == "ALLOWED" { "ALLOWED" } else { "BLOCKED" };
+    let status_padded = if status == "ALLOWED" {
+        "ALLOWED"
+    } else {
+        "BLOCKED"
+    };
     let line = if extra_key.is_empty() {
         format!(
             "[{}] [{}] {:7} {}=\"{}\" client=\"{}\"\n",
@@ -163,7 +162,6 @@ pub fn write_egress_event(
 
     if let Ok(mut file) = fs::OpenOptions::new()
         .create(true)
-        
         .append(true)
         .open(log_path)
     {
@@ -182,7 +180,6 @@ pub fn spawn_log_forwarders(
 
     let file = fs::OpenOptions::new()
         .create(true)
-        
         .append(true)
         .open(&log_path);
 

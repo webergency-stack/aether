@@ -1,24 +1,25 @@
-use std::io::{stdout, Write};
+use crate::terminal::forms::{
+    ActiveForm, CreateInstanceForm, OrganizationForm, PortVariableField, PortVariablesForm,
+    RegistryForm, SettingsForm,
+};
+use crate::terminal::{Activity, ActivityStep, TaskResult, TerminalManager};
+use std::io::{Write, stdout};
+use webergency_stack_core::cli::tui::InputField;
 use webergency_stack_core::cli::tui::{
-    cursor, execute,
-    EnableMouseCapture, DisableMouseCapture,
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+    DisableMouseCapture, EnableMouseCapture, EnterAlternateScreen, LeaveAlternateScreen, cursor,
+    disable_raw_mode, enable_raw_mode, execute,
 };
 use webergency_stack_core::codec::ConfigValue;
 use webergency_stack_core::codec::json as json_engine;
 use webergency_stack_core::json;
-use crate::terminal::forms::{RegistryForm, CreateInstanceForm, OrganizationForm, SettingsForm, PortVariablesForm, PortVariableField, ActiveForm};
-use webergency_stack_core::cli::tui::InputField;
-use crate::terminal::{TaskResult, TerminalManager, Activity, ActivityStep};
 
 impl TerminalManager {
-    pub(crate) fn install_container_tool( &mut self )
-    {
-        self.show_status( "INSTALLING CONTAINER DEPENDENCIES ON HOST...", 15000 );
+    pub(crate) fn install_container_tool(&mut self) {
+        self.show_status("INSTALLING CONTAINER DEPENDENCIES ON HOST...", 15000);
         let client = self.client.clone();
         let tx = self.task_tx.clone();
         std::thread::spawn(move || {
-            let success = client.send_command( "/api/install-container-tool", json!({}) );
+            let success = client.send_command("/api/install-container-tool", json!({}));
             let status_msg = if success {
                 "CONTAINER DEPENDENCIES INSTALLED SUCCESSFULLY!".to_string()
             } else {
@@ -32,13 +33,13 @@ impl TerminalManager {
         });
     }
 
-    pub(crate) fn select_use_docker( &mut self )
-    {
-        self.show_status( "CONFIGURING HOST DAEMON TO USE DOCKER...", 10000 );
+    pub(crate) fn select_use_docker(&mut self) {
+        self.show_status("CONFIGURING HOST DAEMON TO USE DOCKER...", 10000);
         let client = self.client.clone();
         let tx = self.task_tx.clone();
         std::thread::spawn(move || {
-            let success = client.send_command( "/api/configure-runtime", json!({ "runtime": "docker" }) );
+            let success =
+                client.send_command("/api/configure-runtime", json!({ "runtime": "docker" }));
             if success {
                 let _ = tx.send(TaskResult::RuntimeSwitched {
                     runtime: "docker".to_string(),
@@ -53,21 +54,19 @@ impl TerminalManager {
         });
     }
 
-    pub(crate) fn execute_save_registry( &mut self, form: &RegistryForm )
-    {
-        if( form.name.value.is_empty() || form.url.value.is_empty() )
-        {
-            self.show_status( "FAILED: NAME AND URL ARE REQUIRED.", 3000 );
+    pub(crate) fn execute_save_registry(&mut self, form: &RegistryForm) {
+        if (form.name.value.is_empty() || form.url.value.is_empty()) {
+            self.show_status("FAILED: NAME AND URL ARE REQUIRED.", 3000);
             return;
         }
-        self.show_status( "SAVING NPM REGISTRY TO DAEMON...", 5000 );
+        self.show_status("SAVING NPM REGISTRY TO DAEMON...", 5000);
 
         let name = form.name.value.trim().to_string();
         let url = form.url.value.trim().to_string();
         let token_opt = if form.token.value.trim().is_empty() {
             None
         } else {
-            Some( form.token.value.trim().to_string() )
+            Some(form.token.value.trim().to_string())
         };
         let client = self.client.clone();
         let tx = self.task_tx.clone();
@@ -89,9 +88,8 @@ impl TerminalManager {
         });
     }
 
-    pub(crate) fn execute_delete_registry( &mut self, name: &str )
-    {
-        self.show_status( "DELETING NPM REGISTRY FROM DAEMON...", 5000 );
+    pub(crate) fn execute_delete_registry(&mut self, name: &str) {
+        self.show_status("DELETING NPM REGISTRY FROM DAEMON...", 5000);
         self.selected_registry_index = 0;
         self.scroll_registry_offset = 0;
 
@@ -99,7 +97,8 @@ impl TerminalManager {
         let client = self.client.clone();
         let tx = self.task_tx.clone();
         std::thread::spawn(move || {
-            let success = client.send_command( "/api/npm/registry/delete", json!({ "name": name_str }) );
+            let success =
+                client.send_command("/api/npm/registry/delete", json!({ "name": name_str }));
             let status_msg = if success {
                 "NPM REGISTRY DELETED SUCCESSFULLY!".to_string()
             } else {
@@ -113,32 +112,41 @@ impl TerminalManager {
         });
     }
 
-    pub(crate) fn execute_create_instance( &mut self, form: &CreateInstanceForm )
-    {
+    pub(crate) fn execute_create_instance(&mut self, form: &CreateInstanceForm) {
         let package_val = form.package.value.trim();
         let instance_val = form.instance_name.value.trim();
         if package_val.is_empty() || instance_val.is_empty() {
-            self.show_status( "FAILED: PACKAGE NAME AND INSTANCE NAME ARE REQUIRED.", 3000 );
+            self.show_status("FAILED: PACKAGE NAME AND INSTANCE NAME ARE REQUIRED.", 3000);
             return;
         }
 
         let package = package_val.to_string();
         let instance_name = instance_val.to_string();
         let version_val = form.version.value();
-        let version = if version_val.trim().is_empty() || version_val == "latest" || version_val == "(no versions fetched)" || version_val == "(failed to fetch)" {
+        let version = if version_val.trim().is_empty()
+            || version_val == "latest"
+            || version_val == "(no versions fetched)"
+            || version_val == "(failed to fetch)"
+        {
             None
         } else {
-            Some( version_val.trim().to_string() )
+            Some(version_val.trim().to_string())
         };
 
         let act_id = format!("create-{}", instance_name);
         self.activities.retain(|act| act.id != act_id);
 
-        let mut activity = Activity::new(act_id.clone(), "Creating instance", format!("{} [{}]", package, instance_name));
-        activity.push_step(ActivityStep::Spinner { status: "Preparing container sandbox...".to_string() });
+        let mut activity = Activity::new(
+            act_id.clone(),
+            "Creating instance",
+            format!("{} [{}]", package, instance_name),
+        );
+        activity.push_step(ActivityStep::Spinner {
+            status: "Preparing container sandbox...".to_string(),
+        });
         self.activities.push(activity);
 
-        self.show_status( "CREATING NEW INSTANCE IN BACKGROUND...", 3000 );
+        self.show_status("CREATING NEW INSTANCE IN BACKGROUND...", 3000);
 
         // Spawn background thread
         let client = self.client.clone();
@@ -149,7 +157,12 @@ impl TerminalManager {
         let act_id_clone = act_id.clone();
 
         std::thread::spawn(move || {
-            match client.create_instance( &package_clone, &instance_clone, version_clone.as_deref(), false ) {
+            match client.create_instance(
+                &package_clone,
+                &instance_clone,
+                version_clone.as_deref(),
+                false,
+            ) {
                 Ok(instance_id) => {
                     let _ = tx.send(crate::terminal::TaskResult::ActivitySuccess {
                         id: act_id_clone,
@@ -167,25 +180,30 @@ impl TerminalManager {
         });
     }
 
-    pub(crate) fn execute_update_instance( &mut self, name: &str, version: &str )
-    {
+    pub(crate) fn execute_update_instance(&mut self, name: &str, version: &str) {
         if name.is_empty() || version.is_empty() || version == "(failed to fetch)" {
-            self.show_status( "FAILED: INVALID INSTANCE OR VERSION.", 3000 );
+            self.show_status("FAILED: INVALID INSTANCE OR VERSION.", 3000);
             return;
         }
 
         let act_id = format!("update-{}", name);
         self.activities.retain(|act| act.id != act_id);
 
-        let mut activity = Activity::new(act_id.clone(), "Blue-Green Rolling Update", self.format_instance_display_name(name));
-        activity.push_step(ActivityStep::Spinner { status: format!("Rolling update to version {} (zero downtime)...", version) });
+        let mut activity = Activity::new(
+            act_id.clone(),
+            "Blue-Green Rolling Update",
+            self.format_instance_display_name(name),
+        );
+        activity.push_step(ActivityStep::Spinner {
+            status: format!("Rolling update to version {} (zero downtime)...", version),
+        });
         self.activities.push(activity);
 
         if let Some(instance) = self.instances.iter_mut().find(|p| p.id == name) {
             instance.status = "UPDATING".to_string();
         }
 
-        self.show_status( "ROLLING UPDATE IN PROGRESS (ZERO DOWNTIME)...", 3000 );
+        self.show_status("ROLLING UPDATE IN PROGRESS (ZERO DOWNTIME)...", 3000);
 
         let client = self.client.clone();
         let tx = self.task_tx.clone();
@@ -193,8 +211,8 @@ impl TerminalManager {
         let version_clone = version.to_string();
         let act_id_clone = act_id.clone();
 
-        std::thread::spawn(move || {
-            match client.update_instance( &name_clone, &version_clone ) {
+        std::thread::spawn(
+            move || match client.update_instance(&name_clone, &version_clone) {
                 Ok(_) => {
                     let _ = tx.send(crate::terminal::TaskResult::ActivitySuccess {
                         id: act_id_clone,
@@ -208,12 +226,11 @@ impl TerminalManager {
                         message: format!("Error: {}", err),
                     });
                 }
-            }
-        });
+            },
+        );
     }
 
-    pub(crate) fn execute_remove_instance( &mut self, name: &str )
-    {
+    pub(crate) fn execute_remove_instance(&mut self, name: &str) {
         if name.is_empty() {
             return;
         }
@@ -221,38 +238,41 @@ impl TerminalManager {
         let act_id = format!("remove-{}", name);
         self.activities.retain(|act| act.id != act_id);
 
-        let mut activity = Activity::new(act_id.clone(), "Removing instance", self.format_instance_display_name(name));
-        activity.push_step(ActivityStep::Spinner { status: "Stopping and removing container...".to_string() });
+        let mut activity = Activity::new(
+            act_id.clone(),
+            "Removing instance",
+            self.format_instance_display_name(name),
+        );
+        activity.push_step(ActivityStep::Spinner {
+            status: "Stopping and removing container...".to_string(),
+        });
         self.activities.push(activity);
 
-        self.show_status( "REMOVING INSTANCE IN BACKGROUND...", 3000 );
+        self.show_status("REMOVING INSTANCE IN BACKGROUND...", 3000);
 
         let client = self.client.clone();
         let tx = self.task_tx.clone();
         let name_clone = name.to_string();
         let act_id_clone = act_id.clone();
 
-        std::thread::spawn(move || {
-            match client.remove_instance( &name_clone ) {
-                Ok(_) => {
-                    let _ = tx.send(crate::terminal::TaskResult::ActivitySuccess {
-                        id: act_id_clone,
-                        message: "Removed successfully".to_string(),
-                        result_id: None,
-                    });
-                }
-                Err(err) => {
-                    let _ = tx.send(crate::terminal::TaskResult::ActivityFailed {
-                        id: act_id_clone,
-                        message: format!("Error: {}", err),
-                    });
-                }
+        std::thread::spawn(move || match client.remove_instance(&name_clone) {
+            Ok(_) => {
+                let _ = tx.send(crate::terminal::TaskResult::ActivitySuccess {
+                    id: act_id_clone,
+                    message: "Removed successfully".to_string(),
+                    result_id: None,
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(crate::terminal::TaskResult::ActivityFailed {
+                    id: act_id_clone,
+                    message: format!("Error: {}", err),
+                });
             }
         });
     }
 
-    pub(crate) fn execute_clear_certificate( &mut self, name: &str )
-    {
+    pub(crate) fn execute_clear_certificate(&mut self, name: &str) {
         if name.is_empty() {
             return;
         }
@@ -261,39 +281,37 @@ impl TerminalManager {
         self.activities.retain(|act| act.id != act_id);
 
         let mut activity = Activity::new(act_id.clone(), "Clearing certificate", name.to_string());
-        activity.push_step(ActivityStep::Spinner { status: "Deleting certificate...".to_string() });
+        activity.push_step(ActivityStep::Spinner {
+            status: "Deleting certificate...".to_string(),
+        });
         self.activities.push(activity);
 
-        self.show_status( "CLEARING CERTIFICATE IN BACKGROUND...", 3000 );
+        self.show_status("CLEARING CERTIFICATE IN BACKGROUND...", 3000);
 
         let client = self.client.clone();
         let tx = self.task_tx.clone();
         let name_clone = name.to_string();
         let act_id_clone = act_id.clone();
 
-        std::thread::spawn(move || {
-            match client.clear_certificate( &name_clone ) {
-                Ok(_) => {
-                    let _ = tx.send(crate::terminal::TaskResult::ActivitySuccess {
-                        id: act_id_clone,
-                        message: "Certificate cleared successfully".to_string(),
-                        result_id: None,
-                    });
-                }
-                Err(err) => {
-                    let _ = tx.send(crate::terminal::TaskResult::ActivityFailed {
-                        id: act_id_clone,
-                        message: err,
-                    });
-                }
+        std::thread::spawn(move || match client.clear_certificate(&name_clone) {
+            Ok(_) => {
+                let _ = tx.send(crate::terminal::TaskResult::ActivitySuccess {
+                    id: act_id_clone,
+                    message: "Certificate cleared successfully".to_string(),
+                    result_id: None,
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(crate::terminal::TaskResult::ActivityFailed {
+                    id: act_id_clone,
+                    message: err,
+                });
             }
         });
     }
 
-
-    pub(crate) fn fetch_package_versions_for_form( &mut self )
-    {
-        let package = if let Some( ActiveForm::CreateInstance(ref form) ) = self.active_form {
+    pub(crate) fn fetch_package_versions_for_form(&mut self) {
+        let package = if let Some(ActiveForm::CreateInstance(ref form)) = self.active_form {
             form.package.value.trim().to_string()
         } else {
             return;
@@ -303,31 +321,30 @@ impl TerminalManager {
             return;
         }
 
-        self.show_status( "FETCHING PACKAGE VERSIONS FROM REGISTRY...", 10000 );
+        self.show_status("FETCHING PACKAGE VERSIONS FROM REGISTRY...", 10000);
         let client = self.client.clone();
         let tx = self.task_tx.clone();
         std::thread::spawn(move || {
-            let versions = match client.npm_view( &package ) {
-                Ok( data ) => extract_sorted_versions_from_npm_view( &data ),
+            let versions = match client.npm_view(&package) {
+                Ok(data) => extract_sorted_versions_from_npm_view(&data),
                 Err(_) => vec!["latest".to_string(), "(failed to fetch)".to_string()],
             };
             let _ = tx.send(TaskResult::PackageVersionsForCreate { package, versions });
         });
     }
 
-    pub(crate) fn fetch_package_versions_for_update( &mut self, package: &str )
-    {
+    pub(crate) fn fetch_package_versions_for_update(&mut self, package: &str) {
         if package.is_empty() {
             return;
         }
 
-        self.show_status( "FETCHING PACKAGE VERSIONS FOR UPDATE...", 10000 );
+        self.show_status("FETCHING PACKAGE VERSIONS FOR UPDATE...", 10000);
         let pkg = package.to_string();
         let client = self.client.clone();
         let tx = self.task_tx.clone();
         std::thread::spawn(move || {
-            let versions = match client.npm_view( &pkg ) {
-                Ok( data ) => extract_sorted_versions_from_npm_view( &data ),
+            let versions = match client.npm_view(&pkg) {
+                Ok(data) => extract_sorted_versions_from_npm_view(&data),
                 Err(_) => vec!["latest".to_string(), "(failed to fetch)".to_string()],
             };
             let _ = tx.send(TaskResult::PackageVersionsForUpdate {
@@ -337,17 +354,21 @@ impl TerminalManager {
         });
     }
 
-
-    pub(crate) fn execute_save_organization( &mut self, form: &OrganizationForm )
-    {
+    pub(crate) fn execute_save_organization(&mut self, form: &OrganizationForm) {
         let registry_val = form.registry_name.value().trim().to_string();
-        let scope_clean = form.scope.value.trim().strip_prefix('@').unwrap_or( form.scope.value.trim() ).trim().to_string();
-        if( scope_clean.is_empty() || registry_val.is_empty() )
-        {
-            self.show_status( "FAILED: SCOPE NAME AND TARGET REGISTRY ARE REQUIRED.", 3000 );
+        let scope_clean = form
+            .scope
+            .value
+            .trim()
+            .strip_prefix('@')
+            .unwrap_or(form.scope.value.trim())
+            .trim()
+            .to_string();
+        if (scope_clean.is_empty() || registry_val.is_empty()) {
+            self.show_status("FAILED: SCOPE NAME AND TARGET REGISTRY ARE REQUIRED.", 3000);
             return;
         }
-        self.show_status( "SAVING ORGANIZATION SCOPE TO DAEMON...", 5000 );
+        self.show_status("SAVING ORGANIZATION SCOPE TO DAEMON...", 5000);
 
         let client = self.client.clone();
         let tx = self.task_tx.clone();
@@ -369,9 +390,8 @@ impl TerminalManager {
         });
     }
 
-    pub(crate) fn execute_delete_organization( &mut self, scope: &str )
-    {
-        self.show_status( "DELETING ORGANIZATION SCOPE FROM DAEMON...", 5000 );
+    pub(crate) fn execute_delete_organization(&mut self, scope: &str) {
+        self.show_status("DELETING ORGANIZATION SCOPE FROM DAEMON...", 5000);
         self.selected_org_index = 0;
         self.scroll_org_offset = 0;
 
@@ -379,7 +399,10 @@ impl TerminalManager {
         let client = self.client.clone();
         let tx = self.task_tx.clone();
         std::thread::spawn(move || {
-            let success = client.send_command( "/api/npm/organization/delete", json!({ "scope": scope_str }) );
+            let success = client.send_command(
+                "/api/npm/organization/delete",
+                json!({ "scope": scope_str }),
+            );
             let status_msg = if success {
                 "ORGANIZATION SCOPE DELETED SUCCESSFULLY!".to_string()
             } else {
@@ -393,34 +416,45 @@ impl TerminalManager {
         });
     }
 
-    pub(crate) fn execute_save_config( &mut self, form: &SettingsForm )
-    {
+    pub(crate) fn execute_save_config(&mut self, form: &SettingsForm) {
         let runtime_val = form.runtime.value().trim().to_string();
-        if( runtime_val.is_empty() || form.api_bind.value.is_empty() || form.instances_path.value.is_empty() )
+        if (runtime_val.is_empty()
+            || form.api_bind.value.is_empty()
+            || form.instances_path.value.is_empty())
         {
-            self.show_status( "FAILED: RUNTIME, API BIND, AND INSTANCES PATH ARE REQUIRED.", 3000 );
+            self.show_status(
+                "FAILED: RUNTIME, API BIND, AND INSTANCES PATH ARE REQUIRED.",
+                3000,
+            );
             return;
         }
-        
-        let cpu_limit: Option<f64> = if form.cpu_limit.value.trim().is_empty() || form.cpu_limit.value.to_lowercase() == "none" {
+
+        let cpu_limit: Option<f64> = if form.cpu_limit.value.trim().is_empty()
+            || form.cpu_limit.value.to_lowercase() == "none"
+        {
             None
         } else {
             match form.cpu_limit.value.trim().parse::<f64>() {
-                Ok( val ) => Some( val ),
+                Ok(val) => Some(val),
                 Err(_) => {
-                    self.show_status( "FAILED: INVALID CPU LIMIT (MUST BE A NUMBER OR EMPTY).", 3000 );
+                    self.show_status(
+                        "FAILED: INVALID CPU LIMIT (MUST BE A NUMBER OR EMPTY).",
+                        3000,
+                    );
                     return;
                 }
             }
         };
 
-        let memory_limit: Option<String> = if form.memory_limit.value.trim().is_empty() || form.memory_limit.value.to_lowercase() == "none" {
+        let memory_limit: Option<String> = if form.memory_limit.value.trim().is_empty()
+            || form.memory_limit.value.to_lowercase() == "none"
+        {
             None
         } else {
-            Some( form.memory_limit.value.trim().to_string() )
+            Some(form.memory_limit.value.trim().to_string())
         };
 
-        self.show_status( "SAVING DAEMON CONFIGURATION...", 5000 );
+        self.show_status("SAVING DAEMON CONFIGURATION...", 5000);
 
         let api_bind = form.api_bind.value.trim().to_string();
         let instances_path = form.instances_path.value.trim().to_string();
@@ -450,39 +484,56 @@ impl TerminalManager {
         });
     }
 
-    pub(crate) fn execute_system_command( &mut self, cmd: String )
-    {
+    pub(crate) fn execute_system_command(&mut self, cmd: String) {
         let _ = disable_raw_mode();
-        let _ = execute!( stdout(), LeaveAlternateScreen, cursor::Show, DisableMouseCapture );
+        let _ = execute!(
+            stdout(),
+            LeaveAlternateScreen,
+            cursor::Show,
+            DisableMouseCapture
+        );
 
-        println!( "\r\n\x1b[1;36m>>> Executing Host System Command: {}\x1b[0m\r\n", cmd );
+        println!(
+            "\r\n\x1b[1;36m>>> Executing Host System Command: {}\x1b[0m\r\n",
+            cmd
+        );
 
-        let status = std::process::Command::new( "sh" )
-            .arg( "-c" )
-            .arg( &cmd )
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&cmd)
             .status();
 
-        println!( "\r\n" );
-        match( status )
-        {
-            Ok( s ) if s.success() => {
-                println!( "\x1b[1;32m>>> Command completed successfully!\x1b[0m\r\n" );
+        println!("\r\n");
+        match (status) {
+            Ok(s) if s.success() => {
+                println!("\x1b[1;32m>>> Command completed successfully!\x1b[0m\r\n");
             }
-            Ok( s ) => {
-                println!( "\x1b[1;31m>>> Command failed with exit status: {}\x1b[0m\r\n", s );
+            Ok(s) => {
+                println!(
+                    "\x1b[1;31m>>> Command failed with exit status: {}\x1b[0m\r\n",
+                    s
+                );
             }
-            Err( err ) => {
-                println!( "\x1b[1;31m>>> Failed to execute command: {}\x1b[0m\r\n", err );
+            Err(err) => {
+                println!(
+                    "\x1b[1;31m>>> Failed to execute command: {}\x1b[0m\r\n",
+                    err
+                );
             }
         }
 
-        print!( "Press ENTER to return to Aether Monitor..." );
+        print!("Press ENTER to return to Aether Monitor...");
         let _ = stdout().flush();
         let mut input = String::new();
-        let _ = std::io::stdin().read_line( &mut input );
+        let _ = std::io::stdin().read_line(&mut input);
 
         let _ = enable_raw_mode();
-        let _ = execute!( stdout(), EnterAlternateScreen, cursor::Hide, EnableMouseCapture );
+        let _ = execute!(
+            stdout(),
+            EnterAlternateScreen,
+            cursor::Hide,
+            EnableMouseCapture
+        );
         self.diff_engine.invalidate();
     }
 
@@ -508,15 +559,27 @@ impl TerminalManager {
         let act_id = format!("start-{}", name);
         self.activities.retain(|act| act.id != act_id);
 
-        let mut activity = Activity::new(act_id.clone(), "Starting instance", self.format_instance_display_name(&name_str));
-        activity.push_step(ActivityStep::Spinner { status: "Starting container...".to_string() });
+        let mut activity = Activity::new(
+            act_id.clone(),
+            "Starting instance",
+            self.format_instance_display_name(&name_str),
+        );
+        activity.push_step(ActivityStep::Spinner {
+            status: "Starting container...".to_string(),
+        });
         self.activities.push(activity);
 
         if let Some(instance) = self.instances.iter_mut().find(|p| p.id == name_str) {
             instance.status = "STARTING".to_string();
         }
 
-        self.show_status(&format!("STARTING INSTANCE \"{}\" IN BACKGROUND...", self.format_instance_display_name(name)), 3000);
+        self.show_status(
+            &format!(
+                "STARTING INSTANCE \"{}\" IN BACKGROUND...",
+                self.format_instance_display_name(name)
+            ),
+            3000,
+        );
 
         let client = self.client.clone();
         let tx = self.task_tx.clone();
@@ -525,10 +588,13 @@ impl TerminalManager {
         let image_clone = image.to_string();
         let command_clone = command.to_vec();
 
-        std::thread::spawn(move || {
-            match client.start_instance(&name_clone, approvals) {
+        std::thread::spawn(
+            move || match client.start_instance(&name_clone, approvals) {
                 Ok(response) => {
-                    let success = response.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let success = response
+                        .get("success")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     if success {
                         let _ = tx.send(crate::terminal::TaskResult::ActivitySuccess {
                             id: act_id_clone,
@@ -551,7 +617,7 @@ impl TerminalManager {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        
+
                         let _ = tx.send(crate::terminal::TaskResult::CertCheckRequired {
                             id: act_id_clone,
                             name: name_clone,
@@ -560,7 +626,10 @@ impl TerminalManager {
                             missing_domains,
                         });
                     } else {
-                        let error = response.get("error").and_then(|v| v.as_str()).unwrap_or("Failed to start");
+                        let error = response
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Failed to start");
                         let _ = tx.send(crate::terminal::TaskResult::ActivityFailed {
                             id: act_id_clone,
                             message: error.to_string(),
@@ -573,8 +642,8 @@ impl TerminalManager {
                         message: err.to_string(),
                     });
                 }
-            }
-        });
+            },
+        );
     }
 
     pub(crate) fn execute_stop_instance(&mut self, name: &str, pid: Option<u32>) {
@@ -582,15 +651,27 @@ impl TerminalManager {
         let act_id = format!("stop-{}", name);
         self.activities.retain(|act| act.id != act_id);
 
-        let mut activity = Activity::new(act_id.clone(), "Stopping instance", self.format_instance_display_name(&name_str));
-        activity.push_step(ActivityStep::Spinner { status: "Stopping container...".to_string() });
+        let mut activity = Activity::new(
+            act_id.clone(),
+            "Stopping instance",
+            self.format_instance_display_name(&name_str),
+        );
+        activity.push_step(ActivityStep::Spinner {
+            status: "Stopping container...".to_string(),
+        });
         self.activities.push(activity);
 
         if let Some(instance) = self.instances.iter_mut().find(|p| p.id == name_str) {
             instance.status = "STOPPING".to_string();
         }
 
-        self.show_status(&format!("STOPPING INSTANCE \"{}\" IN BACKGROUND...", self.format_instance_display_name(name)), 3000);
+        self.show_status(
+            &format!(
+                "STOPPING INSTANCE \"{}\" IN BACKGROUND...",
+                self.format_instance_display_name(name)
+            ),
+            3000,
+        );
 
         let client = self.client.clone();
         let tx = self.task_tx.clone();
@@ -599,12 +680,15 @@ impl TerminalManager {
 
         std::thread::spawn(move || {
             let pid_val = pid.unwrap_or(0);
-            let success = client.send_command("/api/stop", json!({
-                "pid": pid_val,
-                "id": name_clone,
-                "instanceId": name_clone,
-                "instance_id": name_clone
-            }));
+            let success = client.send_command(
+                "/api/stop",
+                json!({
+                    "pid": pid_val,
+                    "id": name_clone,
+                    "instanceId": name_clone,
+                    "instance_id": name_clone
+                }),
+            );
 
             if success {
                 let _ = tx.send(crate::terminal::TaskResult::ActivitySuccess {
@@ -626,36 +710,46 @@ impl TerminalManager {
         let act_id = format!("restart-{}", name);
         self.activities.retain(|act| act.id != act_id);
 
-        let mut activity = Activity::new(act_id.clone(), "Restarting instance", self.format_instance_display_name(&name_str));
-        activity.push_step(ActivityStep::Spinner { status: "Restarting container...".to_string() });
+        let mut activity = Activity::new(
+            act_id.clone(),
+            "Restarting instance",
+            self.format_instance_display_name(&name_str),
+        );
+        activity.push_step(ActivityStep::Spinner {
+            status: "Restarting container...".to_string(),
+        });
         self.activities.push(activity);
 
         if let Some(instance) = self.instances.iter_mut().find(|p| p.id == name_str) {
             instance.status = "RESTARTING".to_string();
         }
 
-        self.show_status(&format!("RESTARTING INSTANCE \"{}\" IN BACKGROUND...", self.format_instance_display_name(name)), 3000);
+        self.show_status(
+            &format!(
+                "RESTARTING INSTANCE \"{}\" IN BACKGROUND...",
+                self.format_instance_display_name(name)
+            ),
+            3000,
+        );
 
         let client = self.client.clone();
         let tx = self.task_tx.clone();
         let name_clone = name_str.clone();
         let act_id_clone = act_id.clone();
 
-        std::thread::spawn(move || {
-            match client.restart_instance(&name_clone, None) {
-                Ok(()) => {
-                    let _ = tx.send(crate::terminal::TaskResult::ActivitySuccess {
-                        id: act_id_clone,
-                        message: "Restarted successfully".to_string(),
-                        result_id: None,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(crate::terminal::TaskResult::ActivityFailed {
-                        id: act_id_clone,
-                        message: format!("Failed to restart: {}", e),
-                    });
-                }
+        std::thread::spawn(move || match client.restart_instance(&name_clone, None) {
+            Ok(()) => {
+                let _ = tx.send(crate::terminal::TaskResult::ActivitySuccess {
+                    id: act_id_clone,
+                    message: "Restarted successfully".to_string(),
+                    result_id: None,
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(crate::terminal::TaskResult::ActivityFailed {
+                    id: act_id_clone,
+                    message: format!("Failed to restart: {}", e),
+                });
             }
         });
     }
@@ -735,7 +829,10 @@ impl TerminalManager {
         if let Ok(mut json) = json_engine::from_str::<ConfigValue>(&form.raw_config_json) {
             if let Some(ConfigValue::Object(vars)) = json.get_mut("variables") {
                 for var in &form.variables {
-                    vars.insert(var.original_key.clone(), ConfigValue::String(var.field.value.trim().to_string()));
+                    vars.insert(
+                        var.original_key.clone(),
+                        ConfigValue::String(var.field.value.trim().to_string()),
+                    );
                 }
             }
             let updated_text = json_engine::to_string_pretty(&json);
@@ -744,8 +841,14 @@ impl TerminalManager {
             let act_id = format!("generate-certs-{}", instance_id);
             self.activities.retain(|act| act.id != act_id);
 
-            let mut activity = Activity::new(act_id.clone(), "Generating SSL certs", self.format_instance_display_name(&instance_id));
-            activity.push_step(ActivityStep::Spinner { status: "Saving variables & generating certificates...".to_string() });
+            let mut activity = Activity::new(
+                act_id.clone(),
+                "Generating SSL certs",
+                self.format_instance_display_name(&instance_id),
+            );
+            activity.push_step(ActivityStep::Spinner {
+                status: "Saving variables & generating certificates...".to_string(),
+            });
             self.activities.push(activity);
 
             let client = self.client.clone();
@@ -790,14 +893,19 @@ impl TerminalManager {
         }
     }
 
-    pub(crate) fn execute_backup_instance( &mut self, instance_id: &str )
-    {
+    pub(crate) fn execute_backup_instance(&mut self, instance_id: &str) {
         self.show_status("CREATING INSTANCE BACKUP...", 5000);
         let act_id = format!("backup-{}", instance_id);
         self.activities.retain(|act| act.id != act_id);
 
-        let mut activity = Activity::new(act_id.clone(), "Creating Backup", self.format_instance_display_name(instance_id));
-        activity.push_step(ActivityStep::Spinner { status: "Packaging configuration and volumes...".to_string() });
+        let mut activity = Activity::new(
+            act_id.clone(),
+            "Creating Backup",
+            self.format_instance_display_name(instance_id),
+        );
+        activity.push_step(ActivityStep::Spinner {
+            status: "Packaging configuration and volumes...".to_string(),
+        });
         self.activities.push(activity);
 
         let client = self.client.clone();
@@ -805,72 +913,62 @@ impl TerminalManager {
         let inst_id = instance_id.to_string();
         let act_id_clone = act_id.clone();
 
-        std::thread::spawn(move || {
-            match client.create_backup(&inst_id, None) {
-                Ok((path, secrets_omitted)) => {
-                    let message = if secrets_omitted {
-                        format!("Backup created: {} (secrets omitted; pass a passphrase to include them)", path)
-                    } else {
-                        format!("Backup created: {}", path)
-                    };
-                    let _ = tx.send(crate::terminal::TaskResult::ActivitySuccess {
-                        id: act_id_clone,
-                        message,
-                        result_id: None,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(crate::terminal::TaskResult::ActivityFailed {
-                        id: act_id_clone,
-                        message: format!("Backup failed: {}", e),
-                    });
-                }
+        std::thread::spawn(move || match client.create_backup(&inst_id, None) {
+            Ok((path, secrets_omitted)) => {
+                let message = if secrets_omitted {
+                    format!(
+                        "Backup created: {} (secrets omitted; pass a passphrase to include them)",
+                        path
+                    )
+                } else {
+                    format!("Backup created: {}", path)
+                };
+                let _ = tx.send(crate::terminal::TaskResult::ActivitySuccess {
+                    id: act_id_clone,
+                    message,
+                    result_id: None,
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(crate::terminal::TaskResult::ActivityFailed {
+                    id: act_id_clone,
+                    message: format!("Backup failed: {}", e),
+                });
             }
         });
     }
 }
 
-fn extract_sorted_versions_from_npm_view( data: &ConfigValue ) -> Vec<String>
-{
+fn extract_sorted_versions_from_npm_view(data: &ConfigValue) -> Vec<String> {
     let mut versions = Vec::new();
-    let time_map = data.get( "time" ).and_then( |t| t.as_object() );
+    let time_map = data.get("time").and_then(|t| t.as_object());
 
-    if let Some( arr ) = data.get( "versions" ).and_then( |v| v.as_array() )
-    {
-        for v in arr.iter().rev()
-        {
-            if let Some( s ) = v.as_str()
-            {
-                if let Some( tm ) = time_map
-                    && let Some( ts ) = tm.get( s ).and_then( |t| t.as_str() )
+    if let Some(arr) = data.get("versions").and_then(|v| v.as_array()) {
+        for v in arr.iter().rev() {
+            if let Some(s) = v.as_str() {
+                if let Some(tm) = time_map
+                    && let Some(ts) = tm.get(s).and_then(|t| t.as_str())
                 {
-                    let date_part = ts.split( 'T' ).next().unwrap_or( ts );
-                    versions.push( format!( "{} ({})", s, date_part ) );
-                }
-                else
-                {
-                    versions.push( s.to_string() );
+                    let date_part = ts.split('T').next().unwrap_or(ts);
+                    versions.push(format!("{} ({})", s, date_part));
+                } else {
+                    versions.push(s.to_string());
                 }
             }
         }
-    }
-    else if let Some( s ) = data.get( "versions" ).and_then( |v| v.as_str() )
-    {
-        if let Some( tm ) = time_map
-            && let Some( ts ) = tm.get( s ).and_then( |t| t.as_str() )
+    } else if let Some(s) = data.get("versions").and_then(|v| v.as_str()) {
+        if let Some(tm) = time_map
+            && let Some(ts) = tm.get(s).and_then(|t| t.as_str())
         {
-            let date_part = ts.split( 'T' ).next().unwrap_or( ts );
-            versions.push( format!( "{} ({})", s, date_part ) );
-        }
-        else
-        {
-            versions.push( s.to_string() );
+            let date_part = ts.split('T').next().unwrap_or(ts);
+            versions.push(format!("{} ({})", s, date_part));
+        } else {
+            versions.push(s.to_string());
         }
     }
 
-    if versions.is_empty()
-    {
-        versions.push( "(no versions found)".to_string() );
+    if versions.is_empty() {
+        versions.push("(no versions found)".to_string());
     }
 
     versions

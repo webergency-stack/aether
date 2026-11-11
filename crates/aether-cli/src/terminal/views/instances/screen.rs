@@ -1,5 +1,5 @@
-use aether_common::system::utils::format_duration_from_timestamp;
 use crate::terminal::{ClickAction, InstanceTab, TerminalManager};
+use aether_common::system::utils::format_duration_from_timestamp;
 use webergency_stack_core::cli::tui::{
     DataTableRow, DataTableSpec, InteractiveLine, PaginatorStyle, RegexMatcher, SizeSpec,
     SubTabBarSpec, SubTabItem, UiNode, colorize_log_severity, format_uptime,
@@ -8,10 +8,7 @@ use webergency_stack_core::cli::tui::{
 
 fn filter_and_highlight_log_lines(lines: &[String], query: &str) -> (Vec<String>, usize) {
     if query.is_empty() {
-        let colored: Vec<String> = lines
-            .iter()
-            .map(|l| colorize_log_severity(l))
-            .collect();
+        let colored: Vec<String> = lines.iter().map(|l| colorize_log_severity(l)).collect();
         let len = colored.len();
         return (colored, len);
     }
@@ -48,10 +45,14 @@ pub fn build_left_pane(
                 ),
                 InteractiveLine::plain(String::new()),
                 InteractiveLine::plain("   We prefer Podman for running sandbox instances."),
-                InteractiveLine::plain("   However, Docker is currently available on this machine."),
+                InteractiveLine::plain(
+                    "   However, Docker is currently available on this machine.",
+                ),
                 InteractiveLine::plain(String::new()),
-                InteractiveLine::plain("   \x1b[1;32mPress [i] to Install Podman Container Tool\x1b[0m")
-                    .with_span(3..45, 0, ClickAction::TriggerKey('i')),
+                InteractiveLine::plain(
+                    "   \x1b[1;32mPress [i] to Install Podman Container Tool\x1b[0m",
+                )
+                .with_span(3..45, 0, ClickAction::TriggerKey('i')),
                 InteractiveLine::plain(
                     "   \x1b[1;33mPress [d] to Use Docker Instead (Skip warning in future)\x1b[0m",
                 )
@@ -68,8 +69,10 @@ pub fn build_left_pane(
                 ),
                 InteractiveLine::plain("   Would you like to install Podman on this machine?"),
                 InteractiveLine::plain(String::new()),
-                InteractiveLine::plain("   \x1b[1;32mPress [i] to Install Podman Container Tool\x1b[0m")
-                    .with_span(3..45, 0, ClickAction::TriggerKey('i')),
+                InteractiveLine::plain(
+                    "   \x1b[1;32mPress [i] to Install Podman Container Tool\x1b[0m",
+                )
+                .with_span(3..45, 0, ClickAction::TriggerKey('i')),
             ]
         };
 
@@ -342,7 +345,10 @@ pub fn build_right_pane(
             let display_name = instance.name.as_deref().unwrap_or(&instance.id);
             let replicas_badge = if let Some(ref rep) = instance.replicas {
                 if rep.count > 1 {
-                    format!(" | \x1b[1m\x1b[33mREPLICAS:\x1b[0m {}x ({})", rep.count, rep.mode)
+                    format!(
+                        " | \x1b[1m\x1b[33mREPLICAS:\x1b[0m {}x ({})",
+                        rep.count, rep.mode
+                    )
                 } else {
                     String::new()
                 }

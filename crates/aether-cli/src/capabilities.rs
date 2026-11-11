@@ -221,10 +221,9 @@ impl CapabilitiesEditor {
         client: &DaemonClient,
     ) -> bool {
         let pod_id = self.pod_id.clone();
-        self.inner
-            .handle_mouse_event(mouse, width, height, |ed| {
-                Self::save_capabilities(ed, &pod_id, client)
-            })
+        self.inner.handle_mouse_event(mouse, width, height, |ed| {
+            Self::save_capabilities(ed, &pod_id, client)
+        })
     }
 
     pub fn render(&self, width: usize, height: usize) -> String {
