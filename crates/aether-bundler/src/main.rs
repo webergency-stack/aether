@@ -1587,10 +1587,10 @@ mod tests {
     use std::thread;
     use webergency_stack_core::net::tls::{TlsServerConfig, TlsStream};
     use webergency_stack_core::security::crypto::base64::encode as encode_base64;
-    use webergency_stack_core::security::crypto::ed25519::Keypair as Ed25519Keypair;
+    use webergency_stack_core::security::crypto::p384::P384Keypair;
     use webergency_stack_core::security::crypto::sha512::Sha512;
     use webergency_stack_core::security::crypto::x509::{
-        RootCertStore, generate_self_signed_ed25519_cert,
+        RootCertStore, generate_self_signed_p384_cert,
     };
     use webergency_stack_core::storage::archive::ZipWriter;
 
@@ -1848,9 +1848,9 @@ container:
         assert_eq!(env::var("AETHER_EMPTY_PATH_CHILD").as_deref(), Ok("1"));
         assert!(env::var("PATH").unwrap_or_default().is_empty());
 
-        let kp = Ed25519Keypair::from_seed(&[0x93u8; 32]);
+        let kp = P384Keypair::from_secret_bytes(&[0x93u8; 48]).unwrap();
         let (cert_der, _) =
-            generate_self_signed_ed25519_cert("localhost", &["localhost", "127.0.0.1"], &kp);
+            generate_self_signed_p384_cert("localhost", &["localhost", "127.0.0.1"], &kp);
         let srv_tls = Arc::new(TlsServerConfig::new(vec![cert_der.clone()], kp));
 
         let mut roots = RootCertStore::new();

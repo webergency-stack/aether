@@ -216,10 +216,13 @@ mod tests {
             },
             sandbox: Some(crate::system::registry::SandboxRegistryConfig {
                 id: 1,
+                image: None,
                 command: vec!["npm".to_string(), "start".to_string()],
                 allowed_ips: vec![],
                 allowed_domains: vec![],
                 ports: std::collections::HashMap::new(),
+                mounts: vec![],
+                workdir: None,
                 vpn: None,
                 limits: None,
                 health_check: None,

@@ -7,12 +7,153 @@ use super::spawn::{
 use crate::system::config::{get_instances_path, load_daemon_config};
 use crate::system::metrics::get_process_list;
 use crate::system::registry::{
-    InstanceEntry, InstanceEvents, load_instance_registry, save_instance_registry,
+    InstanceEntry, InstanceEvents, PodLimits, SandboxRegistryConfig, load_instance_registry,
+    save_instance_registry, validate_bind_mount, validate_image_ref, validate_workdir,
 };
 use crate::system::utils::{generate_instance_id, get_current_iso_time, get_veth_names};
+use std::collections::HashMap;
 use std::fs;
 use std::process::Command;
 use webergency_stack_core::obs::host::System;
+
+/// Specification for creating a custom OCI/dev container instance without npm bundling.
+#[derive(Debug, Clone)]
+pub struct CustomInstanceSpec {
+    pub name: String,
+    pub image: String,
+    pub command: Vec<String>,
+    pub mounts: Vec<String>,
+    pub workdir: Option<String>,
+    pub ports: HashMap<String, String>,
+    pub allowed_domains: Vec<String>,
+    pub allowed_ips: Vec<String>,
+    pub limits: Option<PodLimits>,
+    pub start: bool,
+}
+
+/// Creates a custom container instance backed by an arbitrary OCI/Podman image and optional
+/// repository bind mounts, workdir, ports, and egress domain/IP allowlists (no npm bundling).
+pub fn create_custom_instance(spec: CustomInstanceSpec) -> Result<String, String> {
+    crate::system::utils::validate_safe_identifier(&spec.name)?;
+    let image = validate_image_ref(&spec.image)?;
+
+    let mut validated_mounts = Vec::with_capacity(spec.mounts.len());
+    for m in &spec.mounts {
+        validated_mounts.push(validate_bind_mount(m)?);
+    }
+
+    let validated_workdir = match &spec.workdir {
+        Some(w) if !w.trim().is_empty() => Some(validate_workdir(w)?),
+        _ => None,
+    };
+
+    let command = if spec.command.is_empty() {
+        vec!["sleep".to_string(), "infinity".to_string()]
+    } else {
+        spec.command.clone()
+    };
+
+    let mut registry = load_instance_registry();
+    if registry.values().any(|e| e.name == spec.name) {
+        return Err(format!("Instance '{}' already exists", spec.name));
+    }
+
+    let mut instance_id = generate_instance_id();
+    while registry.contains_key(&instance_id) {
+        instance_id = generate_instance_id();
+    }
+
+    let mut used_sandbox_ids: Vec<u32> = registry
+        .values()
+        .filter_map(|e| e.sandbox.as_ref().map(|s| s.id))
+        .collect();
+    used_sandbox_ids.sort_unstable();
+    let mut sandbox_id: u32 = 1;
+    while used_sandbox_ids.contains(&sandbox_id) {
+        sandbox_id += 1;
+    }
+
+    let instance_dir = get_instances_path().join(&instance_id);
+    fs::create_dir_all(instance_dir.join("storage"))
+        .map_err(|e| format!("Failed to create instance directory: {}", e))?;
+
+    let now = get_current_iso_time();
+    let sandbox_cfg = SandboxRegistryConfig {
+        id: sandbox_id,
+        image: Some(image.clone()),
+        command: command.clone(),
+        allowed_ips: spec.allowed_ips.clone(),
+        allowed_domains: spec.allowed_domains.clone(),
+        ports: spec.ports.clone(),
+        mounts: validated_mounts.clone(),
+        workdir: validated_workdir.clone(),
+        vpn: None,
+        limits: spec.limits.clone(),
+        health_check: None,
+        ingress: None,
+        replicas: None,
+        replica_sandboxes: None,
+    };
+
+    let entry = InstanceEntry {
+        name: spec.name.clone(),
+        package: format!("image:{}", image),
+        version: "custom".to_string(),
+        enabled: spec.start,
+        events: InstanceEvents {
+            created: now.clone(),
+            updated: now,
+            started: None,
+            stopped: None,
+        },
+        sandbox: Some(sandbox_cfg.clone()),
+        restart_count: Some(0),
+        last_restart_secs: None,
+        restart_policy: Some("on-failure".to_string()),
+        consecutive_failures: Some(0),
+        backoff_until: None,
+        health_status: None,
+        replica_health: None,
+        last_exit_code: None,
+        crash_diagnosis: None,
+    };
+
+    // Write pod.json inside the instance directory so aether-sandbox has full declarative metadata
+    let pod_json_val = webergency_stack_core::json!({
+        "name": spec.name,
+        "image": image,
+        "command": command,
+        "ports": spec.ports,
+        "allowedDomains": spec.allowed_domains,
+        "allowedIPs": spec.allowed_ips,
+        "mounts": validated_mounts,
+        "workdir": validated_workdir,
+        "limits": spec.limits
+    });
+    let _ = fs::write(
+        instance_dir.join("pod.json"),
+        webergency_stack_core::codec::json::to_string_pretty(&pod_json_val),
+    );
+
+    registry.insert(instance_id.clone(), entry);
+    save_instance_registry(&registry);
+
+    log_aether_event(
+        &instance_id,
+        &format!(
+            "Created custom container instance '{}' (image={}, mounts={})",
+            spec.name,
+            image,
+            validated_mounts.len()
+        ),
+    );
+
+    if spec.start {
+        start_pod(&instance_id, &image, &command);
+    }
+
+    Ok(instance_id)
+}
 
 pub fn resolve_package_latest_version(package: &str) -> Result<String, String> {
     let config = load_daemon_config();
@@ -181,11 +322,7 @@ pub fn create_instance(
             if let Some(entry) = registry_final.get(&instance_id)
                 && let Some(sandbox) = &entry.sandbox
             {
-                let image = format!(
-                    "aether-{}:{}",
-                    sanitize_image_name(&entry.package),
-                    entry.version
-                );
+                let image = entry.resolved_image();
                 let command = if sandbox.command.is_empty() {
                     vec!["bash".to_string()]
                 } else {

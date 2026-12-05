@@ -1,5 +1,5 @@
 use crate::system::config::{VpnSandboxConfig, get_instances_path};
-use crate::system::container::{sanitize_image_name, start_pod};
+use crate::system::container::start_pod;
 use crate::system::metrics::{
     ConnectionInfo, ProcessInfo, get_pod_resource_usage, get_process_connections,
 };
@@ -291,7 +291,7 @@ pub async fn list_instances(processes: &[ProcessInfo]) -> Vec<InstanceInfo> {
         let name = Some(entry.name.clone());
         let package = Some(entry.package.clone());
         let version = entry.version.clone();
-        let image = format!("aether-{}:{}", sanitize_image_name(&entry.package), version);
+        let image = entry.resolved_image();
 
         let command = entry
             .sandbox
@@ -598,11 +598,7 @@ pub fn start_enabled_instances() {
             }
 
             if let Some(sandbox) = &entry.sandbox {
-                let image = format!(
-                    "aether-{}:{}",
-                    sanitize_image_name(&entry.package),
-                    entry.version
-                );
+                let image = entry.resolved_image();
                 let command = if sandbox.command.is_empty() {
                     vec!["bash".to_string()]
                 } else {
@@ -883,7 +879,7 @@ fn parse_cert_info(cert_path: &str) -> Option<(String, Vec<String>)> {
     Some((expiration, domains))
 }
 
-/// Generates a pure-Rust self-signed Ed25519 TLS certificate and PKCS#8 private key PEM,
+/// Generates a pure-Rust self-signed ECDSA P-384 TLS certificate and PKCS#8 private key PEM,
 /// persisting the private key atomically with `0o600` permissions on Unix.
 pub fn generate_self_signed_tls_cert(
     common_name: &str,
@@ -891,16 +887,16 @@ pub fn generate_self_signed_tls_cert(
     cert_path: &std::path::Path,
     key_path: &std::path::Path,
 ) -> Result<webergency_stack_core::security::crypto::x509::X509Certificate, String> {
-    use webergency_stack_core::security::crypto::ed25519::Keypair as Ed25519Keypair;
+    use webergency_stack_core::security::crypto::p384::P384Keypair;
     use webergency_stack_core::security::crypto::x509::{
-        X509Certificate, generate_self_signed_ed25519_cert, keypair_to_pkcs8_pem,
+        X509Certificate, generate_self_signed_p384_cert, p384_keypair_to_pkcs8_pem,
     };
 
-    let keypair = Ed25519Keypair::generate()
-        .map_err(|e| format!("Failed to generate Ed25519 keypair: {}", e))?;
+    let keypair = P384Keypair::generate()
+        .map_err(|e| format!("Failed to generate P-384 keypair: {}", e))?;
     let (_cert_der, cert_pem) =
-        generate_self_signed_ed25519_cert(common_name, san_entries, &keypair);
-    let key_pem = keypair_to_pkcs8_pem(&keypair);
+        generate_self_signed_p384_cert(common_name, san_entries, &keypair);
+    let key_pem = p384_keypair_to_pkcs8_pem(&keypair);
 
     crate::system::config::write_secret_config_atomic(key_path, &key_pem)
         .map_err(|e| format!("Failed to write TLS private key {:?}: {}", key_path, e))?;

@@ -1323,10 +1323,10 @@ mod tests {
     use webergency_stack_core::codec::compress::deflate::GzipEncoder;
     use webergency_stack_core::net::tls::{TlsServerConfig, TlsStream};
     use webergency_stack_core::security::crypto::base64::encode as encode_base64;
-    use webergency_stack_core::security::crypto::ed25519::Keypair as Ed25519Keypair;
+    use webergency_stack_core::security::crypto::p384::P384Keypair;
     use webergency_stack_core::security::crypto::sha1::sha1;
     use webergency_stack_core::security::crypto::to_hex;
-    use webergency_stack_core::security::crypto::x509::generate_self_signed_ed25519_cert;
+    use webergency_stack_core::security::crypto::x509::generate_self_signed_p384_cert;
     use webergency_stack_core::storage::archive::TarStreamWriter;
 
     fn build_npm_tgz(files: &[(&str, &[u8], u32)]) -> Vec<u8> {
@@ -1492,9 +1492,9 @@ mod tests {
 
     #[test]
     fn test_offline_https_packument_cross_origin_redirect_and_sha512_verification() {
-        let kp = Ed25519Keypair::from_seed(&[0x51u8; 32]);
+        let kp = P384Keypair::from_secret_bytes(&[0x51u8; 48]).unwrap();
         let (cert_der, _cert_pem) =
-            generate_self_signed_ed25519_cert("localhost", &["localhost", "127.0.0.1"], &kp);
+            generate_self_signed_p384_cert("localhost", &["localhost", "127.0.0.1"], &kp);
         let srv_tls = Arc::new(TlsServerConfig::new(vec![cert_der.clone()], kp));
 
         let mut roots = RootCertStore::new();
@@ -1730,8 +1730,8 @@ mod tests {
 
     #[test]
     fn test_https_registry_rejects_downgraded_http_tarball_url() {
-        let kp = Ed25519Keypair::from_seed(&[0x77u8; 32]);
-        let (cert_der, _) = generate_self_signed_ed25519_cert("127.0.0.1", &["127.0.0.1"], &kp);
+        let kp = P384Keypair::from_secret_bytes(&[0x77u8; 48]).unwrap();
+        let (cert_der, _) = generate_self_signed_p384_cert("127.0.0.1", &["127.0.0.1"], &kp);
         let srv_tls = TlsServerConfig::new(vec![cert_der.clone()], kp);
 
         let mut roots = RootCertStore::new();

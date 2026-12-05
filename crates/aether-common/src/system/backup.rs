@@ -1090,10 +1090,13 @@ mod tests {
                     },
                     sandbox: Some(SandboxRegistryConfig {
                         id: 1,
+                        image: None,
                         command: vec!["node".to_string()],
                         allowed_domains: vec![],
                         allowed_ips: vec!["1.1.1.1; flush ruleset;".to_string()],
                         ports: std::collections::HashMap::new(),
+                        mounts: vec![],
+                        workdir: None,
                         ingress: None,
                         vpn: None,
                         limits: None,

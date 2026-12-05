@@ -557,6 +557,84 @@ fn build_cli_app() -> CliApp {
         )
         .with_category("Daemon Lifecycle & System"),
     )
+    .with_command(
+        CommandSpec::new(
+            "dev",
+            "Create a custom OCI/dev container with repo bind mounts & egress filtering",
+        )
+        .with_aliases(["create-custom"])
+        .with_category("Instance Management")
+        .with_description(
+            "Create a sandboxed custom container from any OCI/Podman image without npm bundling, with direct host repository bind mounts, port routing, and strict DNS/nftables egress filtering.",
+        )
+        .with_arg(ArgSpec::required("name", "Instance name (required)"))
+        .with_flag(FlagSpec::value(
+            None,
+            "image",
+            "image_ref",
+            "Container image (e.g. node:22-bookworm, ubuntu:24.04); optional if --dockerfile is set",
+        ))
+        .with_flag(FlagSpec::value(
+            Some('f'),
+            "dockerfile",
+            "path",
+            "Build container image once from this Dockerfile before creating the sandbox",
+        ))
+        .with_flag(FlagSpec::value(
+            None,
+            "context",
+            "dir",
+            "Build context directory for --dockerfile (defaults to Dockerfile's directory)",
+        ))
+        .with_flag(FlagSpec::value(
+            None,
+            "mount",
+            "host:container[:opts]",
+            "Bind mount(s), comma-separated or repeated (e.g. /path/repo:/workspace:rw)",
+        ))
+        .with_flag(FlagSpec::value(
+            Some('w'),
+            "workdir",
+            "path",
+            "Working directory inside the container (e.g. /workspace)",
+        ))
+        .with_flag(FlagSpec::value(
+            Some('p'),
+            "port",
+            "port:target",
+            "Port mapping(s), comma-separated or repeated (e.g. 3000:dev.local)",
+        ))
+        .with_flag(FlagSpec::value(
+            None,
+            "allow-domain",
+            "domain",
+            "Allowed egress domain(s), comma-separated or repeated",
+        ))
+        .with_flag(FlagSpec::value(
+            None,
+            "allow-ip",
+            "ip[:port]",
+            "Allowed egress IP(s), comma-separated or repeated",
+        ))
+        .with_flag(FlagSpec::boolean(
+            None,
+            "no-start",
+            "Create instance without starting it immediately",
+        ))
+        .with_example(
+            "aether dev my-api --image node:22-bookworm --mount /srv/repo:/workspace:rw --workdir /workspace --port 3000:dev.local --allow-domain registry.npmjs.org,github.com",
+        ),
+    )
+    .with_command(
+        CommandSpec::new(
+            "exec",
+            "Run an interactive shell or command inside a running pod container",
+        )
+        .with_category("Instance Management")
+        .with_arg(ArgSpec::required("id_or_name", "Instance ID or pod name"))
+        .with_example("aether exec my-api -- bash")
+        .with_example("aether exec my-api -- npm test"),
+    )
     .with_standard_admin_commands()
 }
 
@@ -586,6 +664,231 @@ fn handle_subcommands(args: &[String]) -> bool {
     let out_fmt = top_parsed.output_format();
 
     match args[1].as_str() {
+        "dev" | "create-custom" => {
+            if args.iter().any(|a| a == "-h" || a == "--help") {
+                print_subcommand_help("dev");
+                std::process::exit(0);
+            }
+            let dashdash = args.iter().position(|a| a == "--");
+            let flag_slice = match dashdash {
+                Some(idx) => &args[2..idx],
+                None => &args[2..],
+            };
+            let cmd_parts: Vec<String> = match dashdash {
+                Some(idx) => args[idx + 1..].to_vec(),
+                None => Vec::new(),
+            };
+
+            let mut name = String::new();
+            let mut image = String::new();
+            let mut dockerfile: Option<String> = None;
+            let mut build_context: Option<String> = None;
+            let mut mounts: Vec<String> = Vec::new();
+            let mut workdir: Option<String> = None;
+            let mut ports = std::collections::HashMap::new();
+            let mut allowed_domains: Vec<String> = Vec::new();
+            let mut allowed_ips: Vec<String> = Vec::new();
+            let mut start = true;
+            let mut custom_token: Option<String> = None;
+
+            let mut i = 0;
+            while i < flag_slice.len() {
+                match flag_slice[i].as_str() {
+                    "--image" if i + 1 < flag_slice.len() => {
+                        image = flag_slice[i + 1].clone();
+                        i += 2;
+                    }
+                    "--dockerfile" | "-f" if i + 1 < flag_slice.len() => {
+                        dockerfile = Some(flag_slice[i + 1].clone());
+                        i += 2;
+                    }
+                    "--context" if i + 1 < flag_slice.len() => {
+                        build_context = Some(flag_slice[i + 1].clone());
+                        i += 2;
+                    }
+                    "--mount" | "-v" if i + 1 < flag_slice.len() => {
+                        for part in flag_slice[i + 1].split(',') {
+                            let t = part.trim();
+                            if !t.is_empty() {
+                                mounts.push(t.to_string());
+                            }
+                        }
+                        i += 2;
+                    }
+                    "--workdir" | "-w" if i + 1 < flag_slice.len() => {
+                        workdir = Some(flag_slice[i + 1].clone());
+                        i += 2;
+                    }
+                    "--port" | "-p" if i + 1 < flag_slice.len() => {
+                        for part in flag_slice[i + 1].split(',') {
+                            if let Some((k, v)) = part.trim().split_once(':') {
+                                ports.insert(k.trim().to_string(), v.trim().to_string());
+                            } else if !part.trim().is_empty() {
+                                let p = part.trim().to_string();
+                                ports.insert(p.clone(), p);
+                            }
+                        }
+                        i += 2;
+                    }
+                    "--allow-domain" if i + 1 < flag_slice.len() => {
+                        for part in flag_slice[i + 1].split(',') {
+                            let t = part.trim();
+                            if !t.is_empty() {
+                                allowed_domains.push(t.to_string());
+                            }
+                        }
+                        i += 2;
+                    }
+                    "--allow-ip" if i + 1 < flag_slice.len() => {
+                        for part in flag_slice[i + 1].split(',') {
+                            let t = part.trim();
+                            if !t.is_empty() {
+                                allowed_ips.push(t.to_string());
+                            }
+                        }
+                        i += 2;
+                    }
+                    "--no-start" => {
+                        start = false;
+                        i += 1;
+                    }
+                    "--token" | "-t" if i + 1 < flag_slice.len() => {
+                        custom_token = Some(flag_slice[i + 1].clone());
+                        i += 2;
+                    }
+                    other if !other.starts_with('-') && name.is_empty() => {
+                        name = other.to_string();
+                        i += 1;
+                    }
+                    other => {
+                        eprintln!("Unknown or incomplete argument: {}", other);
+                        std::process::exit(1);
+                    }
+                }
+            }
+
+            if name.is_empty() || (image.is_empty() && dockerfile.is_none()) {
+                eprintln!(
+                    "Usage: aether dev <name> (--image <image_ref> | --dockerfile <path>) [--context <dir>] [--mount <host:container[:opts]>] [--workdir <path>] [--port <p:target>] [--allow-domain <dom>] [--allow-ip <ip>] [-- <cmd...>]"
+                );
+                std::process::exit(1);
+            }
+
+            if let Some(ref df_path) = dockerfile {
+                let df = std::path::Path::new(df_path);
+                if !df.exists() {
+                    eprintln!("Dockerfile not found: {}", df_path);
+                    std::process::exit(1);
+                }
+                if image.is_empty() {
+                    image = format!(
+                        "aether-dev-{}:latest",
+                        aether_common::system::sanitize_image_name(&name)
+                    );
+                }
+                let ctx_dir = build_context.clone().unwrap_or_else(|| {
+                    df.parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|| ".".to_string())
+                });
+                let tool = aether_common::system::load_daemon_config().runtime;
+                let tool = if tool.trim().is_empty() {
+                    "podman".to_string()
+                } else {
+                    tool
+                };
+                println!(
+                    "Building image '{}' from '{}' (context: {})...",
+                    image, df_path, ctx_dir
+                );
+                let status = std::process::Command::new(&tool)
+                    .arg("build")
+                    .arg("-t")
+                    .arg(&image)
+                    .arg("-f")
+                    .arg(df_path)
+                    .arg(&ctx_dir)
+                    .status();
+                match status {
+                    Ok(s) if s.success() => {}
+                    Ok(s) => {
+                        eprintln!(
+                            "Image build failed with exit code {}",
+                            s.code().unwrap_or(1)
+                        );
+                        std::process::exit(1);
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to execute '{} build': {}", tool, e);
+                        std::process::exit(1);
+                    }
+                }
+            }
+
+            let client = client::DaemonClient::with_token(custom_token);
+            match client.create_custom_instance(
+                &name,
+                &image,
+                &cmd_parts,
+                &mounts,
+                workdir.as_deref(),
+                &ports,
+                &allowed_domains,
+                &allowed_ips,
+                start,
+            ) {
+                Ok(created_id) => {
+                    println!(
+                        "Custom dev container '{}' created (id: {}, image: {}).",
+                        name, created_id, image
+                    );
+                    if start {
+                        println!("Attach with: aether exec {} -- bash", created_id);
+                    }
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("Failed to create custom dev container: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "exec" => {
+            if args.len() < 3 || args.iter().any(|a| a == "-h" || a == "--help") {
+                print_subcommand_help("exec");
+                std::process::exit(if args.len() < 3 { 1 } else { 0 });
+            }
+            let target = &args[2];
+            let dashdash = args.iter().position(|a| a == "--");
+            let exec_cmd: Vec<String> = match dashdash {
+                Some(idx) if idx + 1 < args.len() => args[idx + 1..].to_vec(),
+                None if args.len() > 3 => args[3..].to_vec(),
+                _ => vec!["sh".to_string()],
+            };
+
+            let client = client::DaemonClient::new();
+            let instance_id = client
+                .resolve_instance_id(target)
+                .unwrap_or_else(|_| target.to_string());
+            let container_name = format!("aether-{}", instance_id);
+            let tool = aether_common::system::load_daemon_config().runtime;
+            let tool = if tool.trim().is_empty() {
+                "podman".to_string()
+            } else {
+                tool
+            };
+
+            let mut cmd = std::process::Command::new(&tool);
+            cmd.arg("exec").arg("-it").arg(&container_name).args(&exec_cmd);
+            match cmd.status() {
+                Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+                Err(e) => {
+                    eprintln!("Failed to exec into '{}': {}", container_name, e);
+                    std::process::exit(1);
+                }
+            }
+        }
         "user" => {
             if top_parsed.is_help() {
                 print_subcommand_help("user");

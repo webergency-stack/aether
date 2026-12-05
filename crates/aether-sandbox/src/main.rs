@@ -142,6 +142,8 @@ async fn async_main() {
     let mut config_domains = Vec::new();
     let mut config_ips = Vec::new();
     let mut config_ports: HashMap<String, String> = HashMap::new();
+    let mut config_mounts: Vec<String> = Vec::new();
+    let mut config_workdir: Option<String> = None;
     let mut config_vpn: Option<system::VpnSandboxConfig> = None;
     let mut config_runtime_image = "ubuntu".to_string();
     let mut config_sandbox_id: Option<u32> = None;
@@ -244,6 +246,29 @@ async fn async_main() {
                     }
                 }
 
+                if let Some(img) = sb.get("image").and_then(|v| v.as_str())
+                    && !img.trim().is_empty()
+                {
+                    config_runtime_image = img.trim().to_string();
+                }
+
+                if let Some(mounts) = sb
+                    .get("mounts")
+                    .or_else(|| sb.get("volumes"))
+                    .and_then(|v| v.as_array())
+                {
+                    config_mounts = mounts
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect();
+                }
+
+                if let Some(wd) = sb.get("workdir").and_then(|v| v.as_str())
+                    && !wd.trim().is_empty()
+                {
+                    config_workdir = Some(wd.trim().to_string());
+                }
+
                 if let Some(vpn) = sb.get("vpn") {
                     config_vpn = webergency_stack_core::codec::json::from_value(vpn).ok();
                 }
@@ -317,6 +342,29 @@ async fn async_main() {
                     }
                 }
 
+                if let Some(img) = c.get("image").and_then(|v| v.as_str())
+                    && !img.trim().is_empty()
+                {
+                    config_runtime_image = img.trim().to_string();
+                }
+
+                if let Some(mounts) = c
+                    .get("mounts")
+                    .or_else(|| c.get("volumes"))
+                    .and_then(|v| v.as_array())
+                {
+                    config_mounts = mounts
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect();
+                }
+
+                if let Some(wd) = c.get("workdir").and_then(|v| v.as_str())
+                    && !wd.trim().is_empty()
+                {
+                    config_workdir = Some(wd.trim().to_string());
+                }
+
                 if let Some(vpn) = c.get("vpn") {
                     config_vpn = webergency_stack_core::codec::json::from_value(vpn).ok();
                 }
@@ -349,6 +397,29 @@ async fn async_main() {
                             config_ports.insert(k.clone(), val.to_string());
                         }
                     }
+                }
+
+                if let Some(img) = config.get("image").and_then(|v| v.as_str())
+                    && !img.trim().is_empty()
+                {
+                    config_runtime_image = img.trim().to_string();
+                }
+
+                if let Some(mounts) = config
+                    .get("mounts")
+                    .or_else(|| config.get("volumes"))
+                    .and_then(|v| v.as_array())
+                {
+                    config_mounts = mounts
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect();
+                }
+
+                if let Some(wd) = config.get("workdir").and_then(|v| v.as_str())
+                    && !wd.trim().is_empty()
+                {
+                    config_workdir = Some(wd.trim().to_string());
                 }
 
                 if let Some(vpn) = config.get("vpn") {
@@ -689,14 +760,35 @@ async fn async_main() {
     }
 
     let mut volume_flags = Vec::new();
+    let mut custom_mounts_storage = false;
 
-    // Automatically create and mount the /app/storage volume
-    let auto_storage_path = pod_dir.join("storage");
-    let _ = fs::create_dir_all(&auto_storage_path);
-    volume_flags.push(format!(
-        "{}:/app/storage:Z",
-        auto_storage_path.to_string_lossy()
-    ));
+    for raw_mount in &config_mounts {
+        match system::validate_bind_mount(raw_mount) {
+            Ok(valid) => {
+                if valid.split(':').nth(1) == Some("/app/storage") {
+                    custom_mounts_storage = true;
+                }
+                volume_flags.push(valid);
+            }
+            Err(err) => {
+                eprintln!("[SANDBOX] Skipping invalid bind mount '{}': {}", raw_mount, err);
+            }
+        }
+    }
+
+    // Automatically create and mount /app/storage unless overridden by a custom mount
+    if !custom_mounts_storage {
+        let auto_storage_path = pod_dir.join("storage");
+        let _ = fs::create_dir_all(&auto_storage_path);
+        volume_flags.push(format!(
+            "{}:/app/storage:Z",
+            auto_storage_path.to_string_lossy()
+        ));
+    }
+
+    let validated_workdir = config_workdir
+        .as_deref()
+        .and_then(|w| system::validate_workdir(w).ok());
 
     // Stage decrypted environment variables into a 0600 tmpfs file
     let staged_env = StagedEnvFile::create(&effective_instance_id, &env_vars);
@@ -823,6 +915,7 @@ async fn async_main() {
                     tmpfs_env_path.as_deref(),
                     Some(&worker_extra_envs),
                     Some(&container_name),
+                    validated_workdir.as_deref(),
                 );
 
                 println!(
@@ -940,6 +1033,7 @@ async fn async_main() {
                 tmpfs_env_path.as_deref(),
                 Some(&extra_envs),
                 None,
+                validated_workdir.as_deref(),
             );
 
             println!(
@@ -1513,7 +1607,10 @@ mod tests {
             None,
             None,
             None,
+            Some("/workspace"),
         );
+
+        assert!(args.windows(2).any(|w| w[0] == "-w" && w[1] == "/workspace"));
 
         assert!(args.contains(&"--security-opt=no-new-privileges".to_string()));
         assert!(args.contains(&"--cap-drop=ALL".to_string()));

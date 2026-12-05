@@ -64,10 +64,13 @@ impl FromJson for PodLimits {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SandboxRegistryConfig {
     pub id: u32,
+    pub image: Option<String>,
     pub command: Vec<String>,
     pub allowed_ips: Vec<String>,
     pub allowed_domains: Vec<String>,
     pub ports: std::collections::HashMap<String, String>,
+    pub mounts: Vec<String>,
+    pub workdir: Option<String>,
     pub vpn: Option<VpnSandboxConfig>,
     pub limits: Option<PodLimits>,
     pub health_check: Option<crate::system::manifest::HealthCheckConfig>,
@@ -80,10 +83,13 @@ impl ToJson for SandboxRegistryConfig {
     fn to_json(&self) -> ConfigValue {
         webergency_stack_core::json!({
             "id": self.id,
+            "image": self.image,
             "command": self.command,
             "allowedIPs": self.allowed_ips,
             "allowedDomains": self.allowed_domains,
             "ports": self.ports,
+            "mounts": self.mounts,
+            "workdir": self.workdir,
             "vpn": self.vpn,
             "limits": self.limits,
             "healthCheck": self.health_check,
@@ -98,6 +104,7 @@ impl FromJson for SandboxRegistryConfig {
     fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
         Ok(Self {
             id: val.get_as("id")?,
+            image: val.get_as_opt("image")?,
             command: val.get_as_or("command", Vec::new()),
             allowed_ips: val.get_as_or("allowedIPs", val.get_as_or("allowed_ips", Vec::new())),
             allowed_domains: val.get_as_or(
@@ -105,6 +112,8 @@ impl FromJson for SandboxRegistryConfig {
                 val.get_as_or("allowed_domains", Vec::new()),
             ),
             ports: val.get_as_or("ports", std::collections::HashMap::new()),
+            mounts: val.get_as_or("mounts", val.get_as_or("volumes", Vec::new())),
+            workdir: val.get_as_opt("workdir")?,
             vpn: val.get_as_opt("vpn")?,
             limits: val.get_as_opt("limits")?,
             health_check: val.get_as_opt("healthCheck")?,
@@ -113,6 +122,79 @@ impl FromJson for SandboxRegistryConfig {
             replica_sandboxes: val.get_as_opt("replicaSandboxes")?,
         })
     }
+}
+
+/// Validates a Podman/OCI bind mount specification (`<abs_host>:<abs_container>[:<opts>]`).
+pub fn validate_bind_mount(spec: &str) -> Result<String, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
+        return Err("Bind mount specification cannot be empty or contain control characters".into());
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() < 2 || parts.len() > 3 {
+        return Err(format!(
+            "Invalid bind mount '{}': expected '/host/path:/container/path[:ro|rw|Z|z]'",
+            trimmed
+        ));
+    }
+    let host_path = parts[0];
+    let container_path = parts[1];
+    for (label, path) in [("host path", host_path), ("container path", container_path)] {
+        if !path.starts_with('/') || path.split('/').any(|seg| seg == "..") {
+            return Err(format!(
+                "Invalid bind mount {}: '{}' must be an absolute path without '..'",
+                label, path
+            ));
+        }
+    }
+    if container_path == "/" {
+        return Err("Bind mount container path cannot be '/'".into());
+    }
+    if parts.len() == 3 {
+        for opt in parts[2].split(',') {
+            match opt {
+                "ro" | "rw" | "z" | "Z" | "rslave" | "rprivate" | "nocopy" => {}
+                other => {
+                    return Err(format!(
+                        "Unsupported bind mount option '{}' in '{}'",
+                        other, trimmed
+                    ));
+                }
+            }
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates an absolute container working directory (`-w`).
+pub fn validate_workdir(path: &str) -> Result<String, String> {
+    let trimmed = path.trim();
+    if !trimmed.starts_with('/')
+        || trimmed.split('/').any(|seg| seg == "..")
+        || trimmed.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r')
+    {
+        return Err(format!(
+            "Invalid workdir '{}': must be an absolute path without '..'",
+            trimmed
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates an OCI/Podman image reference (e.g. `node:22-bookworm`, `ghcr.io/org/dev:latest`).
+pub fn validate_image_ref(image: &str) -> Result<String, String> {
+    let trimmed = image.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.starts_with('-')
+        || !trimmed.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'/' | b':' | b'.' | b'_' | b'-' | b'@')
+        })
+    {
+        return Err(format!("Invalid container image reference '{}'", trimmed));
+    }
+    Ok(trimmed.to_string())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -135,6 +217,24 @@ pub struct InstanceEntry {
 }
 
 pub type RegistryEntry = InstanceEntry;
+
+impl InstanceEntry {
+    /// Returns the explicit OCI image from `sandbox.image` when configured, or falls back
+    /// to the bundled npm image name `aether-<package>:<version>`.
+    pub fn resolved_image(&self) -> String {
+        if let Some(img) = self.sandbox.as_ref().and_then(|s| s.image.as_deref()) {
+            let trimmed = img.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        format!(
+            "aether-{}:{}",
+            crate::system::container::sanitize_image_name(&self.package),
+            self.version
+        )
+    }
+}
 
 impl ToJson for InstanceEntry {
     fn to_json(&self) -> ConfigValue {
@@ -515,5 +615,79 @@ mod tests {
         );
         // Non-existent
         assert!(resolve_instance_id_from_registry(&reg, "unknown").is_err());
+    }
+
+    #[test]
+    fn test_custom_dev_container_validation_and_roundtrip() {
+        assert_eq!(
+            validate_bind_mount("/srv/my-repo:/workspace:rw").unwrap(),
+            "/srv/my-repo:/workspace:rw"
+        );
+        assert_eq!(
+            validate_bind_mount("/srv/my-repo:/app/storage:ro,Z").unwrap(),
+            "/srv/my-repo:/app/storage:ro,Z"
+        );
+        assert!(validate_bind_mount("relative/path:/workspace").is_err());
+        assert!(validate_bind_mount("/srv/../etc:/workspace").is_err());
+        assert!(validate_bind_mount("/srv/repo:/").is_err());
+        assert!(validate_bind_mount("/srv/repo:/workspace:privileged").is_err());
+
+        assert_eq!(validate_workdir("/workspace").unwrap(), "/workspace");
+        assert!(validate_workdir("workspace").is_err());
+        assert!(validate_workdir("/workspace/../etc").is_err());
+
+        assert_eq!(
+            validate_image_ref("node:22-bookworm").unwrap(),
+            "node:22-bookworm"
+        );
+        assert!(validate_image_ref("-bad-flag").is_err());
+        assert!(validate_image_ref("node:22; rm -rf /").is_err());
+
+        let sb = SandboxRegistryConfig {
+            id: 7,
+            image: Some("node:22-bookworm".to_string()),
+            command: vec!["sleep".to_string(), "infinity".to_string()],
+            allowed_ips: vec!["1.1.1.1:443".to_string()],
+            allowed_domains: vec!["registry.npmjs.org".to_string()],
+            ports: std::collections::HashMap::from([(
+                "3000".to_string(),
+                "dev.local".to_string(),
+            )]),
+            mounts: vec!["/srv/my-repo:/workspace:rw".to_string()],
+            workdir: Some("/workspace".to_string()),
+            vpn: None,
+            limits: None,
+            health_check: None,
+            ingress: None,
+            replicas: None,
+            replica_sandboxes: None,
+        };
+        let encoded = sb.to_json();
+        let decoded = SandboxRegistryConfig::from_json(&encoded).unwrap();
+        assert_eq!(decoded, sb);
+
+        let entry = InstanceEntry {
+            name: "my-dev".to_string(),
+            package: "image:node:22-bookworm".to_string(),
+            version: "custom".to_string(),
+            enabled: true,
+            events: InstanceEvents {
+                created: "2026-12-05T18:00:00Z".to_string(),
+                updated: "2026-12-05T18:00:00Z".to_string(),
+                started: None,
+                stopped: None,
+            },
+            sandbox: Some(sb),
+            restart_count: None,
+            last_restart_secs: None,
+            restart_policy: None,
+            consecutive_failures: None,
+            backoff_until: None,
+            health_status: None,
+            replica_health: None,
+            last_exit_code: None,
+            crash_diagnosis: None,
+        };
+        assert_eq!(entry.resolved_image(), "node:22-bookworm");
     }
 }

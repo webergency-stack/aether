@@ -137,11 +137,7 @@ pub async fn handle_start(
     let (image, command) = {
         let registry = system::load_instance_registry();
         if let Some(entry) = registry.get(&id) {
-            let img = format!(
-                "aether-{}:{}",
-                system::sanitize_image_name(&entry.package),
-                entry.version
-            );
+            let img = entry.resolved_image();
             let cmd = entry
                 .sandbox
                 .as_ref()
@@ -860,6 +856,14 @@ pub struct CreateInstancePayload {
     pub version: Option<String>,
     pub start: Option<bool>,
     pub tenant_id: Option<String>,
+    pub image: Option<String>,
+    pub command: Vec<String>,
+    pub mounts: Vec<String>,
+    pub workdir: Option<String>,
+    pub ports: std::collections::HashMap<String, String>,
+    pub allowed_domains: Vec<String>,
+    pub allowed_ips: Vec<String>,
+    pub limits: Option<system::PodLimits>,
 }
 
 impl FromJson for CreateInstancePayload {
@@ -876,6 +880,17 @@ impl FromJson for CreateInstancePayload {
             version: val.get_as_opt("version")?,
             start: val.get_as_opt("start")?,
             tenant_id,
+            image: val.get_as_opt("image")?,
+            command: val.get_as_or("command", Vec::new()),
+            mounts: val.get_as_or("mounts", val.get_as_or("volumes", Vec::new())),
+            workdir: val.get_as_opt("workdir")?,
+            ports: system::manifest::extract_ports_map(val),
+            allowed_domains: val.get_as_or(
+                "allowedDomains",
+                val.get_as_or("allowed_domains", Vec::new()),
+            ),
+            allowed_ips: val.get_as_or("allowedIPs", val.get_as_or("allowed_ips", Vec::new())),
+            limits: val.get_as_opt("limits")?,
         })
     }
 }
@@ -906,13 +921,20 @@ pub async fn handle_create_instance(
     caller: Caller,
     Json(payload): Json<CreateInstancePayload>,
 ) -> Response {
-    if payload.package.is_empty() || payload.id.is_empty() {
+    let custom_image = payload
+        .image
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    if (payload.package.is_empty() && custom_image.is_none()) || payload.id.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
             Json(CreateInstanceResponse {
                 success: false,
                 id: None,
-                error: Some("Package name and instance ID cannot be empty".to_string()),
+                error: Some("Either 'package' or 'image', plus instance 'id', must be provided".to_string()),
             }),
         )
             .into_response();
@@ -955,9 +977,31 @@ pub async fn handle_create_instance(
     let pkg_for_task = package.clone();
     let id_for_task = instance_id.clone();
     let ver_for_task = version.clone();
+    let image_for_task = custom_image.clone();
+    let cmd_for_task = payload.command.clone();
+    let mounts_for_task = payload.mounts.clone();
+    let workdir_for_task = payload.workdir.clone();
+    let ports_for_task = payload.ports.clone();
+    let domains_for_task = payload.allowed_domains.clone();
+    let ips_for_task = payload.allowed_ips.clone();
+    let limits_for_task = payload.limits.clone();
     let res = spawn_blocking(move || -> Result<String, String> {
-        let created_id =
-            system::create_instance(&pkg_for_task, &id_for_task, ver_for_task.as_deref(), start)?;
+        let created_id = if let Some(img) = image_for_task {
+            system::create_custom_instance(system::CustomInstanceSpec {
+                name: id_for_task,
+                image: img,
+                command: cmd_for_task,
+                mounts: mounts_for_task,
+                workdir: workdir_for_task,
+                ports: ports_for_task,
+                allowed_domains: domains_for_task,
+                allowed_ips: ips_for_task,
+                limits: limits_for_task,
+                start,
+            })?
+        } else {
+            system::create_instance(&pkg_for_task, &id_for_task, ver_for_task.as_deref(), start)?
+        };
         system::set_instance_tenant(&created_id, &tenant_for_task);
         Ok(created_id)
     })
@@ -1850,11 +1894,7 @@ pub async fn handle_restart_instance(
         }
     };
 
-    let image = format!(
-        "aether-{}:{}",
-        system::sanitize_image_name(&entry.package),
-        entry.version
-    );
+    let image = entry.resolved_image();
     let command = entry
         .sandbox
         .as_ref()
@@ -2435,13 +2475,7 @@ pub async fn handle_scale_instance(
         hash,
     });
 
-    let package_name = entry.package.clone();
-    let package_version = entry.version.clone();
-    let image = format!(
-        "aether-{}:{}",
-        system::sanitize_image_name(&package_name),
-        package_version
-    );
+    let image = entry.resolved_image();
 
     let id_for_cfg = id.clone();
     let mode_for_cfg = mode.clone();

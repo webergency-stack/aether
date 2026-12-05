@@ -16,6 +16,7 @@ pub fn get_podman_args(
     env_file: Option<&Path>,
     extra_env: Option<&[(&str, String)]>,
     container_name_override: Option<&str>,
+    workdir: Option<&str>,
 ) -> Vec<String> {
     let container_name = container_name_override
         .map(|s| s.to_string())
@@ -74,6 +75,13 @@ pub fn get_podman_args(
     for vol in volumes {
         args.push("-v".to_string());
         args.push(vol.to_string());
+    }
+
+    if let Some(wd) = workdir
+        && !wd.trim().is_empty()
+    {
+        args.push("-w".to_string());
+        args.push(wd.trim().to_string());
     }
 
     args.push(image.to_string());

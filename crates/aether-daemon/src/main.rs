@@ -114,7 +114,7 @@ pub fn acquire_daemon_pid_lock(
 pub fn load_daemon_tls_acceptor(
     config: &system::AetherConfig,
 ) -> Result<Option<crate::web::TlsAcceptor>, String> {
-    use webergency_stack_core::security::crypto::x509::{X509Certificate, parse_pkcs8_ed25519_pem};
+    use webergency_stack_core::security::crypto::x509::{X509Certificate, parse_pkcs8_p384_pem};
 
     let cert_path = std::env::var("AETHER_TLS_CERT")
         .ok()
@@ -154,9 +154,9 @@ pub fn load_daemon_tls_acceptor(
         ));
     }
     let cert_chain_der: Vec<Vec<u8>> = certs.into_iter().map(|c| c.raw_der).collect();
-    let keypair = parse_pkcs8_ed25519_pem(&key_pem).map_err(|e| {
+    let keypair = parse_pkcs8_p384_pem(&key_pem).map_err(|e| {
         format!(
-            "Failed to parse PKCS#8 Ed25519 private key {:?}: {}",
+            "Failed to parse PKCS#8 P-384 private key {:?}: {}",
             key_path, e
         )
     })?;
@@ -1834,9 +1834,9 @@ mod tests {
     fn test_control_plane_client_https_session_csrf_bearer_crud_and_sse_against_daemon() {
         use webergency_stack_core::net::http::ControlPlaneClient;
         use webergency_stack_core::net::tls::TlsClientConfig;
-        use webergency_stack_core::security::crypto::ed25519::Keypair as Ed25519Keypair;
+        use webergency_stack_core::security::crypto::p384::P384Keypair;
         use webergency_stack_core::security::crypto::x509::{
-            RootCertStore, generate_ca_signed_ed25519_cert, keypair_to_pkcs8_pem,
+            RootCertStore, generate_ca_signed_p384_cert, p384_keypair_to_pkcs8_pem,
         };
 
         let cert_dir = std::env::temp_dir().join(format!(
@@ -1846,8 +1846,8 @@ mod tests {
         ));
         std::fs::create_dir_all(&cert_dir).unwrap();
 
-        let kp = Ed25519Keypair::from_seed(&[0x77u8; 32]);
-        let (_cert_der, cert_pem) = generate_ca_signed_ed25519_cert(
+        let kp = P384Keypair::from_secret_bytes(&[0x77u8; 48]).unwrap();
+        let (_cert_der, cert_pem) = generate_ca_signed_p384_cert(
             "localhost",
             &["localhost", "127.0.0.1"],
             true,
@@ -1855,7 +1855,7 @@ mod tests {
             &kp,
             &kp,
         );
-        let key_pem = keypair_to_pkcs8_pem(&kp);
+        let key_pem = p384_keypair_to_pkcs8_pem(&kp);
 
         let cert_path = cert_dir.join("daemon.crt");
         let key_path = cert_dir.join("daemon.key");

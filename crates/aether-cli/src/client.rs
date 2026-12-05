@@ -576,6 +576,39 @@ impl DaemonClient {
             .to_string())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_custom_instance(
+        &self,
+        id: &str,
+        image: &str,
+        command: &[String],
+        mounts: &[String],
+        workdir: Option<&str>,
+        ports: &std::collections::HashMap<String, String>,
+        allowed_domains: &[String],
+        allowed_ips: &[String],
+        start: bool,
+    ) -> Result<String, String> {
+        let payload = json!({
+            "id": id,
+            "image": image,
+            "command": command,
+            "mounts": mounts,
+            "workdir": workdir,
+            "ports": ports,
+            "allowedDomains": allowed_domains,
+            "allowedIPs": allowed_ips,
+            "start": start
+        });
+        let res: ConfigValue = self.post_json("/api/instance/create", &payload)?;
+        check_success_json(&res, "Unknown daemon error")?;
+        Ok(res
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string())
+    }
+
     pub fn resolve_instance_id(&self, name_or_id: &str) -> Result<String, String> {
         let instances = self.list_instances()?;
         if let Some(inst) = instances.iter().find(|i| i.id == name_or_id) {
@@ -1113,9 +1146,9 @@ mod tests {
     };
     use webergency_stack_core::net::tls::{TlsAcceptor, TlsServerConfig};
     use webergency_stack_core::rt::sync::{CancellationToken, mpsc};
-    use webergency_stack_core::security::crypto::ed25519::Keypair as Ed25519Keypair;
+    use webergency_stack_core::security::crypto::p384::P384Keypair;
     use webergency_stack_core::security::crypto::x509::{
-        RootCertStore, generate_ca_signed_ed25519_cert,
+        RootCertStore, generate_ca_signed_p384_cert,
     };
 
     #[test]
@@ -1470,8 +1503,8 @@ mod tests {
 
     #[test]
     fn daemon_client_session_sign_in_csrf_and_self_signed_tls() {
-        let kp = Ed25519Keypair::from_seed(&[0x61u8; 32]);
-        let (cert_der, cert_pem) = generate_ca_signed_ed25519_cert(
+        let kp = P384Keypair::from_secret_bytes(&[0x61u8; 48]).unwrap();
+        let (cert_der, cert_pem) = generate_ca_signed_p384_cert(
             "localhost",
             &["localhost", "127.0.0.1"],
             true,

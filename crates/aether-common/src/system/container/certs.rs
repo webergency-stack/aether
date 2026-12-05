@@ -328,6 +328,12 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
     let existing_replica_sandboxes = existing_sandbox
         .as_ref()
         .and_then(|s| s.replica_sandboxes.clone());
+    let existing_image = existing_sandbox.as_ref().and_then(|s| s.image.clone());
+    let existing_mounts = existing_sandbox
+        .as_ref()
+        .map(|s| s.mounts.clone())
+        .unwrap_or_default();
+    let existing_workdir = existing_sandbox.as_ref().and_then(|s| s.workdir.clone());
 
     if let Some(entry) = registry.get_mut(instance_id) {
         if resolved_restart_policy.is_some() {
@@ -338,10 +344,13 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
 
         entry.sandbox = Some(SandboxRegistryConfig {
             id: sandbox_id,
+            image: existing_image,
             command,
             allowed_ips,
             allowed_domains,
             ports: resolved_ports,
+            mounts: existing_mounts,
+            workdir: existing_workdir,
             vpn,
             limits: resolved_limits,
             health_check: resolved_health_check,

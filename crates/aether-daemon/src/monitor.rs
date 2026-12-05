@@ -125,11 +125,7 @@ pub async fn handle_fast_crash_event(inst_id: &str, state: &Arc<RwLock<DaemonSta
         std::cmp::min(1u64 << consecutive.saturating_sub(1), 60)
     };
 
-    let image = format!(
-        "aether-{}:{}",
-        system::sanitize_image_name(&entry.package),
-        entry.version
-    );
+    let image = entry.resolved_image();
     let cmd_parts: Vec<String> = entry
         .sandbox
         .as_ref()
@@ -870,11 +866,7 @@ pub fn start_background_monitor(
 
                             missed_ticks.remove(inst_id);
 
-                            let image = format!(
-                                "aether-{}:{}",
-                                system::sanitize_image_name(&entry.package),
-                                entry.version
-                            );
+                            let image = entry.resolved_image();
                             let cmd_parts: Vec<String> = entry
                                 .sandbox
                                 .as_ref()
