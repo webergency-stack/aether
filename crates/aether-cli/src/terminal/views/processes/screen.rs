@@ -66,12 +66,12 @@ pub fn build_left_pane(
             let is_selected = proc_index == mgr.selected_index;
 
             let prefix = if is_selected { "·" } else { " " };
-            let col_pid = format!("{}{}", prefix, proc.pid.to_string().pad_start(5));
+            let col_pid = format!("{}{}", prefix, proc.pid.to_string().pad_start(7));
             let col_ppid = proc.ppid.to_string();
             let col_cpu = format!("{:.1}%", proc.cpu);
             let col_mem = format!("{:.1}%", proc.mem);
             let col_rss = mgr.format_rss(proc.rss);
-            let col_state = proc.state.chars().take(5).collect::<String>();
+            let col_state = proc.state.chars().take(6).collect::<String>();
             let col_uptime = proc
                 .started_at
                 .as_deref()
