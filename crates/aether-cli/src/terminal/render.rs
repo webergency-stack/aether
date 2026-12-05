@@ -14,8 +14,8 @@ use webergency_stack_core::cli::tui::{
 
 fn build_top_tabs(active_mode: ViewMode) -> Vec<TuiTab<ClickAction>> {
     let tabs = [
-        (ViewMode::Processes, "Host", "\x1b[1;96m"),
         (ViewMode::Instances, "Instances", "\x1b[1;92m"),
+        (ViewMode::Processes, "Host", "\x1b[1;96m"),
         (ViewMode::Services, "Services", "\x1b[1;93m"),
         (ViewMode::OS, "OS", "\x1b[1;95m"),
         (ViewMode::Settings, "Settings", "\x1b[1;94m"),

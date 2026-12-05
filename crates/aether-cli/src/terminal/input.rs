@@ -1173,12 +1173,12 @@ impl TerminalManager {
             }
             KeyCode::Tab => {
                 self.view_mode = match (self.view_mode) {
-                    ViewMode::Processes => ViewMode::Instances,
-                    ViewMode::Instances => ViewMode::Services,
+                    ViewMode::Instances => ViewMode::Processes,
+                    ViewMode::Processes => ViewMode::Services,
                     ViewMode::Services => ViewMode::OS,
                     ViewMode::OS => ViewMode::Settings,
                     ViewMode::Settings => ViewMode::Certificates,
-                    ViewMode::Certificates => ViewMode::Processes,
+                    ViewMode::Certificates => ViewMode::Instances,
                     ViewMode::LogInspect => ViewMode::LogInspect,
                 };
                 self.right_pane_scroll = 0;
@@ -1186,9 +1186,9 @@ impl TerminalManager {
             }
             KeyCode::BackTab => {
                 self.view_mode = match (self.view_mode) {
-                    ViewMode::Processes => ViewMode::Certificates,
-                    ViewMode::Instances => ViewMode::Processes,
-                    ViewMode::Services => ViewMode::Instances,
+                    ViewMode::Instances => ViewMode::Certificates,
+                    ViewMode::Processes => ViewMode::Instances,
+                    ViewMode::Services => ViewMode::Processes,
                     ViewMode::OS => ViewMode::Services,
                     ViewMode::Settings => ViewMode::OS,
                     ViewMode::Certificates => ViewMode::Settings,

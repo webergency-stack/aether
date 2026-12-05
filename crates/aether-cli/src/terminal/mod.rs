@@ -310,7 +310,7 @@ impl TerminalManager {
             sort_desc: true,
             filter_query: String::new(),
             is_filter_mode: false,
-            view_mode: ViewMode::Processes,
+            view_mode: ViewMode::Instances,
             instances: Vec::new(),
             selected_instance_index: 0,
             scroll_instance_offset: 0,
@@ -1719,6 +1719,8 @@ mod tests {
     #[test]
     fn test_unified_confirm_dialog_and_toast_footer() {
         let mut manager = TerminalManager::new();
+        assert_eq!(manager.view_mode, ViewMode::Instances);
+        manager.view_mode = ViewMode::Processes;
         manager.terminal_width = 120;
         manager.terminal_height = 30;
 
@@ -1756,6 +1758,8 @@ mod tests {
         use webergency_stack_core::cli::tui::{MouseButton, MouseEvent, MouseEventKind};
 
         let mut manager = TerminalManager::new();
+        assert_eq!(manager.view_mode, ViewMode::Instances);
+        manager.view_mode = ViewMode::Processes;
         manager.terminal_width = 120;
         manager.terminal_height = 30;
         manager.processes = vec![
