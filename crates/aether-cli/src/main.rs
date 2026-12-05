@@ -635,6 +635,74 @@ fn build_cli_app() -> CliApp {
         .with_example("aether exec my-api -- bash")
         .with_example("aether exec my-api -- npm test"),
     )
+    .with_command(
+        CommandSpec::new(
+            "up",
+            "Build (if needed) and start a dev container from ./aether.yml",
+        )
+        .with_category("Instance Management")
+        .with_flag(FlagSpec::value(
+            Some('f'),
+            "file",
+            "path",
+            "Path to aether.yml (default: ./aether.yml)",
+        ))
+        .with_flag(FlagSpec::boolean(
+            None,
+            "build",
+            "Force rebuild of Dockerfile image even if it already exists",
+        ))
+        .with_flag(FlagSpec::boolean(
+            None,
+            "recreate",
+            "Remove and recreate the instance from aether.yml if it already exists",
+        ))
+        .with_flag(FlagSpec::boolean(
+            None,
+            "no-start",
+            "Create instance without starting it immediately",
+        ))
+        .with_example("aether up")
+        .with_example("aether up --build --recreate"),
+    )
+    .with_command(
+        CommandSpec::new(
+            "down",
+            "Stop the dev container defined in ./aether.yml (or by name/ID)",
+        )
+        .with_category("Instance Management")
+        .with_arg(ArgSpec::optional(
+            "id_or_name",
+            "Optional instance ID or name (defaults to name in ./aether.yml)",
+        ))
+        .with_flag(FlagSpec::value(
+            Some('f'),
+            "file",
+            "path",
+            "Path to aether.yml (default: ./aether.yml)",
+        ))
+        .with_example("aether down"),
+    )
+    .with_command(
+        CommandSpec::new(
+            "shell",
+            "Open an interactive shell inside the container from ./aether.yml (or by name/ID)",
+        )
+        .with_aliases(["sh"])
+        .with_category("Instance Management")
+        .with_arg(ArgSpec::optional(
+            "id_or_name",
+            "Optional instance ID or name (defaults to name in ./aether.yml)",
+        ))
+        .with_flag(FlagSpec::value(
+            Some('f'),
+            "file",
+            "path",
+            "Path to aether.yml (default: ./aether.yml)",
+        ))
+        .with_example("aether shell")
+        .with_example("aether shell -- npm test"),
+    )
     .with_standard_admin_commands()
 }
 
@@ -664,6 +732,304 @@ fn handle_subcommands(args: &[String]) -> bool {
     let out_fmt = top_parsed.output_format();
 
     match args[1].as_str() {
+        "up" => {
+            if args.iter().any(|a| a == "-h" || a == "--help") {
+                print_subcommand_help("up");
+                std::process::exit(0);
+            }
+            let mut manifest_path = "aether.yml".to_string();
+            let mut force_build = false;
+            let mut recreate = false;
+            let mut start = true;
+            let mut custom_token: Option<String> = None;
+
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "-f" | "--file" if i + 1 < args.len() => {
+                        manifest_path = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--build" => {
+                        force_build = true;
+                        i += 1;
+                    }
+                    "--recreate" => {
+                        recreate = true;
+                        i += 1;
+                    }
+                    "--no-start" => {
+                        start = false;
+                        i += 1;
+                    }
+                    "-t" | "--token" if i + 1 < args.len() => {
+                        custom_token = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("Unknown argument for 'aether up': {}", other);
+                        std::process::exit(1);
+                    }
+                }
+            }
+
+            let spec = match load_local_dev_manifest(std::path::Path::new(&manifest_path)) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("{}", e);
+                    std::process::exit(1);
+                }
+            };
+
+            let tool = aether_common::system::load_daemon_config().runtime;
+            let tool = if tool.trim().is_empty() {
+                "podman".to_string()
+            } else {
+                tool
+            };
+
+            if let Some(ref df_path) = spec.dockerfile {
+                let image_exists = std::process::Command::new(&tool)
+                    .args(["image", "inspect", &spec.image])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+
+                if force_build || !image_exists {
+                    let ctx = spec
+                        .context
+                        .as_deref()
+                        .unwrap_or(".");
+                    println!(
+                        "Building image '{}' from '{}' (context: {})...",
+                        spec.image, df_path, ctx
+                    );
+                    let status = std::process::Command::new(&tool)
+                        .args(["build", "-t", &spec.image, "-f", df_path, ctx])
+                        .status();
+                    match status {
+                        Ok(s) if s.success() => {}
+                        Ok(s) => {
+                            eprintln!(
+                                "Image build failed with exit code {}",
+                                s.code().unwrap_or(1)
+                            );
+                            std::process::exit(1);
+                        }
+                        Err(e) => {
+                            eprintln!("Failed to run '{} build': {}", tool, e);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+            }
+
+            let client = client::DaemonClient::with_token(custom_token);
+            if let Ok(existing_id) = client.resolve_instance_id(&spec.name) {
+                if recreate {
+                    println!("Recreating existing instance '{}' ({})...", spec.name, existing_id);
+                    let _ = client.stop_instance_by_id(&existing_id);
+                    if let Err(e) = client.remove_instance(&existing_id) {
+                        eprintln!("Failed to remove existing instance: {}", e);
+                        std::process::exit(1);
+                    }
+                } else {
+                    let mut allow_entries = spec.allowed_domains.clone();
+                    allow_entries.extend(spec.allowed_ips.iter().cloned());
+                    if !allow_entries.is_empty()
+                        && let Err(e) = client.update_instance_allowlist(
+                            &existing_id,
+                            Some(allow_entries),
+                            None,
+                        )
+                    {
+                        eprintln!("Warning: could not sync allowlist: {}", e);
+                    }
+                    if start {
+                        if let Err(e) = client.restart_instance(&existing_id, None)
+                            && let Err(e2) = client.start_instance_by_id(&existing_id)
+                        {
+                            eprintln!("Failed to start instance '{}': {} / {}", spec.name, e, e2);
+                            std::process::exit(1);
+                        }
+                        println!(
+                            "Instance '{}' ({}) is up. Attach with: aether shell",
+                            spec.name, existing_id
+                        );
+                    } else {
+                        println!("Instance '{}' ({}) already exists.", spec.name, existing_id);
+                    }
+                    std::process::exit(0);
+                }
+            }
+
+            match client.create_custom_instance(
+                &spec.name,
+                &spec.image,
+                &spec.command,
+                &spec.mounts,
+                spec.workdir.as_deref(),
+                &spec.ports,
+                &spec.allowed_domains,
+                &spec.allowed_ips,
+                start,
+            ) {
+                Ok(created_id) => {
+                    println!(
+                        "Instance '{}' is up (id: {}, image: {}).",
+                        spec.name, created_id, spec.image
+                    );
+                    if start {
+                        println!("Attach with: aether shell");
+                    }
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("Failed to start '{}': {}", spec.name, e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "down" => {
+            if args.iter().any(|a| a == "-h" || a == "--help") {
+                print_subcommand_help("down");
+                std::process::exit(0);
+            }
+            let mut manifest_path = "aether.yml".to_string();
+            let mut target_opt: Option<String> = None;
+            let mut custom_token: Option<String> = None;
+
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "-f" | "--file" if i + 1 < args.len() => {
+                        manifest_path = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "-t" | "--token" if i + 1 < args.len() => {
+                        custom_token = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    other if !other.starts_with('-') && target_opt.is_none() => {
+                        target_opt = Some(other.to_string());
+                        i += 1;
+                    }
+                    other => {
+                        eprintln!("Unknown argument for 'aether down': {}", other);
+                        std::process::exit(1);
+                    }
+                }
+            }
+
+            let target = match target_opt {
+                Some(t) => t,
+                None => match load_local_dev_manifest(std::path::Path::new(&manifest_path)) {
+                    Ok(s) => s.name,
+                    Err(e) => {
+                        eprintln!("{}", e);
+                        std::process::exit(1);
+                    }
+                },
+            };
+
+            let client = client::DaemonClient::with_token(custom_token);
+            let id = match client.resolve_instance_id(&target) {
+                Ok(id) => id,
+                Err(e) => {
+                    eprintln!("Could not find instance '{}': {}", target, e);
+                    std::process::exit(1);
+                }
+            };
+            match client.stop_instance_by_id(&id) {
+                Ok(()) => {
+                    println!("Instance '{}' ({}) stopped.", target, id);
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("Failed to stop '{}': {}", target, e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "shell" | "sh" => {
+            if args.iter().any(|a| a == "-h" || a == "--help") {
+                print_subcommand_help("shell");
+                std::process::exit(0);
+            }
+            let dashdash = args.iter().position(|a| a == "--");
+            let flag_slice = match dashdash {
+                Some(idx) => &args[2..idx],
+                None => &args[2..],
+            };
+            let exec_cmd: Vec<String> = match dashdash {
+                Some(idx) if idx + 1 < args.len() => args[idx + 1..].to_vec(),
+                _ => vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "command -v bash >/dev/null 2>&1 && exec bash || exec sh".to_string(),
+                ],
+            };
+
+            let mut manifest_path = "aether.yml".to_string();
+            let mut target_opt: Option<String> = None;
+            let mut custom_token: Option<String> = None;
+            let mut i = 0;
+            while i < flag_slice.len() {
+                match flag_slice[i].as_str() {
+                    "-f" | "--file" if i + 1 < flag_slice.len() => {
+                        manifest_path = flag_slice[i + 1].clone();
+                        i += 2;
+                    }
+                    "-t" | "--token" if i + 1 < flag_slice.len() => {
+                        custom_token = Some(flag_slice[i + 1].clone());
+                        i += 2;
+                    }
+                    other if !other.starts_with('-') && target_opt.is_none() => {
+                        target_opt = Some(other.to_string());
+                        i += 1;
+                    }
+                    other => {
+                        eprintln!("Unknown argument for 'aether shell': {}", other);
+                        std::process::exit(1);
+                    }
+                }
+            }
+
+            let target = match target_opt {
+                Some(t) => t,
+                None => match load_local_dev_manifest(std::path::Path::new(&manifest_path)) {
+                    Ok(s) => s.name,
+                    Err(e) => {
+                        eprintln!("{}", e);
+                        std::process::exit(1);
+                    }
+                },
+            };
+
+            let client = client::DaemonClient::with_token(custom_token);
+            let instance_id = client
+                .resolve_instance_id(&target)
+                .unwrap_or_else(|_| target.clone());
+            let container_name = format!("aether-{}", instance_id);
+            let tool = aether_common::system::load_daemon_config().runtime;
+            let tool = if tool.trim().is_empty() {
+                "podman".to_string()
+            } else {
+                tool
+            };
+
+            let mut cmd = std::process::Command::new(&tool);
+            cmd.arg("exec").arg("-it").arg(&container_name).args(&exec_cmd);
+            match cmd.status() {
+                Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+                Err(e) => {
+                    eprintln!("Failed to open shell in '{}': {}", container_name, e);
+                    std::process::exit(1);
+                }
+            }
+        }
         "dev" | "create-custom" => {
             if args.iter().any(|a| a == "-h" || a == "--help") {
                 print_subcommand_help("dev");
@@ -3061,6 +3427,195 @@ fn run_aether_uninstall_cli(args: &[String]) -> ! {
     std::process::exit(0);
 }
 
+#[derive(Debug, Clone)]
+struct LocalDevManifest {
+    name: String,
+    image: String,
+    dockerfile: Option<String>,
+    context: Option<String>,
+    mounts: Vec<String>,
+    workdir: Option<String>,
+    command: Vec<String>,
+    ports: std::collections::HashMap<String, String>,
+    allowed_domains: Vec<String>,
+    allowed_ips: Vec<String>,
+}
+
+fn expand_relative_mount(spec: &str, base_dir: &std::path::Path) -> Result<String, String> {
+    let trimmed = spec.trim();
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() < 2 || parts.len() > 3 {
+        return aether_common::system::validate_bind_mount(trimmed);
+    }
+    let host_raw = parts[0];
+    let resolved_host = if host_raw.starts_with('/') {
+        std::path::PathBuf::from(host_raw)
+    } else if host_raw == "." {
+        base_dir.to_path_buf()
+    } else {
+        base_dir.join(host_raw)
+    };
+    let canonical_host = resolved_host.canonicalize().unwrap_or(resolved_host);
+    let rebuilt = if parts.len() == 3 {
+        format!(
+            "{}:{}:{}",
+            canonical_host.to_string_lossy(),
+            parts[1],
+            parts[2]
+        )
+    } else {
+        format!("{}:{}", canonical_host.to_string_lossy(), parts[1])
+    };
+    aether_common::system::validate_bind_mount(&rebuilt)
+}
+
+fn load_local_dev_manifest(path: &std::path::Path) -> Result<LocalDevManifest, String> {
+    let abs_path = path
+        .canonicalize()
+        .map_err(|e| format!("Could not read '{}': {}", path.display(), e))?;
+    let base_dir = abs_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .to_path_buf();
+
+    let raw = std::fs::read_to_string(&abs_path)
+        .map_err(|e| format!("Failed to read '{}': {}", abs_path.display(), e))?;
+    let root: webergency_stack_core::codec::ConfigValue =
+        aether_common::system::yaml::from_yaml_str(&raw)
+            .map_err(|e| format!("Failed to parse YAML '{}': {}", abs_path.display(), e))?;
+    let section = root.get("container").cloned().unwrap_or_else(|| root.clone());
+
+    let default_name = base_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("dev-pod")
+        .to_string();
+    let name = root
+        .get("name")
+        .or_else(|| section.get("name"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_name);
+
+    let dockerfile = section
+        .get("dockerfile")
+        .or_else(|| root.get("dockerfile"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let p = std::path::Path::new(s);
+            if p.is_absolute() {
+                p.to_string_lossy().to_string()
+            } else {
+                base_dir.join(p).to_string_lossy().to_string()
+            }
+        });
+
+    let context = section
+        .get("context")
+        .or_else(|| root.get("context"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let p = std::path::Path::new(s);
+            if p.is_absolute() {
+                p.to_string_lossy().to_string()
+            } else {
+                base_dir.join(p).to_string_lossy().to_string()
+            }
+        })
+        .or_else(|| {
+            dockerfile.as_deref().map(|df| {
+                std::path::Path::new(df)
+                    .parent()
+                    .unwrap_or(&base_dir)
+                    .to_string_lossy()
+                    .to_string()
+            })
+        });
+
+    let mut image = section
+        .get("image")
+        .or_else(|| root.get("image"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+
+    if image.is_empty() {
+        if dockerfile.is_some() {
+            image = format!(
+                "aether-dev-{}:latest",
+                aether_common::system::sanitize_image_name(&name)
+            );
+        } else {
+            return Err(format!(
+                "'{}' must specify either 'image' or 'dockerfile'",
+                abs_path.display()
+            ));
+        }
+    }
+
+    let mut mounts = Vec::new();
+    if let Some(arr) = section
+        .get("mounts")
+        .or_else(|| section.get("volumes"))
+        .and_then(|v| v.as_array())
+    {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                mounts.push(expand_relative_mount(s, &base_dir)?);
+            }
+        }
+    } else if let Some(single) = section.get("mount").and_then(|v| v.as_str()) {
+        mounts.push(expand_relative_mount(single, &base_dir)?);
+    }
+
+    let workdir = section
+        .get("workdir")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let command: Vec<String> = if let Some(arr) = section.get("command").and_then(|v| v.as_array()) {
+        arr.iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect()
+    } else if let Some(cmd_str) = section.get("command").and_then(|v| v.as_str()) {
+        cmd_str.split_whitespace().map(|s| s.to_string()).collect()
+    } else {
+        Vec::new()
+    };
+
+    let ports = aether_common::system::manifest::extract_ports_map(&section);
+    let allowed_domains = aether_common::system::manifest::extract_domains_list(&section);
+    let allowed_ips: Vec<String> = section
+        .get("allowedIPs")
+        .or_else(|| section.get("allowed_ips"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(LocalDevManifest {
+        name,
+        image,
+        dockerfile,
+        context,
+        mounts,
+        workdir,
+        command,
+        ports,
+        allowed_domains,
+        allowed_ips,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3082,5 +3637,56 @@ mod tests {
 
         let reps_help = app.render_subcommand_help("reps").expect("alias reps help");
         assert!(reps_help.contains("replicas"));
+
+        let up_help = app.render_subcommand_help("up").expect("up help");
+        assert!(up_help.contains("--build"));
+    }
+
+    #[test]
+    fn test_load_local_dev_manifest_expands_relative_mounts_and_dockerfile() {
+        let tmp = std::env::temp_dir().join(format!("aether_up_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let yml_path = tmp.join("aether.yml");
+        std::fs::write(
+            &yml_path,
+            r#"name: api-employer
+dockerfile: ./Dockerfile.dev
+mounts:
+  - .:/workspace:rw
+workdir: /workspace
+command: ["node", "dist/src/main.js"]
+ports:
+  "6086": api-employer.sandbox.ramp.global
+allowedDomains:
+  - demo.ramp.global:32770
+  - api.app.ramp.global
+allowedIPs:
+  - 1.1.1.1:443
+"#,
+        )
+        .unwrap();
+
+        let spec = load_local_dev_manifest(&yml_path).unwrap();
+        let canonical_tmp = tmp.canonicalize().unwrap();
+        assert_eq!(spec.name, "api-employer");
+        assert_eq!(spec.image, "aether-dev-api-employer:latest");
+        assert_eq!(
+            spec.mounts,
+            vec![format!("{}:/workspace:rw", canonical_tmp.to_string_lossy())]
+        );
+        assert_eq!(spec.workdir.as_deref(), Some("/workspace"));
+        assert_eq!(spec.command, vec!["node", "dist/src/main.js"]);
+        assert_eq!(
+            spec.ports.get("6086").map(|s| s.as_str()),
+            Some("api-employer.sandbox.ramp.global")
+        );
+        assert_eq!(
+            spec.allowed_domains,
+            vec!["demo.ramp.global:32770", "api.app.ramp.global"]
+        );
+        assert_eq!(spec.allowed_ips, vec!["1.1.1.1:443"]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
