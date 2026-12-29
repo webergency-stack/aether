@@ -70,6 +70,27 @@ pub fn parse_worker_id_from_environ(raw: &[u8]) -> Option<usize> {
     worker_id
 }
 
+/// Parses `VmRSS: <N> kB` from Linux `/proc/<pid>/status` content.
+pub fn parse_vm_rss_kb_from_status(status: &str) -> Option<u64> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            return rest.split_whitespace().next()?.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_children(pid: u32) -> Vec<u32> {
+    let path = format!("/proc/{}/task/{}/children", pid, pid);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    raw.split_whitespace()
+        .filter_map(|s| s.parse::<u32>().ok())
+        .collect()
+}
+
 #[cfg(target_os = "linux")]
 fn collect_process_mode_worker_pids(
     container_base: &str,
@@ -77,22 +98,39 @@ fn collect_process_mode_worker_pids(
     proc_slice: &[crate::system::metrics::ProcessInfo],
 ) -> std::collections::HashMap<usize, u32> {
     use std::collections::{HashMap, HashSet};
-    let mut seeds: Vec<u32> = root_pids.to_vec();
+    let mut stack: Vec<u32> = root_pids.to_vec();
     for p in proc_slice {
         if (p.command.contains(container_base) && p.command.contains("conmon"))
             || p.command.contains(&format!("--name {}", container_base))
             || p.command.contains(&format!("-n {}", container_base))
         {
-            seeds.push(p.pid);
+            stack.push(p.pid);
         }
     }
-    let descendants = crate::system::metrics::get_pod_pids_multiple(&seeds, proc_slice);
+
+    // Build quick fallback children map from proc_slice as well.
+    let mut slice_children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for p in proc_slice {
+        slice_children.entry(p.ppid).or_default().push(p.pid);
+    }
+
     let mut seen: HashSet<u32> = HashSet::new();
     let mut by_worker: HashMap<usize, u32> = HashMap::new();
-    for pid in descendants {
+    while let Some(pid) = stack.pop() {
         if !seen.insert(pid) {
             continue;
         }
+        // Walk real kernel child tree via `/proc/<pid>/task/<pid>/children` (works even when
+        // `proc_slice` comes from `find_instance_processes_fast()` which omits worker processes).
+        let proc_kids = read_proc_children(pid);
+        if proc_kids.is_empty() {
+            if let Some(kids) = slice_children.get(&pid) {
+                stack.extend(kids.iter().copied());
+            }
+        } else {
+            stack.extend(proc_kids);
+        }
+
         let Ok(cmdline) = std::fs::read(format!("/proc/{}/cmdline", pid)) else {
             continue;
         };
@@ -101,6 +139,7 @@ fn collect_process_mode_worker_pids(
         if cmd_str.starts_with("/bin/sh\0")
             || cmd_str.starts_with("sh\0")
             || cmd_str.contains("aether-supervisor")
+            || cmd_str.starts_with("/run/podman-init\0")
         {
             continue;
         }
@@ -112,6 +151,17 @@ fn collect_process_mode_worker_pids(
         }
     }
     by_worker
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_vm_rss_kb(pid: u32) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{}/status", pid)).ok()?;
+    parse_vm_rss_kb_from_status(&status)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_proc_vm_rss_kb(_pid: u32) -> Option<u64> {
+    None
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -569,7 +619,11 @@ pub async fn list_instances(processes: &[ProcessInfo]) -> Vec<InstanceInfo> {
                     rep_pid = Some(wpid);
                     let usage = get_pod_resource_usage(wpid, proc_slice);
                     rep_cpu = usage.0;
-                    rep_rss = usage.2;
+                    rep_rss = if usage.2 > 0 {
+                        usage.2
+                    } else {
+                        read_proc_vm_rss_kb(wpid).unwrap_or(0)
+                    };
                 } else if let Some(tp) = target_proc {
                     rep_running = true;
                     rep_pid = Some(tp.pid);
@@ -1756,5 +1810,10 @@ mod tests {
             None
         );
         assert_eq!(parse_worker_id_from_environ(b"PORT=3003\0"), None);
+        assert_eq!(
+            parse_vm_rss_kb_from_status("Name:\tnode\nVmSize:\t12345 kB\nVmRSS:\t   75968 kB\n"),
+            Some(75968)
+        );
+        assert_eq!(parse_vm_rss_kb_from_status("Name:\tnode\n"), None);
     }
 }
