@@ -46,6 +46,83 @@ impl ReplicaInfo {
     }
 }
 
+/// Parses `WORKER_ID=<index>` from NUL-delimited `/proc/<pid>/environ` bytes for `mode: "process"`.
+/// Returns `None` if `AETHER_REPLICA_MODE` is present with a non-`process` value or `WORKER_ID` is absent.
+pub fn parse_worker_id_from_environ(raw: &[u8]) -> Option<usize> {
+    let mut worker_id: Option<usize> = None;
+    let mut mode: Option<&str> = None;
+    for entry in raw.split(|&b| b == 0) {
+        let Ok(s) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        if let Some(v) = s.strip_prefix("WORKER_ID=") {
+            worker_id = v.trim().parse::<usize>().ok();
+        } else if let Some(v) = s.strip_prefix("AETHER_REPLICA_MODE=") {
+            mode = Some(v.trim());
+        }
+    }
+    if let Some(m) = mode
+        && m != "process"
+        && m != "shared"
+    {
+        return None;
+    }
+    worker_id
+}
+
+#[cfg(target_os = "linux")]
+fn collect_process_mode_worker_pids(
+    container_base: &str,
+    root_pids: &[u32],
+    proc_slice: &[crate::system::metrics::ProcessInfo],
+) -> std::collections::HashMap<usize, u32> {
+    use std::collections::{HashMap, HashSet};
+    let mut seeds: Vec<u32> = root_pids.to_vec();
+    for p in proc_slice {
+        if (p.command.contains(container_base) && p.command.contains("conmon"))
+            || p.command.contains(&format!("--name {}", container_base))
+            || p.command.contains(&format!("-n {}", container_base))
+        {
+            seeds.push(p.pid);
+        }
+    }
+    let descendants = crate::system::metrics::get_pod_pids_multiple(&seeds, proc_slice);
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut by_worker: HashMap<usize, u32> = HashMap::new();
+    for pid in descendants {
+        if !seen.insert(pid) {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(format!("/proc/{}/cmdline", pid)) else {
+            continue;
+        };
+        let cmd_str = String::from_utf8_lossy(&cmdline);
+        // Skip the POSIX shell supervisor and FIFO reader subshells; match the actual exec'd worker.
+        if cmd_str.starts_with("/bin/sh\0")
+            || cmd_str.starts_with("sh\0")
+            || cmd_str.contains("aether-supervisor")
+        {
+            continue;
+        }
+        let Ok(env_bytes) = std::fs::read(format!("/proc/{}/environ", pid)) else {
+            continue;
+        };
+        if let Some(wid) = parse_worker_id_from_environ(&env_bytes) {
+            by_worker.entry(wid).or_insert(pid);
+        }
+    }
+    by_worker
+}
+
+#[cfg(not(target_os = "linux"))]
+fn collect_process_mode_worker_pids(
+    _container_base: &str,
+    _root_pids: &[u32],
+    _proc_slice: &[crate::system::metrics::ProcessInfo],
+) -> std::collections::HashMap<usize, u32> {
+    std::collections::HashMap::new()
+}
+
 /// Filters to `ReplicaHealthStatus::Healthy` replicas when at least one replica is healthy,
 /// falling back to all running replica ports (`port > 0`) during initial startup before probes complete.
 pub fn select_ready_replica_ports(replicas: &[ReplicaInfo]) -> Vec<u16> {
@@ -414,6 +491,21 @@ pub async fn list_instances(processes: &[ProcessInfo]) -> Vec<InstanceInfo> {
                 })
                 .unwrap_or_default();
 
+            let process_worker_pids = if is_process && status == "RUNNING" {
+                let container_base = if matching_procs.iter().any(|p| {
+                    p.command.contains(&format!("aether-{}_next", id))
+                        || p.command.contains("--suffix next")
+                }) {
+                    format!("aether-{}_next", id)
+                } else {
+                    format!("aether-{}", id)
+                };
+                let roots: Vec<u32> = matching_procs.iter().map(|p| p.pid).collect();
+                collect_process_mode_worker_pids(&container_base, &roots, proc_slice)
+            } else {
+                std::collections::HashMap::new()
+            };
+
             let mut details = Vec::new();
             for (idx, ip, port) in endpoints {
                 let slot = if is_process {
@@ -472,7 +564,13 @@ pub async fn list_instances(processes: &[ProcessInfo]) -> Vec<InstanceInfo> {
                     found_cname.unwrap_or_else(|| format!("aether-{}_{}", id, idx))
                 };
 
-                if let Some(tp) = target_proc {
+                if is_process && let Some(&wpid) = process_worker_pids.get(&idx) {
+                    rep_running = true;
+                    rep_pid = Some(wpid);
+                    let usage = get_pod_resource_usage(wpid, proc_slice);
+                    rep_cpu = usage.0;
+                    rep_rss = usage.2;
+                } else if let Some(tp) = target_proc {
                     rep_running = true;
                     rep_pid = Some(tp.pid);
                     let usage = get_pod_resource_usage(tp.pid, proc_slice);
@@ -1564,6 +1662,8 @@ mod tests {
                         mode: "pod".to_string(),
                         port_step: 1,
                         hash: None,
+                        strategy: None,
+                        max_surge: None,
                     }),
                     replica_sandboxes: Some(vec![10, 11]),
                     static_config: None,
@@ -1639,5 +1739,22 @@ mod tests {
         assert!(owners.is_veth_active(&veth_rep1));
         assert!(owners.is_veth_active(&veth_live));
         assert!(!owners.is_veth_active("veth_h99_orphan"));
+    }
+
+    #[test]
+    fn test_parse_worker_id_from_environ() {
+        assert_eq!(
+            parse_worker_id_from_environ(b"PORT=3003\0WORKER_ID=1\0AETHER_REPLICA_MODE=process\0"),
+            Some(1)
+        );
+        assert_eq!(
+            parse_worker_id_from_environ(b"PORT=3003\0WORKER_ID=2\0"),
+            Some(2)
+        );
+        assert_eq!(
+            parse_worker_id_from_environ(b"PORT=3003\0WORKER_ID=1\0AETHER_REPLICA_MODE=pod\0"),
+            None
+        );
+        assert_eq!(parse_worker_id_from_environ(b"PORT=3003\0"), None);
     }
 }

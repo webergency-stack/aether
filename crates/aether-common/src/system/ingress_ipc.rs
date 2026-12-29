@@ -909,6 +909,8 @@ mod tests {
                         mode: mode.to_string(),
                         port_step: 1,
                         hash: None,
+                        strategy: None,
+                        max_surge: None,
                     }),
                     replica_sandboxes,
                     static_config: None,

@@ -362,11 +362,155 @@ fn default_port_step() -> u16 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplicaHashSpec {
+    ClientIp,
+    Header(String),
+    Cookie(String),
+}
+
+fn is_valid_http_token(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// Parses a sticky routing spec into `ReplicaHashSpec`.
+/// - `""`, `"none"`, `"round_robin"`, `"round-robin"`, `"rr"` -> `Ok(None)`
+/// - `"ip"`, `"client_ip"`, `"client-ip"`, `"ip_hash"`, `"ip-hash"` -> `Ok(Some(ClientIp))`
+/// - `"header:<NAME>"` -> `Ok(Some(Header(name_lowercase)))`
+/// - `"cookie:<NAME>"` -> `Ok(Some(Cookie(name)))`
+pub fn parse_replica_hash_spec(raw: &str) -> Result<Option<ReplicaHashSpec>, String> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "" | "none" | "round_robin" | "round-robin" | "rr" => return Ok(None),
+        "ip" | "client_ip" | "client-ip" | "ip_hash" | "ip-hash" => {
+            return Ok(Some(ReplicaHashSpec::ClientIp));
+        }
+        _ => {}
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("header:")
+        .or_else(|| trimmed.strip_prefix("HEADER:"))
+        .or_else(|| {
+            if lower.starts_with("header:") {
+                Some(&trimmed[7..])
+            } else {
+                None
+            }
+        })
+    {
+        let name = rest.trim();
+        if !is_valid_http_token(name) {
+            return Err(format!(
+                "Invalid sticky header name '{}': expected HTTP token (e.g. 'header:X-Tenant-Id')",
+                name
+            ));
+        }
+        return Ok(Some(ReplicaHashSpec::Header(name.to_ascii_lowercase())));
+    }
+    if let Some(rest) = if lower.starts_with("cookie:") {
+        Some(&trimmed[7..])
+    } else {
+        None
+    } {
+        let name = rest.trim();
+        if !is_valid_http_token(name) {
+            return Err(format!(
+                "Invalid sticky cookie name '{}': expected valid cookie token (e.g. 'cookie:session_id')",
+                name
+            ));
+        }
+        return Ok(Some(ReplicaHashSpec::Cookie(name.to_string())));
+    }
+    Err(format!(
+        "Invalid sticky hash spec '{}': expected 'none', 'ip', 'header:<NAME>', or 'cookie:<NAME>'",
+        trimmed
+    ))
+}
+
+/// Canonicalizes a sticky routing spec string for storage in `instances.json` / `config.json`.
+/// Preserves the caller's header name casing (matching in ingress is case-insensitive).
+pub fn normalize_replica_hash_spec(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    match parse_replica_hash_spec(trimmed)? {
+        None => Ok(None),
+        Some(ReplicaHashSpec::ClientIp) => Ok(Some("ip".to_string())),
+        Some(ReplicaHashSpec::Header(_)) => {
+            let name = trimmed[7..].trim();
+            Ok(Some(format!("header:{}", name)))
+        }
+        Some(ReplicaHashSpec::Cookie(c)) => Ok(Some(format!("cookie:{}", c))),
+    }
+}
+
+/// Validates that stepping exposed ports for `count` workers in `mode: "process"` does not
+/// overflow `u16` or collide across multiple exposed ports.
+pub fn validate_process_mode_ports(
+    ports: &HashMap<String, String>,
+    count: u32,
+    port_step: u16,
+) -> Result<(), String> {
+    if count <= 1 {
+        return Ok(());
+    }
+    let eff_step = if port_step == 0 { 1u32 } else { port_step as u32 };
+    let mut base_ports: Vec<u16> = ports
+        .keys()
+        .filter_map(|k| k.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .collect();
+    base_ports.sort_unstable();
+    base_ports.dedup();
+
+    let mut used: HashMap<u16, (u16, u32)> = HashMap::new();
+    for base in base_ports {
+        for idx in 0..count {
+            let candidate = base as u32 + idx * eff_step;
+            if candidate > 65535 {
+                return Err(format!(
+                    "Port overflow in process mode: base port {} with count {} and portStep {} exceeds 65535. Use '--mode pod' or lower portStep.",
+                    base, count, eff_step
+                ));
+            }
+            let p = candidate as u16;
+            if let Some((other_base, other_idx)) = used.insert(p, (base, idx)) {
+                return Err(format!(
+                    "Port collision in process mode: port {} is claimed by both base {} (worker #{}) and base {} (worker #{}). Use '--mode pod' (isolated network namespaces) or increase port spacing / portStep.",
+                    p, other_base, other_idx, base, idx
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplicasConfig {
     pub count: u32,
     pub mode: String,
     pub port_step: u16,
     pub hash: Option<String>,
+    pub strategy: Option<String>,
+    pub max_surge: Option<u32>,
 }
 
 impl ToJson for ReplicasConfig {
@@ -375,18 +519,25 @@ impl ToJson for ReplicasConfig {
             "count": self.count,
             "mode": self.mode,
             "portStep": self.port_step,
-            "hash": self.hash
+            "hash": self.hash,
+            "strategy": self.strategy,
+            "maxSurge": self.max_surge
         })
     }
 }
 
 impl FromJson for ReplicasConfig {
     fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
+        let max_surge = val
+            .get_as_opt::<u32>("maxSurge")?
+            .or(val.get_as_opt::<u32>("max_surge")?);
         Ok(Self {
             count: val.get_or_default("count"),
             mode: val.get_as_or("mode", default_replica_mode()),
             port_step: val.get_as_or("portStep", default_port_step()),
             hash: val.get_as_opt("hash")?,
+            strategy: val.get_as_opt("strategy")?,
+            max_surge,
         })
     }
 }
@@ -402,6 +553,8 @@ pub fn extract_replicas_config(container: &ConfigValue) -> Option<ReplicasConfig
             mode: default_replica_mode(),
             port_step: default_port_step(),
             hash: None,
+            strategy: None,
+            max_surge: None,
         });
     }
 
@@ -430,19 +583,52 @@ pub fn extract_replicas_config(container: &ConfigValue) -> Option<ReplicasConfig
             .map(|v| v as u16)
             .unwrap_or_else(default_port_step);
 
-        let hash = obj
-            .get("hash")
-            .or_else(|| obj.get("routing"))
-            .or_else(|| obj.get("loadBalancing"))
-            .or_else(|| obj.get("load_balancing"))
+        let sticky_header = obj
+            .get("stickyHeader")
+            .or_else(|| obj.get("sticky_header"))
             .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let sticky_cookie = obj
+            .get("stickyCookie")
+            .or_else(|| obj.get("sticky_cookie"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let hash = if let Some(h) = sticky_header {
+            normalize_replica_hash_spec(&format!("header:{}", h)).ok().flatten()
+        } else if let Some(c) = sticky_cookie {
+            normalize_replica_hash_spec(&format!("cookie:{}", c)).ok().flatten()
+        } else {
+            obj.get("hash")
+                .or_else(|| obj.get("routing"))
+                .or_else(|| obj.get("loadBalancing"))
+                .or_else(|| obj.get("load_balancing"))
+                .and_then(|v| v.as_str())
+                .and_then(|s| normalize_replica_hash_spec(s).ok().flatten())
+        };
+
+        let strategy = obj
+            .get("strategy")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s == "blue-green" || s == "rolling");
+
+        let max_surge = obj
+            .get("maxSurge")
+            .or_else(|| obj.get("max_surge"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32)
+            .filter(|&v| (1..=32).contains(&v));
 
         return Some(ReplicasConfig {
             count,
             mode,
             port_step,
             hash,
+            strategy,
+            max_surge,
         });
     }
 
@@ -1305,5 +1491,67 @@ container:
         invalid.insert("0".to_string(), "y".to_string());
         assert_eq!(select_primary_port(&invalid, None), 80);
         assert_eq!(select_primary_port(&HashMap::new(), None), 80);
+    }
+
+    #[test]
+    fn test_replica_hash_spec_and_process_port_validation() {
+        assert_eq!(parse_replica_hash_spec("none").unwrap(), None);
+        assert_eq!(parse_replica_hash_spec("round-robin").unwrap(), None);
+        assert_eq!(
+            parse_replica_hash_spec("ip_hash").unwrap(),
+            Some(ReplicaHashSpec::ClientIp)
+        );
+        assert_eq!(
+            parse_replica_hash_spec("header:X-Tenant-Id").unwrap(),
+            Some(ReplicaHashSpec::Header("x-tenant-id".to_string()))
+        );
+        assert_eq!(
+            parse_replica_hash_spec("cookie:aether_sticky").unwrap(),
+            Some(ReplicaHashSpec::Cookie("aether_sticky".to_string()))
+        );
+        assert!(parse_replica_hash_spec("header:bad header").is_err());
+        assert!(parse_replica_hash_spec("cookie:bad;val").is_err());
+        assert!(parse_replica_hash_spec("unknown:foo").is_err());
+
+        let rep_hdr = webergency_stack_core::json!({
+            "replicas": {
+                "count": 3,
+                "mode": "pod",
+                "stickyHeader": "X-Tenant-Id",
+                "strategy": "rolling",
+                "maxSurge": 2
+            }
+        });
+        let cfg = extract_replicas_config(&rep_hdr).unwrap();
+        assert_eq!(cfg.hash.as_deref(), Some("header:X-Tenant-Id"));
+        assert_eq!(cfg.strategy.as_deref(), Some("rolling"));
+        assert_eq!(cfg.max_surge, Some(2));
+
+        let rep_ck = webergency_stack_core::json!({
+            "replicas": {
+                "count": 2,
+                "sticky_cookie": "sid"
+            }
+        });
+        assert_eq!(
+            extract_replicas_config(&rep_ck).unwrap().hash.as_deref(),
+            Some("cookie:sid")
+        );
+
+        let overlap = HashMap::from([
+            ("3002".to_string(), "a.local".to_string()),
+            ("3003".to_string(), "b.local".to_string()),
+        ]);
+        assert!(validate_process_mode_ports(&overlap, 3, 1).is_err());
+        assert!(validate_process_mode_ports(&overlap, 1, 1).is_ok());
+
+        let ok_spaced = HashMap::from([
+            ("3002".to_string(), "a.local".to_string()),
+            ("3012".to_string(), "b.local".to_string()),
+        ]);
+        assert!(validate_process_mode_ports(&ok_spaced, 3, 1).is_ok());
+
+        let overflow = HashMap::from([("65534".to_string(), "a.local".to_string())]);
+        assert!(validate_process_mode_ports(&overflow, 3, 1).is_err());
     }
 }

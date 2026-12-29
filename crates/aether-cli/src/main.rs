@@ -228,9 +228,40 @@ fn build_cli_app() -> CliApp {
             "step",
             "Port increment per worker in 'process' mode (1 - 100, default: 1)",
         ))
+        .with_flag(FlagSpec::value(
+            None,
+            "hash",
+            "spec",
+            "Sticky routing: 'none', 'ip', 'header:<NAME>', or 'cookie:<NAME>'",
+        ))
+        .with_flag(FlagSpec::value(
+            None,
+            "sticky-header",
+            "header",
+            "Shorthand for --hash header:<NAME> (routes matching header to the same replica)",
+        ))
+        .with_flag(FlagSpec::value(
+            None,
+            "sticky-cookie",
+            "cookie",
+            "Shorthand for --hash cookie:<NAME> (routes matching cookie to the same replica)",
+        ))
+        .with_flag(FlagSpec::value(
+            None,
+            "strategy",
+            "strategy",
+            "Rollout strategy for pod mode: 'blue-green' (atomic) or 'rolling' (capped surge)",
+        ))
+        .with_flag(FlagSpec::value(
+            None,
+            "max-surge",
+            "count",
+            "Max extra pods during 'rolling' strategy cutover (1 - 32, default: 1)",
+        ))
         .with_example("aether scale sbkfkv 4")
         .with_example("aether scale my-service 3 --mode process --port-step 1")
-        .with_example("aether scale my-service 3 --mode pod"),
+        .with_example("aether scale my-service 3 --mode pod --sticky-header X-Tenant-Id")
+        .with_example("aether scale my-service 4 --mode pod --strategy rolling --max-surge 1"),
     )
     .with_command(
         CommandSpec::new(
@@ -4114,7 +4145,7 @@ fn handle_subcommands(args: &[String]) -> bool {
             }
             if args.len() < 4 {
                 eprintln!(
-                    "Usage: aether scale <id_or_name> <count> [--mode process|pod] [--port-step <N>] [--token <token>]\nRun 'aether help scale' for more details."
+                    "Usage: aether scale <id_or_name> <count> [--mode process|pod] [--port-step <N>] [--hash none|ip|header:X|cookie:X] [--sticky-header <X>] [--sticky-cookie <X>] [--strategy blue-green|rolling] [--max-surge <N>] [--token <token>]\nRun 'aether help scale' for more details."
                 );
                 std::process::exit(1);
             }
@@ -4138,6 +4169,30 @@ fn handle_subcommands(args: &[String]) -> bool {
                 },
                 None => None,
             };
+            let hash_arg: Option<String> = if let Some(h) = parsed.flag("sticky-header") {
+                Some(format!("header:{}", h.trim()))
+            } else if let Some(c) = parsed.flag("sticky-cookie") {
+                Some(format!("cookie:{}", c.trim()))
+            } else {
+                parsed.flag("hash").map(|s| s.to_string())
+            };
+            if let Some(ref h) = hash_arg
+                && let Err(err) = aether_common::system::normalize_replica_hash_spec(h)
+            {
+                eprintln!("Error: {}", err);
+                std::process::exit(1);
+            }
+            let strategy = parsed.flag("strategy").map(|s| s.to_string());
+            let max_surge: Option<u32> = match parsed.flag("max-surge") {
+                Some(raw) => match raw.parse::<u32>() {
+                    Ok(n) if (1..=32).contains(&n) => Some(n),
+                    _ => {
+                        eprintln!("Error: --max-surge must be an integer between 1 and 32.");
+                        std::process::exit(1);
+                    }
+                },
+                None => None,
+            };
             let custom_token = parsed.flag_or("token", "t").map(|s| s.to_string());
             let client = client::DaemonClient::with_token(custom_token);
             let mode_str = mode
@@ -4147,15 +4202,26 @@ fn handle_subcommands(args: &[String]) -> bool {
             let step_str = port_step
                 .map(|s| format!(" (port step: {})", s))
                 .unwrap_or_default();
+            let hash_str = hash_arg
+                .as_deref()
+                .map(|h| format!(" (hash: {})", h))
+                .unwrap_or_default();
+            let strat_str = strategy
+                .as_deref()
+                .map(|s| format!(" (strategy: {})", s))
+                .unwrap_or_default();
             println!(
-                "Scaling instance '{}' to {} replicas{}{}...",
-                inst_id, count, mode_str, step_str
+                "Scaling instance '{}' to {} replicas{}{}{}{}...",
+                inst_id, count, mode_str, step_str, hash_str, strat_str
             );
             match client.scale_instance_with_progress(
                 inst_id,
                 count,
                 mode.as_deref(),
                 port_step,
+                hash_arg.as_deref(),
+                strategy.as_deref(),
+                max_surge,
                 |msg| {
                     println!("  \x1b[36m-->\x1b[0m {}", msg);
                 },

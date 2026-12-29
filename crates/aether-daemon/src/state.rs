@@ -432,6 +432,7 @@ pub struct DaemonState {
     pub client_wants_services: std::sync::atomic::AtomicBool,
     pub client_wants_processes: std::sync::atomic::AtomicBool,
     pub last_crash_restart: HashMap<String, Instant>,
+    pub replica_crash_state: HashMap<String, (u32, u64)>,
     pub restarting_instances: HashSet<String>,
     pub event_tx: webergency_stack_core::rt::sync::broadcast::Sender<DaemonEvent>,
     pub identity: Arc<system::IdentityStore>,

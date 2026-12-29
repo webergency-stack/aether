@@ -15,7 +15,6 @@ use aether_common::system::ingress::{
 use aether_common::system::ingress_ipc::IngressServiceState;
 use aether_common::system::registry::{InstanceEntry, SandboxRegistryConfig};
 use aether_common::system::static_assets::STATIC_LINK_NAME;
-use aether_common::system::utils::get_sandbox_ips;
 use webergency_stack_core::codec::{ConfigValue, FromJson};
 use webergency_stack_core::codec::json as core_json;
 use webergency_stack_core::net::rate_limit::KeyedRateLimiter;
@@ -292,6 +291,7 @@ pub struct ActiveRoute {
     pub preview_prefix: bool,
     #[allow(dead_code)]
     pub is_daemon_control: bool,
+    pub replica_hash: Option<aether_common::system::ReplicaHashSpec>,
     pub route_domains: Vec<String>,
     pub allowed_domains: Vec<String>,
     pub security: IngressSecurityHeaders,
@@ -308,6 +308,69 @@ pub struct RouteTable {
     default_sec_headers_https: Arc<Vec<(String, String)>>,
     default_sec_headers_http: Arc<Vec<(String, String)>>,
     has_tls_passthrough: bool,
+}
+
+fn extract_cookie_value<'a>(
+    headers: &'a [(String, String)],
+    cookie_name: &str,
+) -> Option<&'a str> {
+    for (k, v) in headers {
+        if !k.eq_ignore_ascii_case("cookie") {
+            continue;
+        }
+        for pair in v.split(';') {
+            let Some((name, val)) = pair.split_once('=') else {
+                continue;
+            };
+            if name.trim() == cookie_name {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_affinity_key<'a>(
+    spec: &aether_common::system::ReplicaHashSpec,
+    peer_ip: &'a str,
+    headers: &'a [(String, String)],
+) -> Option<&'a str> {
+    match spec {
+        aether_common::system::ReplicaHashSpec::ClientIp => {
+            let trimmed = peer_ip.trim();
+            if trimmed.is_empty() { None } else { Some(trimmed) }
+        }
+        aether_common::system::ReplicaHashSpec::Header(name) => {
+            for (k, v) in headers {
+                if k.eq_ignore_ascii_case(name) {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed);
+                    }
+                }
+            }
+            None
+        }
+        aether_common::system::ReplicaHashSpec::Cookie(name) => extract_cookie_value(headers, name),
+    }
+}
+
+fn fnv1a_64_hrw(key: &str, upstream: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in key.bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash ^= 0xff;
+    hash = hash.wrapping_mul(0x100000001b3);
+    for b in upstream.bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
 pub(crate) fn normalize_host(raw: &str) -> String {
@@ -485,6 +548,7 @@ impl RouteTable {
                 preserve_host: r.preserve_host,
                 preview_prefix: false,
                 is_daemon_control: false,
+                replica_hash: None,
             });
         }
 
@@ -621,6 +685,7 @@ impl RouteTable {
                         preserve_host: true,
                         preview_prefix: false,
                         is_daemon_control: false,
+                        replica_hash: None,
                         route_domains: route_domains.clone(),
                         allowed_domains: allowed_domains.clone(),
                         security: security.clone(),
@@ -653,6 +718,12 @@ impl RouteTable {
                     )
                 };
 
+                let replica_hash = sb
+                    .replicas
+                    .as_ref()
+                    .and_then(|r| r.hash.as_deref())
+                    .and_then(|h| aether_common::system::parse_replica_hash_spec(h).ok().flatten());
+
                 routes.push(ActiveRoute {
                     host,
                     upstreams,
@@ -670,6 +741,7 @@ impl RouteTable {
                     preserve_host: true,
                     preview_prefix: false,
                     is_daemon_control: false,
+                    replica_hash,
                     route_domains: route_domains.clone(),
                     allowed_domains: allowed_domains.clone(),
                     security: security.clone(),
@@ -716,6 +788,7 @@ impl RouteTable {
                         preserve_host: true,
                         preview_prefix: true,
                         is_daemon_control: true,
+                        replica_hash: None,
                     });
                 }
             }
@@ -750,6 +823,7 @@ impl RouteTable {
                     preserve_host: true,
                     preview_prefix: false,
                     is_daemon_control: true,
+                    replica_hash: None,
                 });
             }
         }
@@ -854,6 +928,36 @@ impl RouteTable {
             out.push(route.upstreams[(start + offset) % len].clone());
         }
         out
+    }
+
+    /// Returns upstream URLs ordered for a specific request.
+    /// Uses Rendezvous / Highest-Random-Weight (HRW) consistent hashing when `route.replica_hash`
+    /// is configured and the request carries the affinity key (header, cookie, or client IP).
+    /// Falls back to atomic round-robin otherwise.
+    pub fn ordered_upstreams_for_request(
+        &self,
+        idx: usize,
+        peer_ip: &str,
+        headers: &[(String, String)],
+    ) -> Vec<String> {
+        let Some(route) = self.routes.get(idx) else {
+            return Vec::new();
+        };
+        if route.upstreams.len() <= 1 {
+            return route.upstreams.clone();
+        }
+        if let Some(ref spec) = route.replica_hash
+            && let Some(key) = extract_affinity_key(spec, peer_ip, headers)
+        {
+            let mut ranked = route.upstreams.clone();
+            ranked.sort_by(|a, b| {
+                let wa = fnv1a_64_hrw(key, a);
+                let wb = fnv1a_64_hrw(key, b);
+                wb.cmp(&wa).then_with(|| a.cmp(b))
+            });
+            return ranked;
+        }
+        self.ordered_upstreams(idx)
     }
 
     /// Returns the raw TCP passthrough target address if `sni` matches a `tls_passthrough` route.
@@ -2560,7 +2664,7 @@ pub async fn process_request(
         }
 
         let mut candidates: Vec<String> = if let Some((r_idx, _)) = live_routes.match_route(&norm_host) {
-            live_routes.ordered_upstreams(r_idx)
+            live_routes.ordered_upstreams_for_request(r_idx, peer_ip, &req.headers)
         } else {
             Vec::new()
         };
@@ -3339,7 +3443,7 @@ pub(crate) async fn acquire_upstream_for_streaming(
         }
 
         let mut candidates: Vec<String> = if let Some((r_idx, _)) = live_routes.match_route(&norm_host) {
-            live_routes.ordered_upstreams(r_idx)
+            live_routes.ordered_upstreams_for_request(r_idx, peer_ip, headers)
         } else {
             Vec::new()
         };
@@ -6620,6 +6724,8 @@ mod tests {
                             mode: mode.to_string(),
                             port_step: 1,
                             hash: None,
+                            strategy: None,
+                            max_surge: None,
                         }),
                         replica_sandboxes: reps,
                         static_config: None,
@@ -6639,9 +6745,8 @@ mod tests {
             reg
         };
 
-        let (_, ip20) = get_sandbox_ips(20);
-        let (_, ip21) = get_sandbox_ips(21);
-        let (_, ip22) = get_sandbox_ips(22);
+        let (_, ip20) = aether_common::system::utils::get_sandbox_ips(20);
+        let (_, ip22) = aether_common::system::utils::get_sandbox_ips(22);
 
         let cfg = AetherConfig::default();
         let tmp = std::env::temp_dir().join(format!("aether-route-test-{}", std::process::id()));
@@ -6689,5 +6794,99 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_sticky_routing_header_cookie_ip_and_hrw_failover() {
+        use aether_common::system::ReplicaHashSpec;
+
+        let u1 = "http://10.200.1.2:3003".to_string();
+        let u2 = "http://10.200.2.2:3003".to_string();
+        let u3 = "http://10.200.3.2:3003".to_string();
+
+        // Cookie parsing across multiple Cookie headers & pairs
+        let hdrs = vec![
+            ("Cookie".to_string(), "foo=1; session_id=user=42; bar=2".to_string()),
+            ("X-Tenant-Id".to_string(), "acme-corp".to_string()),
+        ];
+        assert_eq!(extract_cookie_value(&hdrs, "session_id"), Some("user=42"));
+        assert_eq!(extract_cookie_value(&hdrs, "missing"), None);
+        assert_eq!(
+            extract_affinity_key(&ReplicaHashSpec::Header("x-tenant-id".to_string()), "1.2.3.4", &hdrs),
+            Some("acme-corp")
+        );
+        assert_eq!(
+            extract_affinity_key(&ReplicaHashSpec::Cookie("session_id".to_string()), "1.2.3.4", &hdrs),
+            Some("user=42")
+        );
+        assert_eq!(
+            extract_affinity_key(&ReplicaHashSpec::ClientIp, "1.2.3.4", &hdrs),
+            Some("1.2.3.4")
+        );
+
+        let make_route_table = |spec: Option<ReplicaHashSpec>, upstreams: Vec<String>| {
+            let sec = IngressSecurityHeaders::default();
+            let h_arc = Arc::new(Vec::new());
+            RouteTable {
+                routes: vec![ActiveRoute {
+                    host: "app.local".to_string(),
+                    upstreams,
+                    tls_passthrough: false,
+                    tls_insecure_skip_verify: false,
+                    static_root: None,
+                    canonical_static_root: None,
+                    static_prefix: None,
+                    static_routes: Vec::new(),
+                    spa: false,
+                    cert_mode: None,
+                    websocket: true,
+                    max_body_bytes: None,
+                    rate_limit_rps: None,
+                    preserve_host: true,
+                    preview_prefix: false,
+                    is_daemon_control: false,
+                    replica_hash: spec,
+                    route_domains: vec!["app.local".to_string()],
+                    allowed_domains: Vec::new(),
+                    security: sec.clone(),
+                    sec_headers_https: Arc::clone(&h_arc),
+                    sec_headers_http: Arc::clone(&h_arc),
+                }],
+                rr_counters: vec![AtomicUsize::new(0)],
+                rate_limiters: HashMap::new(),
+                default_security: sec,
+                default_sec_headers_https: Arc::clone(&h_arc),
+                default_sec_headers_http: h_arc,
+                has_tls_passthrough: false,
+            }
+        };
+
+        // Header pinning is 100% deterministic
+        let rt_hdr = make_route_table(
+            Some(ReplicaHashSpec::Header("x-tenant-id".to_string())),
+            vec![u1.clone(), u2.clone(), u3.clone()],
+        );
+        let first = rt_hdr.ordered_upstreams_for_request(0, "1.2.3.4", &hdrs);
+        for _ in 0..10 {
+            assert_eq!(rt_hdr.ordered_upstreams_for_request(0, "9.9.9.9", &hdrs), first);
+        }
+
+        // Absent header falls back to round-robin
+        let rr1 = rt_hdr.ordered_upstreams_for_request(0, "1.2.3.4", &[]);
+        let rr2 = rt_hdr.ordered_upstreams_for_request(0, "1.2.3.4", &[]);
+        assert_ne!(rr1[0], rr2[0]);
+
+        // HRW stability: removing the non-primary upstream keeps the exact same primary
+        let dropped = first[2].clone();
+        let remaining: Vec<String> = vec![u1, u2, u3]
+            .into_iter()
+            .filter(|u| u != &dropped)
+            .collect();
+        let rt_after = make_route_table(
+            Some(ReplicaHashSpec::Header("x-tenant-id".to_string())),
+            remaining,
+        );
+        let after_order = rt_after.ordered_upstreams_for_request(0, "1.2.3.4", &hdrs);
+        assert_eq!(after_order[0], first[0]);
     }
 }

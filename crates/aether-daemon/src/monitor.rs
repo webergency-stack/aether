@@ -13,6 +13,18 @@ use webergency_stack_core::rt::sync::CancellationToken;
 use webergency_stack_core::rt::task::{JoinHandle, spawn, spawn_blocking};
 use webergency_stack_core::rt::time::sleep;
 
+/// Computes per-replica exponential crash backoff for pod mode.
+/// Returns `(next_consecutive_failures, backoff_secs, is_crash_loop_backoff)`.
+pub(crate) fn compute_replica_crash_backoff(prev_failures: u32) -> (u32, u64, bool) {
+    let next = prev_failures.saturating_add(1);
+    if next >= 5 {
+        (next, 60, true)
+    } else {
+        let secs = std::cmp::min(1u64 << next.saturating_sub(1), 60);
+        (next, secs, false)
+    }
+}
+
 /// Parses a pod-mode replica container suffix.
 /// - `"1"` -> `Some((false, 1))`
 /// - `"next_1"` -> `Some((true, 1))`
@@ -143,22 +155,62 @@ pub async fn handle_fast_crash_event(
             sb.command.clone()
         };
 
-        // Immediately mark this replica UNHEALTHY and reload ingress so traffic shifts to healthy siblings.
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let rep_key = format!("{}:{}", inst_id, idx);
+        let (consecutive, backoff_secs, is_crash_loop) = {
+            let mut s = write_state(state);
+            if let Some(&(_, backoff_until)) = s.replica_crash_state.get(&rep_key)
+                && now_secs < backoff_until
+            {
+                println!(
+                    "[CRASH RESTART] Pod replica '{}[{}]' backoff active ({}s remaining).",
+                    inst_id,
+                    idx,
+                    backoff_until.saturating_sub(now_secs)
+                );
+                return;
+            }
+            let prev_f = s
+                .replica_crash_state
+                .get(&rep_key)
+                .map(|&(f, _)| f)
+                .unwrap_or(0);
+            let (next_f, b_secs, crash_loop) = compute_replica_crash_backoff(prev_f);
+            s.replica_crash_state
+                .insert(rep_key.clone(), (next_f, now_secs + b_secs));
+            (next_f, b_secs, crash_loop)
+        };
+
+        // Immediately mark this replica UNHEALTHY / CRASH_LOOP_BACKOFF and reload ingress so
+        // traffic shifts to healthy siblings immediately.
+        let health_label = if is_crash_loop {
+            "CRASH_LOOP_BACKOFF"
+        } else {
+            "UNHEALTHY"
+        };
+        let mut status_msg = None;
         {
             let _g = reg_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut fresh_reg = system::load_instance_registry();
             if let Some(e) = fresh_reg.get_mut(inst_id) {
                 let mut hmap = e.replica_health.clone().unwrap_or_default();
-                hmap.insert(idx.to_string(), "UNHEALTHY".to_string());
+                hmap.insert(idx.to_string(), health_label.to_string());
                 let healthy_n = hmap
                     .values()
                     .filter(|v| v.eq_ignore_ascii_case("HEALTHY"))
                     .count();
-                e.health_status = Some(if healthy_n > 0 {
+                let overall = if healthy_n > 0 {
                     format!("DEGRADED ({}/{})", healthy_n, rep.count)
+                } else if is_crash_loop {
+                    "CRASH_LOOP_BACKOFF".to_string()
                 } else {
                     "UNHEALTHY".to_string()
-                });
+                };
+                e.health_status = Some(overall.clone());
+                status_msg = Some(overall);
                 e.replica_health = Some(hmap);
                 let cloned = e.clone();
                 system::save_instance_registry(&fresh_reg);
@@ -170,18 +222,36 @@ pub async fn handle_fast_crash_event(
             }
         }
 
+        if is_crash_loop {
+            let msg = format!(
+                "Replica #{} reached {} rapid failures — backing off {}s",
+                idx, consecutive, backoff_secs
+            );
+            println!("[CRASH RESTART] {} ({})", inst_id, msg);
+            system::container::log_aether_event(inst_id, &format!("[CRASH RESTART] {}", msg));
+            broadcast_event(
+                state,
+                DaemonEvent::InstanceHealthChanged {
+                    id: inst_id.to_string(),
+                    health_status: status_msg.unwrap_or_else(|| "CRASH_LOOP_BACKOFF".to_string()),
+                    message: Some(msg),
+                },
+            );
+            return;
+        }
+
         let eff_id = format!("{}_{}", inst_id, sfx);
         let inst_id_owned = inst_id.to_string();
         let sfx_owned = sfx.to_string();
         println!(
-            "[CRASH RESTART] Pod replica '{}[{}]' (slot {}) died — respawning individual replica while siblings serve traffic.",
-            inst_id, idx, sid
+            "[CRASH RESTART] Pod replica '{}[{}]' (slot {}, failure #{}, backoff {}s) died — respawning individual replica while siblings serve traffic.",
+            inst_id, idx, sid, consecutive, backoff_secs
         );
         system::container::log_aether_event(
             inst_id,
             &format!(
-                "[CRASH RESTART] Pod replica '{}[{}]' (slot {}) died — respawning individual replica while siblings serve traffic.",
-                inst_id, idx, sid
+                "[CRASH RESTART] Pod replica '{}[{}]' (slot {}, failure #{}, backoff {}s) died — respawning individual replica while siblings serve traffic.",
+                inst_id, idx, sid, consecutive, backoff_secs
             ),
         );
 
@@ -834,11 +904,23 @@ fn spawn_health_check_loop(
 
                     let mut rep_map = entry.replica_health.clone().unwrap_or_default();
                     let mut rep_health_changed = false;
+                    let mut healed_keys = Vec::new();
                     for (idx, ok) in &probe_results {
-                        let status_str = if *ok { "HEALTHY" } else { "UNHEALTHY" };
+                        let status_str = if *ok {
+                            healed_keys.push(format!("{}:{}", inst_id, idx));
+                            "HEALTHY"
+                        } else {
+                            "UNHEALTHY"
+                        };
                         let old = rep_map.insert(idx.to_string(), status_str.to_string());
                         if old.as_deref() != Some(status_str) {
                             rep_health_changed = true;
+                        }
+                    }
+                    if !healed_keys.is_empty() {
+                        let mut s = write_state(&state_clone);
+                        for hk in healed_keys {
+                            s.replica_crash_state.remove(&hk);
                         }
                     }
                     entry.replica_health = Some(rep_map);
@@ -1626,6 +1708,7 @@ mod tests {
             client_wants_services: std::sync::atomic::AtomicBool::new(false),
             client_wants_processes: std::sync::atomic::AtomicBool::new(false),
             last_crash_restart: HashMap::new(),
+            replica_crash_state: HashMap::new(),
             restarting_instances: HashSet::new(),
             event_tx,
             identity: Arc::new(system::IdentityStore::open(&dir)),
@@ -1725,5 +1808,15 @@ mod tests {
         assert_eq!(parse_pod_replica_suffix("main"), None);
         assert_eq!(parse_pod_replica_suffix(""), None);
         assert_eq!(parse_pod_replica_suffix("next_"), None);
+    }
+
+    #[test]
+    fn test_compute_replica_crash_backoff() {
+        assert_eq!(compute_replica_crash_backoff(0), (1, 1, false));
+        assert_eq!(compute_replica_crash_backoff(1), (2, 2, false));
+        assert_eq!(compute_replica_crash_backoff(2), (3, 4, false));
+        assert_eq!(compute_replica_crash_backoff(3), (4, 8, false));
+        assert_eq!(compute_replica_crash_backoff(4), (5, 60, true));
+        assert_eq!(compute_replica_crash_backoff(9), (10, 60, true));
     }
 }

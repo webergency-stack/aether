@@ -6,6 +6,375 @@ use super::spawn::{
 fn evaluate_candidate_liveness<F: Fn(u32) -> bool>(cand_pids: &[u32], alive_fn: F) -> bool {
     !cand_pids.is_empty() && cand_pids.iter().all(|&pid| alive_fn(pid))
 }
+
+pub(crate) fn build_rolling_waves(total: usize, max_surge: u32) -> Vec<Vec<usize>> {
+    if total == 0 {
+        return Vec::new();
+    }
+    let step = std::cmp::max(max_surge as usize, 1);
+    (0..total)
+        .collect::<Vec<_>>()
+        .chunks(step)
+        .map(|c| c.to_vec())
+        .collect()
+}
+
+fn cleanup_pod_replica_resources(
+    container_tool: &str,
+    eff_id: &str,
+    sandbox_id: u32,
+) {
+    let cname = format!("aether-{}", eff_id);
+    let _ = Command::new(container_tool)
+        .args(["rm", "-f", &cname])
+        .status();
+    let _ = crate::system::nftables::teardown_nftables_pod(eff_id);
+    let _ = crate::system::netlink::teardown_sandbox_network(eff_id, sandbox_id);
+}
+
+fn rollout_pod_rolling(
+    instance_id: &str,
+    image_name: &str,
+    running_is_next: bool,
+    target_count: u32,
+    max_surge: u32,
+    progress: Option<crate::system::container::lifecycle::ProgressCallback<'_>>,
+) -> Result<(), String> {
+    let report = |stage: &str, msg: &str, pct: Option<u8>| {
+        log_aether_event(instance_id, msg);
+        if let Some(cb) = progress {
+            cb(stage, msg, pct);
+        }
+    };
+
+    let registry_cur = load_instance_registry();
+    let entry = registry_cur
+        .get(instance_id)
+        .cloned()
+        .ok_or_else(|| format!("Instance {} not found", instance_id))?;
+    let sb = entry
+        .sandbox
+        .as_ref()
+        .ok_or_else(|| "Sandbox config missing".to_string())?;
+    let command_parts: Vec<String> = if sb.command.is_empty() {
+        vec!["bash".to_string()]
+    } else {
+        sb.command.clone()
+    };
+    let base_port = crate::system::select_primary_port(
+        &sb.ports,
+        sb.health_check.as_ref().and_then(|hc| hc.port),
+    );
+    let hc_opt = sb.health_check.clone();
+    let drain_secs = sb
+        .ingress
+        .as_ref()
+        .and_then(|i| i.drain_timeout_seconds)
+        .unwrap_or(5);
+
+    let config = load_daemon_config();
+    let container_tool = if config.runtime == "docker" {
+        "docker"
+    } else {
+        "podman"
+    };
+
+    let mut assigned_ids = std::collections::HashSet::new();
+    for (other_id, other) in &registry_cur {
+        if other_id != instance_id
+            && let Some(ref other_sb) = other.sandbox
+        {
+            assigned_ids.insert(other_sb.id);
+            if let Some(ref other_reps) = other_sb.replica_sandboxes {
+                for rid in other_reps {
+                    assigned_ids.insert(*rid);
+                }
+            }
+        }
+    }
+
+    let mut live_sids: Vec<u32> = sb
+        .replica_sandboxes
+        .clone()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| vec![sb.id]);
+    for &sid in &live_sids {
+        assigned_ids.insert(sid);
+    }
+
+    let old_base_sfx: Option<&str> = if running_is_next { Some("next") } else { None };
+    let new_base_sfx: Option<&str> = if running_is_next { None } else { Some("next") };
+    let old_len = live_sids.len();
+
+    let waves = build_rolling_waves(target_count as usize, max_surge);
+    let total_waves = waves.len();
+
+    for (wave_idx, wave) in waves.iter().enumerate() {
+        let wave_num = wave_idx + 1;
+        let pct_base = (20 + (wave_idx * 65 / total_waves.max(1))) as u8;
+        let mut wave_sids = Vec::with_capacity(wave.len());
+        let mut wave_pids = Vec::with_capacity(wave.len());
+        let mut wave_endpoints = Vec::with_capacity(wave.len());
+        let mut wave_sfxs = Vec::with_capacity(wave.len());
+
+        report(
+            "RollingWave",
+            &format!(
+                "Rolling wave {}/{} (maxSurge={}): spawning {} pod(s)...",
+                wave_num,
+                total_waves,
+                max_surge.max(1),
+                wave.len()
+            ),
+            Some(pct_base),
+        );
+
+        let mut spawned_ok = true;
+        for &idx in wave {
+            let sid = allocate_sandbox_id(&assigned_ids, None).unwrap_or(1);
+            assigned_ids.insert(sid);
+            let sfx = if let Some(cs) = new_base_sfx {
+                format!("{}_{}", cs, idx)
+            } else {
+                format!("{}", idx)
+            };
+            let (_, ip) = get_sandbox_ips(sid);
+            wave_sids.push((idx, sid));
+            wave_endpoints.push((ip, base_port));
+            wave_sfxs.push(sfx.clone());
+            if let Some(pid) = spawn_pod_custom_pid(
+                instance_id,
+                image_name,
+                &command_parts,
+                Some(sid),
+                Some(&sfx),
+                true,
+                Some(idx),
+            ) {
+                wave_pids.push(pid);
+            } else {
+                spawned_ok = false;
+                break;
+            }
+        }
+
+        let mut wave_healthy = false;
+        if spawned_ok && !wave_pids.is_empty() {
+            let started = std::time::Instant::now();
+            while started.elapsed() < std::time::Duration::from_secs(30) {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                let _ = reap_tracked_sandbox_pids();
+                if !evaluate_candidate_liveness(&wave_pids, is_process_alive) {
+                    report(
+                        "Failed",
+                        &format!(
+                            "[Rolling] Wave {}/{} candidate pod exited prematurely.",
+                            wave_num, total_waves
+                        ),
+                        None,
+                    );
+                    break;
+                }
+                if let Some(ref hc) = hc_opt {
+                    let mut all_ok = true;
+                    for (cand_ip, cand_port) in &wave_endpoints {
+                        let url = format!("http://{}:{}{}", cand_ip, cand_port, hc.path);
+                        let timeout_dur = std::time::Duration::from_secs(
+                            std::cmp::max(hc.timeout_seconds, 1) as u64,
+                        );
+                        match webergency_stack_core::net::http::HttpClient::new()
+                            .timeout(timeout_dur)
+                            .get(&url)
+                        {
+                            Ok(resp) if resp.status() == hc.expected_status => {}
+                            _ => {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_ok {
+                        wave_healthy = true;
+                        break;
+                    }
+                } else if started.elapsed() >= std::time::Duration::from_secs(2) {
+                    wave_healthy = true;
+                    break;
+                }
+            }
+        }
+
+        if !wave_healthy {
+            for &cpid in &wave_pids {
+                if is_process_alive(cpid) {
+                    let _ = webergency_stack_core::sys::process::send_signal(
+                        cpid,
+                        webergency_stack_core::sys::process::ProcessSignal::Kill,
+                    );
+                }
+            }
+            let _ = reap_tracked_sandbox_pids();
+            for ((_, sid), sfx) in wave_sids.iter().zip(wave_sfxs.iter()) {
+                let eff = format!("{}_{}", instance_id, sfx);
+                cleanup_pod_replica_resources(container_tool, &eff, *sid);
+            }
+            return Err(format!(
+                "Rolling wave {}/{} failed health checks; existing healthy pods remain active",
+                wave_num, total_waves
+            ));
+        }
+
+        // Capture old pod slots replaced by this wave so we drain and remove them safely.
+        let mut replaced: Vec<(usize, u32)> = Vec::new();
+        for &(idx, new_sid) in &wave_sids {
+            if idx < live_sids.len() {
+                replaced.push((idx, live_sids[idx]));
+                live_sids[idx] = new_sid;
+            } else {
+                live_sids.push(new_sid);
+            }
+        }
+
+        // Publish updated live_sids to registry & signal ingress Ready immediately.
+        let mut reg_update = load_instance_registry();
+        if let Some(e) = reg_update.get_mut(instance_id) {
+            let now_iso = get_current_iso_time();
+            if let Some(ref mut s) = e.sandbox {
+                s.id = live_sids[0];
+                s.replica_sandboxes = Some(live_sids.clone());
+            }
+            e.events.updated = now_iso;
+            let mut hmap = e.replica_health.clone().unwrap_or_default();
+            for &(idx, _) in &wave_sids {
+                hmap.insert(idx.to_string(), "HEALTHY".to_string());
+            }
+            e.replica_health = Some(hmap);
+            let cloned = e.clone();
+            save_instance_registry(&reg_update);
+            notify_instance_service_state(instance_id, &cloned, IngressServiceState::Ready);
+        }
+
+        if !replaced.is_empty() {
+            report(
+                "Draining",
+                &format!(
+                    "Rolling wave {}/{} healthy; draining {} replaced pod(s) ({}s)...",
+                    wave_num,
+                    total_waves,
+                    replaced.len(),
+                    drain_secs
+                ),
+                Some((pct_base + 10).min(95)),
+            );
+            std::thread::sleep(std::time::Duration::from_secs(drain_secs as u64));
+
+            let mut sys = System::new_all();
+            sys.refresh_all();
+            let procs = get_process_list(&mut sys);
+            for (old_idx, old_sid) in replaced {
+                let old_sfx = if let Some(obs) = old_base_sfx {
+                    format!("{}_{}", obs, old_idx)
+                } else {
+                    format!("{}", old_idx)
+                };
+                for p in &procs {
+                    if matches_instance_process(&p.command, instance_id, Some(&old_sfx))
+                        && is_process_alive(p.pid)
+                    {
+                        let _ = webergency_stack_core::sys::process::send_signal(
+                            p.pid,
+                            webergency_stack_core::sys::process::ProcessSignal::Term,
+                        );
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                for p in &procs {
+                    if matches_instance_process(&p.command, instance_id, Some(&old_sfx))
+                        && is_process_alive(p.pid)
+                    {
+                        let _ = webergency_stack_core::sys::process::send_signal(
+                            p.pid,
+                            webergency_stack_core::sys::process::ProcessSignal::Kill,
+                        );
+                    }
+                }
+                let eff = format!("{}_{}", instance_id, old_sfx);
+                cleanup_pod_replica_resources(container_tool, &eff, old_sid);
+                assigned_ids.remove(&old_sid);
+            }
+        }
+    }
+
+    // Shrink trailing pods if scaling down (`old_len > target_count`).
+    if old_len > target_count as usize {
+        let removed_sids: Vec<(usize, u32)> = live_sids
+            .drain(target_count as usize..)
+            .enumerate()
+            .map(|(off, sid)| (target_count as usize + off, sid))
+            .collect();
+        let mut reg_update = load_instance_registry();
+        if let Some(e) = reg_update.get_mut(instance_id) {
+            if let Some(ref mut s) = e.sandbox {
+                s.id = live_sids[0];
+                s.replica_sandboxes = if live_sids.len() > 1 {
+                    Some(live_sids.clone())
+                } else {
+                    None
+                };
+            }
+            if let Some(ref mut hmap) = e.replica_health {
+                for (rem_idx, _) in &removed_sids {
+                    hmap.remove(&rem_idx.to_string());
+                }
+            }
+            let cloned = e.clone();
+            save_instance_registry(&reg_update);
+            notify_instance_service_state(instance_id, &cloned, IngressServiceState::Ready);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(drain_secs as u64));
+        let mut sys = System::new_all();
+        sys.refresh_all();
+        let procs = get_process_list(&mut sys);
+        for (old_idx, old_sid) in removed_sids {
+            let old_sfx = if let Some(obs) = old_base_sfx {
+                format!("{}_{}", obs, old_idx)
+            } else {
+                format!("{}", old_idx)
+            };
+            for p in &procs {
+                if matches_instance_process(&p.command, instance_id, Some(&old_sfx))
+                    && is_process_alive(p.pid)
+                {
+                    let _ = webergency_stack_core::sys::process::send_signal(
+                        p.pid,
+                        webergency_stack_core::sys::process::ProcessSignal::Kill,
+                    );
+                }
+            }
+            let eff = format!("{}_{}", instance_id, old_sfx);
+            cleanup_pod_replica_resources(container_tool, &eff, old_sid);
+        }
+    }
+
+    let mut reg_final = load_instance_registry();
+    if let Some(e) = reg_final.get_mut(instance_id) {
+        let now_iso = get_current_iso_time();
+        e.enabled = true;
+        e.events.started = Some(now_iso.clone());
+        e.events.stopped = None;
+        e.events.updated = now_iso;
+        e.consecutive_failures = Some(0);
+        e.health_status = Some("HEALTHY".to_string());
+        save_instance_registry(&reg_final);
+    }
+
+    report(
+        "Completed",
+        "Rolling surge rollout completed successfully (Zero Downtime)!",
+        Some(100),
+    );
+    Ok(())
+}
 use crate::system::config::load_daemon_config;
 use crate::system::ingress::notify_ingress_reload;
 use crate::system::ingress_ipc::{IngressServiceState, notify_instance_service_state};
@@ -254,6 +623,25 @@ pub fn rollout_pod_blue_green(
         .as_deref()
         .map(|s| s.starts_with("next"))
         .unwrap_or(false);
+
+    // Optional rolling surge cutover for pod-mode multi-container deployments.
+    if let Some(ref rep) = sb.replicas
+        && rep.mode == "pod"
+        && rep.count > 1
+        && rep.strategy.as_deref() == Some("rolling")
+        && sb.replica_sandboxes.as_ref().is_some_and(|v| !v.is_empty())
+    {
+        let surge = rep.max_surge.unwrap_or(1).clamp(1, rep.count);
+        return rollout_pod_rolling(
+            instance_id,
+            image_name,
+            running_is_next,
+            rep.count,
+            surge,
+            progress,
+        );
+    }
+
     let candidate_suffix = if running_is_next { None } else { Some("next") };
 
     report(
@@ -648,5 +1036,19 @@ mod tests {
         assert!(evaluate_candidate_liveness(&[101, 102], |_| true));
         assert!(!evaluate_candidate_liveness(&[101, 102], |pid| pid == 101));
         assert!(!evaluate_candidate_liveness(&[101], |_| false));
+    }
+
+    #[test]
+    fn test_build_rolling_waves() {
+        assert_eq!(super::build_rolling_waves(0, 1), Vec::<Vec<usize>>::new());
+        assert_eq!(
+            super::build_rolling_waves(3, 1),
+            vec![vec![0], vec![1], vec![2]]
+        );
+        assert_eq!(
+            super::build_rolling_waves(5, 2),
+            vec![vec![0, 1], vec![2, 3], vec![4]]
+        );
+        assert_eq!(super::build_rolling_waves(3, 0), vec![vec![0], vec![1], vec![2]]);
     }
 }

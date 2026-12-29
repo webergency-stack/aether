@@ -1597,12 +1597,16 @@ impl DaemonClient {
         check_success_json(&res, "Failed to disable instance")
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn scale_instance_with_progress<F>(
         &self,
         id: &str,
         count: u32,
         mode: Option<&str>,
         port_step: Option<u16>,
+        hash: Option<&str>,
+        strategy: Option<&str>,
+        max_surge: Option<u32>,
         on_progress: F,
     ) -> Result<(), String>
     where
@@ -1620,6 +1624,15 @@ impl DaemonClient {
         }
         if let Some(step) = port_step {
             body["portStep"] = step.to_json();
+        }
+        if let Some(h) = hash {
+            body["hash"] = h.to_json();
+        }
+        if let Some(s) = strategy {
+            body["strategy"] = s.to_json();
+        }
+        if let Some(ms) = max_surge {
+            body["maxSurge"] = ms.to_json();
         }
         self.post_ndjson_progress(
             "/api/instance/scale?stream=true",

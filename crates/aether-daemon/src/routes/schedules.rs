@@ -699,6 +699,7 @@ mod tests {
             client_wants_services: std::sync::atomic::AtomicBool::new(false),
             client_wants_processes: std::sync::atomic::AtomicBool::new(false),
             last_crash_restart: HashMap::new(),
+            replica_crash_state: HashMap::new(),
             restarting_instances: std::collections::HashSet::new(),
             event_tx,
             identity: Arc::new(system::IdentityStore::open(dir)),

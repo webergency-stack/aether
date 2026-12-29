@@ -183,37 +183,63 @@ w=0
 while [ "$w" -lt "$COUNT" ]; do
     wport=$((BASE_PORT + w * STEP))
     (
-        trap 'if [ -f "$DIR/$w.pid" ]; then p="$(cat "$DIR/$w.pid" 2>/dev/null || true)"; [ -n "$p" ] && kill -TERM "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; fi; exit 0' TERM INT
+        trap 'if [ -f "$DIR/$w.pid" ]; then p="$(cat "$DIR/$w.pid" 2>/dev/null || true)"; [ -n "$p" ] && kill -TERM "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; fi; rm -f "$DIR/$w.fifo"; exit 0' TERM INT
         rapid=0
         while [ ! -f "$DIR/stop" ]; do
+            fifo="$DIR/$w.fifo"
+            rm -f "$fifo"
+            mkfifo "$fifo" 2>/dev/null || true
+            lpid=""
+            if [ -p "$fifo" ]; then
+                (
+                    while IFS= read -r line || [ -n "$line" ]; do
+                        printf '[Worker %s] %s\n' "$w" "$line"
+                    done < "$fifo"
+                ) &
+                lpid=$!
+            fi
             start="$(date +%s)"
-            (
-                export PORT="$wport"
-                export WORKER_ID="$w"
-                export REPLICA_INDEX="$w"
-                export AETHER_REPLICA_COUNT="$COUNT"
-                export AETHER_REPLICA_MODE="process"
-                export AETHER_PORT_STEP="$STEP"
-                exec "$@"
-            ) &
+            if [ -p "$fifo" ]; then
+                (
+                    export PORT="$wport"
+                    export WORKER_ID="$w"
+                    export REPLICA_INDEX="$w"
+                    export AETHER_REPLICA_COUNT="$COUNT"
+                    export AETHER_REPLICA_MODE="process"
+                    export AETHER_PORT_STEP="$STEP"
+                    exec "$@" > "$fifo" 2>&1
+                ) &
+            else
+                (
+                    export PORT="$wport"
+                    export WORKER_ID="$w"
+                    export REPLICA_INDEX="$w"
+                    export AETHER_REPLICA_COUNT="$COUNT"
+                    export AETHER_REPLICA_MODE="process"
+                    export AETHER_PORT_STEP="$STEP"
+                    exec "$@"
+                ) &
+            fi
             cpid=$!
             echo "$cpid" > "$DIR/$w.pid"
             wait "$cpid"
             rc=$?
+            [ -n "$lpid" ] && wait "$lpid" 2>/dev/null || true
+            rm -f "$fifo"
             [ -f "$DIR/stop" ] && exit 0
             now="$(date +%s)"
             elapsed=$((now - start))
             if [ "$elapsed" -le 2 ]; then
                 rapid=$((rapid + 1))
                 if [ "$rapid" -ge 3 ]; then
-                    echo "[aether-supervisor] worker $w crash-looped ($rapid rapid exits, last code $rc), stopping worker" >&2
+                    echo "[Worker $w] [aether-supervisor] worker $w crash-looped ($rapid rapid exits, last code $rc), stopping worker" >&2
                     echo "$w" >> "$DIR/failed"
                     exit 1
                 fi
             else
                 rapid=0
             fi
-            echo "[aether-supervisor] worker $w exited (code $rc), restarting in 1s..." >&2
+            echo "[Worker $w] [aether-supervisor] worker $w exited (code $rc), restarting in 1s..." >&2
             sleep 1 &
             spid=$!
             wait "$spid" 2>/dev/null || true
@@ -2098,6 +2124,41 @@ mod tests {
                 .status()
                 .expect("run sh -n");
             assert!(status.success(), "supervisor script must pass /bin/sh -n");
+
+            // Smoke-test 2 workers emitting output tagged with [Worker 0] and [Worker 1] and exiting on TERM.
+            let smoke_cmd = build_process_mode_supervisor_command(
+                2,
+                3003,
+                1,
+                &[
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    "echo hi-$WORKER_ID-$PORT; exec sleep 10".to_string(),
+                ],
+            );
+            let child = std::process::Command::new(&smoke_cmd[0])
+                .args(&smoke_cmd[1..])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn supervisor");
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            let _ = webergency_stack_core::sys::process::send_signal(
+                child.id(),
+                webergency_stack_core::sys::process::ProcessSignal::Term,
+            );
+            let out = child.wait_with_output().expect("wait supervisor");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains("[Worker 0] hi-0-3003"),
+                "missing [Worker 0] tag in stdout: {}",
+                stdout
+            );
+            assert!(
+                stdout.contains("[Worker 1] hi-1-3004"),
+                "missing [Worker 1] tag in stdout: {}",
+                stdout
+            );
         }
     }
 }

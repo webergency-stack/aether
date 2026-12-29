@@ -343,6 +343,9 @@ impl TerminalManager {
         let count = form.selected_count();
         let mode = form.selected_mode().to_string();
         let port_step = form.selected_port_step();
+        let hash = form.selected_hash().to_string();
+        let strategy = form.selected_strategy().to_string();
+        let max_surge = form.selected_max_surge();
         self.show_status(
             &format!("SCALING '{}' TO {}x {}...", inst_id, count, mode),
             4000,
@@ -355,14 +358,17 @@ impl TerminalManager {
                 count,
                 Some(&mode),
                 Some(port_step),
+                Some(&hash),
+                Some(&strategy),
+                Some(max_surge),
                 |_| {},
             );
             match res {
                 Ok(()) => {
                     let _ = tx.send(TaskResult::QuickActionComplete {
                         status_msg: format!(
-                            "SCALED '{}' TO {}x {} (ZERO DOWNTIME)",
-                            inst_id, count, mode
+                            "SCALED '{}' TO {}x {} (hash: {}, strategy: {})",
+                            inst_id, count, mode, hash, strategy
                         ),
                         duration_ms: 4000,
                         refresh: true,

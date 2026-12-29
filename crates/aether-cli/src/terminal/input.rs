@@ -1379,11 +1379,17 @@ impl TerminalManager {
                     let count = rep.map(|r| r.count).unwrap_or(1);
                     let mode = rep.map(|r| r.mode.as_str()).unwrap_or("process");
                     let step = rep.map(|r| r.port_step).unwrap_or(1);
+                    let hash = rep.and_then(|r| r.hash.as_deref());
+                    let strategy = rep.and_then(|r| r.strategy.as_deref());
+                    let max_surge = rep.and_then(|r| r.max_surge);
                     self.active_form = Some(ActiveForm::Scale(ScaleForm::new(
                         &instance.id,
                         count,
                         mode,
                         step,
+                        hash,
+                        strategy,
+                        max_surge,
                     )));
                 }
             }

@@ -1861,6 +1861,11 @@ pub struct ScaleForm {
     pub mode: SelectField,
     pub port_step: InputField,
     pub port_step_error: Option<String>,
+    pub hash: InputField,
+    pub hash_error: Option<String>,
+    pub strategy: SelectField,
+    pub max_surge: InputField,
+    pub max_surge_error: Option<String>,
     pub active_index: usize,
 }
 
@@ -1869,14 +1874,35 @@ impl ScaleForm {
         "process (1 container, N workers)",
         "pod (N containers, 1 worker each)",
     ];
+    pub const STRATEGY_OPTIONS: &'static [&'static str] = &[
+        "blue-green (atomic cutover)",
+        "rolling (capped maxSurge)",
+    ];
 
-    pub fn new(instance_id: &str, count: u32, mode: &str, port_step: u16) -> Self {
+    pub fn new(
+        instance_id: &str,
+        count: u32,
+        mode: &str,
+        port_step: u16,
+        hash: Option<&str>,
+        strategy: Option<&str>,
+        max_surge: Option<u32>,
+    ) -> Self {
         let default_mode = if mode.eq_ignore_ascii_case("pod") {
             Self::MODE_OPTIONS[1]
         } else {
             Self::MODE_OPTIONS[0]
         };
         let options = Self::MODE_OPTIONS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect::<Vec<_>>();
+        let default_strategy = if strategy.is_some_and(|s| s.eq_ignore_ascii_case("rolling")) {
+            Self::STRATEGY_OPTIONS[1]
+        } else {
+            Self::STRATEGY_OPTIONS[0]
+        };
+        let strat_options = Self::STRATEGY_OPTIONS
             .iter()
             .map(|s| (*s).to_string())
             .collect::<Vec<_>>();
@@ -1887,6 +1913,11 @@ impl ScaleForm {
             mode: SelectField::new(options, default_mode),
             port_step: InputField::new(std::cmp::max(port_step, 1).to_string()),
             port_step_error: None,
+            hash: InputField::new(hash.unwrap_or("none").to_string()),
+            hash_error: None,
+            strategy: SelectField::new(strat_options, default_strategy),
+            max_surge: InputField::new(max_surge.unwrap_or(1).max(1).to_string()),
+            max_surge_error: None,
             active_index: 0,
         }
     }
@@ -1907,6 +1938,23 @@ impl ScaleForm {
         self.port_step.value.trim().parse::<u16>().unwrap_or(1)
     }
 
+    pub fn selected_hash(&self) -> &str {
+        let trimmed = self.hash.value.trim();
+        if trimmed.is_empty() { "none" } else { trimmed }
+    }
+
+    pub fn selected_strategy(&self) -> &'static str {
+        if self.strategy.selected_idx == 1 {
+            "rolling"
+        } else {
+            "blue-green"
+        }
+    }
+
+    pub fn selected_max_surge(&self) -> u32 {
+        self.max_surge.value.trim().parse::<u32>().unwrap_or(1)
+    }
+
     pub fn validate(&mut self) -> bool {
         let mut ok = true;
         match self.count.value.trim().parse::<u32>() {
@@ -1923,6 +1971,20 @@ impl ScaleForm {
                 ok = false;
             }
         }
+        match aether_common::system::normalize_replica_hash_spec(&self.hash.value) {
+            Ok(_) => self.hash_error = None,
+            Err(err) => {
+                self.hash_error = Some(err);
+                ok = false;
+            }
+        }
+        match self.max_surge.value.trim().parse::<u32>() {
+            Ok(n) if (1..=32).contains(&n) => self.max_surge_error = None,
+            _ => {
+                self.max_surge_error = Some("Must be an integer between 1 and 32".to_string());
+                ok = false;
+            }
+        }
         ok
     }
 
@@ -1930,16 +1992,18 @@ impl ScaleForm {
         match index {
             0 => self.count_error = None,
             2 => self.port_step_error = None,
+            3 => self.hash_error = None,
+            5 => self.max_surge_error = None,
             _ => {}
         }
     }
 
     pub fn to_modal_spec(&self, display_name: &str) -> FormModalSpec<ClickAction> {
-        let is_submit = self.active_index == 3;
-        let is_cancel = self.active_index == 4;
+        let is_submit = self.active_index == 6;
+        let is_cancel = self.active_index == 7;
         let mut items = vec![
             FormModalItem::info(format!(
-                "  Instance: {}  (Zero-downtime Blue-Green cutover)",
+                "  Instance: {}  (routing-only changes apply with zero restart)",
                 display_name
             )),
             FormModalItem::input(0, "  Replica Count (1-32):    ", &self.count, 10, self.active_index == 0),
@@ -1965,16 +2029,47 @@ impl ScaleForm {
         if let Some(ref err) = self.port_step_error {
             items.push(FormModalItem::info(format!("    ! {}", err)));
         }
+        items.push(FormModalItem::input(
+            3,
+            "  Sticky Hash:             ",
+            &self.hash,
+            34,
+            self.active_index == 3,
+        ));
+        items.push(FormModalItem::info(
+            "    (none | ip | header:X-Tenant-Id | cookie:session_id)",
+        ));
+        if let Some(ref err) = self.hash_error {
+            items.push(FormModalItem::info(format!("    ! {}", err)));
+        }
+        items.push(FormModalItem::select(
+            4,
+            "  Strategy (pod mode):     ",
+            &self.strategy,
+            34,
+            self.active_index == 4,
+            2,
+        ));
+        items.push(FormModalItem::input(
+            5,
+            "  Max Surge (rolling):     ",
+            &self.max_surge,
+            10,
+            self.active_index == 5,
+        ));
+        if let Some(ref err) = self.max_surge_error {
+            items.push(FormModalItem::info(format!("    ! {}", err)));
+        }
         items.push(FormModalItem::info(
             "  [Enter/Tab] Next  [Space] Dropdown  [Esc] Cancel",
         ));
-        build_modal_spec(74, " SCALE REPLICAS ", items, false, is_submit, is_cancel)
+        build_modal_spec(76, " SCALE REPLICAS ", items, false, is_submit, is_cancel)
     }
 }
 
 impl FormModel for ScaleForm {
     fn field_count(&self) -> usize {
-        5
+        8
     }
 
     fn active_index(&self) -> usize {
@@ -1982,20 +2077,25 @@ impl FormModel for ScaleForm {
     }
 
     fn set_active_index(&mut self, index: usize) {
-        self.active_index = index.min(4);
+        self.active_index = index.min(7);
     }
 
     fn field_at_mut(&mut self, index: usize) -> FormField<'_> {
         match index {
             0 => FormField::Input(&mut self.count),
             1 => FormField::Select(&mut self.mode),
-            _ => FormField::Input(&mut self.port_step),
+            2 => FormField::Input(&mut self.port_step),
+            3 => FormField::Input(&mut self.hash),
+            4 => FormField::Select(&mut self.strategy),
+            _ => FormField::Input(&mut self.max_surge),
         }
     }
 
     fn open_dropdown(&mut self) -> Option<&mut SelectField> {
         if self.mode.is_open {
             Some(&mut self.mode)
+        } else if self.strategy.is_open {
+            Some(&mut self.strategy)
         } else {
             None
         }
@@ -2631,10 +2731,21 @@ mod tests {
 
     #[test]
     fn test_scale_form_validation_and_payload() {
-        let mut form = ScaleForm::new("app3", 3, "pod", 2);
+        let mut form = ScaleForm::new(
+            "app3",
+            3,
+            "pod",
+            2,
+            Some("header:X-Tenant-Id"),
+            Some("rolling"),
+            Some(2),
+        );
         assert_eq!(form.selected_count(), 3);
         assert_eq!(form.selected_mode(), "pod");
         assert_eq!(form.selected_port_step(), 2);
+        assert_eq!(form.selected_hash(), "header:X-Tenant-Id");
+        assert_eq!(form.selected_strategy(), "rolling");
+        assert_eq!(form.selected_max_surge(), 2);
         assert!(form.validate());
 
         form.count.value = "0".to_string();
@@ -2648,8 +2759,16 @@ mod tests {
         assert!(!form.validate());
         assert!(form.port_step_error.is_some());
         form.port_step.value = "1".to_string();
+        form.hash.value = "invalid:spec".to_string();
+        assert!(!form.validate());
+        assert!(form.hash_error.is_some());
+        form.hash.value = "cookie:aether_sticky".to_string();
+        form.max_surge.value = "0".to_string();
+        assert!(!form.validate());
+        form.max_surge.value = "1".to_string();
         form.mode.selected_idx = 0;
         assert!(form.validate());
         assert_eq!(form.selected_mode(), "process");
+        assert_eq!(form.selected_hash(), "cookie:aether_sticky");
     }
 }

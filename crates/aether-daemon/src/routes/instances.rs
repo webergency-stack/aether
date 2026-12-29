@@ -2651,6 +2651,11 @@ pub struct ScaleInstancePayload {
     pub count: u32,
     pub mode: Option<String>,
     pub port_step: Option<u16>,
+    /// `None` = keep existing, `Some(None)` = clear, `Some(Some(canonical))` = set.
+    pub hash: Option<Option<String>>,
+    pub hash_error: Option<String>,
+    pub strategy: Option<String>,
+    pub max_surge: Option<u32>,
 }
 
 impl FromJson for ScaleInstancePayload {
@@ -2658,11 +2663,50 @@ impl FromJson for ScaleInstancePayload {
         let port_step = val
             .get_as_opt::<u16>("portStep")?
             .or(val.get_as_opt::<u16>("port_step")?);
+        let max_surge = val
+            .get_as_opt::<u32>("maxSurge")?
+            .or(val.get_as_opt::<u32>("max_surge")?);
+        let strategy = val.get_as_opt::<String>("strategy")?;
+
+        let raw_hash = if let Some(h) = val
+            .get_as_opt::<String>("stickyHeader")?
+            .or(val.get_as_opt::<String>("sticky_header")?)
+        {
+            Some(if h.trim().is_empty() {
+                "none".to_string()
+            } else {
+                format!("header:{}", h.trim())
+            })
+        } else if let Some(c) = val
+            .get_as_opt::<String>("stickyCookie")?
+            .or(val.get_as_opt::<String>("sticky_cookie")?)
+        {
+            Some(if c.trim().is_empty() {
+                "none".to_string()
+            } else {
+                format!("cookie:{}", c.trim())
+            })
+        } else {
+            val.get_as_opt::<String>("hash")?
+        };
+
+        let (hash, hash_error) = match raw_hash {
+            None => (None, None),
+            Some(r) => match system::normalize_replica_hash_spec(&r) {
+                Ok(norm) => (Some(norm), None),
+                Err(err) => (None, Some(err)),
+            },
+        };
+
         Ok(ScaleInstancePayload {
             id: val.get_as("id")?,
             count: val.get_or_default("count"),
             mode: val.get_as_opt("mode")?,
             port_step,
+            hash,
+            hash_error,
+            strategy,
+            max_surge,
         })
     }
 }
@@ -2736,6 +2780,48 @@ pub async fn handle_scale_instance(
         )
             .into_response();
     }
+    if let Some(ref err) = payload.hash_error {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ActionResponse {
+                success: false,
+                error: Some(err.clone()),
+            }),
+        )
+            .into_response();
+    }
+    if let Some(ms) = payload.max_surge
+        && !(1..=32).contains(&ms)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ActionResponse {
+                success: false,
+                error: Some("maxSurge must be between 1 and 32".to_string()),
+            }),
+        )
+            .into_response();
+    }
+    let normalized_strategy = match payload.strategy.as_deref() {
+        None => None,
+        Some(raw) => {
+            let lower = raw.trim().to_ascii_lowercase();
+            if lower != "blue-green" && lower != "rolling" {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ActionResponse {
+                        success: false,
+                        error: Some(format!(
+                            "Invalid strategy '{}'. Expected 'blue-green' or 'rolling'.",
+                            raw
+                        )),
+                    }),
+                )
+                    .into_response();
+            }
+            Some(lower)
+        }
+    };
 
     let id = match resolve_valid_instance_id(&payload.id) {
         Ok(id) => id,
@@ -2771,6 +2857,9 @@ pub async fn handle_scale_instance(
     let mode_req = payload.mode.clone();
     let count_for_scale = payload.count;
     let step_req = payload.port_step;
+    let hash_req = payload.hash.clone();
+    let strategy_req = normalized_strategy.clone();
+    let max_surge_req = payload.max_surge;
     let scale_prep = spawn_blocking(move || {
         let _g = reg_lock_prep.lock().unwrap_or_else(|e| e.into_inner());
         let mut registry = system::load_instance_registry();
@@ -2817,14 +2906,38 @@ pub async fn handle_scale_instance(
             .or_else(|| sb.replicas.as_ref().map(|r| r.port_step))
             .filter(|&s| s > 0)
             .unwrap_or(1);
-        let hash = sb.replicas.as_ref().and_then(|r| r.hash.clone());
 
-        sb.replicas = Some(system::ReplicasConfig {
+        if mode == "process" && count_for_scale > 1
+            && let Err(port_err) = system::validate_process_mode_ports(&sb.ports, count_for_scale, port_step)
+        {
+            return Err((StatusCode::BAD_REQUEST, port_err));
+        }
+
+        let hash = match hash_req {
+            Some(explicit) => explicit,
+            None => sb.replicas.as_ref().and_then(|r| r.hash.clone()),
+        };
+        let strategy = strategy_req.or_else(|| sb.replicas.as_ref().and_then(|r| r.strategy.clone()));
+        let max_surge = max_surge_req.or_else(|| sb.replicas.as_ref().and_then(|r| r.max_surge));
+
+        let needs_restart = match prev_replicas.as_ref() {
+            Some(prev) => {
+                prev.count != count_for_scale
+                    || prev.mode != mode
+                    || prev.port_step != port_step
+            }
+            None => count_for_scale > 1,
+        };
+
+        let new_cfg = system::ReplicasConfig {
             count: count_for_scale,
             mode: mode.clone(),
             port_step,
-            hash,
-        });
+            hash: hash.clone(),
+            strategy: strategy.clone(),
+            max_surge,
+        };
+        sb.replicas = Some(new_cfg.clone());
 
         let image = entry.resolved_image();
         let instances_path = system::get_instances_path();
@@ -2840,23 +2953,16 @@ pub async fn handle_scale_instance(
             && let ConfigValue::Object(ref mut obj) = config_val
         {
             obj.remove("variables");
-            obj.insert(
-                "replicas".to_string(),
-                json!({
-                    "count": count_for_scale,
-                    "mode": mode,
-                    "portStep": port_step,
-                }),
-            );
+            obj.insert("replicas".to_string(), new_cfg.to_json());
             let _ = std::fs::write(&config_path, json_engine::to_string_pretty(&config_val));
         }
         system::save_instance_registry(&registry);
-        Ok((mode, image, prev_replicas, prev_config_json))
+        Ok((mode, image, prev_replicas, prev_config_json, needs_restart, hash, strategy, max_surge))
     })
     .await;
 
-    let (mode, image, prev_replicas, prev_config_json) = match scale_prep {
-        Ok(Ok(quad)) => quad,
+    let (mode, image, prev_replicas, prev_config_json, needs_restart, eff_hash, eff_strategy, eff_max_surge) = match scale_prep {
+        Ok(Ok(tuple)) => tuple,
         Ok(Err((status, err))) => {
             unmark_instance_updating(&state, &id);
             return (
@@ -2885,6 +2991,56 @@ pub async fn handle_scale_instance(
     let is_running = fast_procs
         .iter()
         .any(|p| system::container::matches_instance_process(&p.command, &id, None));
+
+    // Zero-restart live update when only routing/strategy metadata changed on a running instance.
+    if is_running && !needs_restart {
+        unmark_instance_updating(&state, &id);
+        let reg = system::load_instance_registry();
+        if let Some(e) = reg.get(&id) {
+            system::notify_instance_service_state(&id, e, system::IngressServiceState::Ready);
+        } else {
+            system::notify_ingress_reload();
+        }
+        system::log_audit(
+            "INSTANCE_SCALE",
+            "client",
+            Some(&id),
+            "SUCCESS",
+            None,
+            Some(json!({
+                "count": payload.count,
+                "mode": mode,
+                "hash": eff_hash,
+                "strategy": eff_strategy,
+                "maxSurge": eff_max_surge,
+                "zeroRestart": true
+            })),
+        );
+        sync_instance_state(&state).await;
+        if query.stream.unwrap_or(false) {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let line1 = json!({
+                "stage": "Completed",
+                "message": format!(
+                    "Updated replica routing/policy live for '{}' (zero restart, hash: {})",
+                    id,
+                    eff_hash.as_deref().unwrap_or("none")
+                ),
+                "percent": 100
+            })
+            .to_string();
+            let line2 = json!({ "success": true }).to_string();
+            let _ = tx.send(line1);
+            let _ = tx.send(line2);
+            return Response::ndjson_lines(rx);
+        } else {
+            return Json(ActionResponse {
+                success: true,
+                error: None,
+            })
+            .into_response();
+        }
+    }
 
     if !is_running {
         unmark_instance_updating(&state, &id);
@@ -3918,6 +4074,12 @@ pub async fn handle_update_instance_ports(
             .get_mut(&id_task)
             .ok_or_else(|| format!("Instance '{}' not found", id_task))?;
         if let Some(ref mut sb) = entry.sandbox {
+            if let Some(ref rep) = sb.replicas
+                && (rep.mode == "process" || rep.mode == "shared")
+                && rep.count > 1
+            {
+                system::validate_process_mode_ports(&ports_task, rep.count, rep.port_step)?;
+            }
             sb.ports = ports_task.clone();
         } else {
             return Err(format!("Instance '{}' has no sandbox configuration", id_task));
@@ -4014,5 +4176,34 @@ mod port_validation_tests {
         }))
         .unwrap();
         assert_eq!(p2.port_step, Some(5));
+
+        let p3 = ScaleInstancePayload::from_json(&json!({
+            "id": "app3",
+            "count": 3,
+            "stickyHeader": "X-Tenant-Id",
+            "strategy": "rolling",
+            "maxSurge": 2
+        }))
+        .unwrap();
+        assert_eq!(p3.hash, Some(Some("header:X-Tenant-Id".to_string())));
+        assert_eq!(p3.hash_error, None);
+        assert_eq!(p3.strategy.as_deref(), Some("rolling"));
+        assert_eq!(p3.max_surge, Some(2));
+
+        let p4 = ScaleInstancePayload::from_json(&json!({
+            "id": "app3",
+            "count": 3,
+            "stickyCookie": "aether_sticky"
+        }))
+        .unwrap();
+        assert_eq!(p4.hash, Some(Some("cookie:aether_sticky".to_string())));
+
+        let p5 = ScaleInstancePayload::from_json(&json!({
+            "id": "app3",
+            "count": 3,
+            "hash": "none"
+        }))
+        .unwrap();
+        assert_eq!(p5.hash, Some(None));
     }
 }
