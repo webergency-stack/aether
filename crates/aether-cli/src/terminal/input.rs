@@ -255,6 +255,12 @@ impl TerminalManager {
                         ActiveForm::UpdateInstance(f) => {
                             handle_click_field_generic(f, idx, click_x, start_x)
                         }
+                        ActiveForm::EnvMigration(f) => {
+                            handle_click_field_generic(f, idx, click_x, start_x)
+                        }
+                        ActiveForm::EnvEditor(f) => {
+                            handle_click_field_generic(f, idx, click_x, start_x)
+                        }
                         ActiveForm::PortVariables(f) => {
                             handle_click_field_generic(f, idx, click_x, start_x)
                         }
@@ -344,8 +350,26 @@ impl TerminalManager {
                             {
                                 let name = instance.id.clone();
                                 let version = update.version.value();
-                                self.execute_update_instance(&name, &version);
+                                self.start_update_instance_preview(&name, &version);
                             }
+                        }
+                        ActiveForm::EnvMigration(mig) => {
+                            let (vars, removes, ports) = mig.into_update_payload();
+                            self.execute_update_instance_reconciled(
+                                &mig.instance_id,
+                                &mig.target_version,
+                                Some(vars),
+                                if removes.is_empty() {
+                                    None
+                                } else {
+                                    Some(removes)
+                                },
+                                false,
+                                ports,
+                            );
+                        }
+                        ActiveForm::EnvEditor(editor) => {
+                            self.execute_save_env_editor(&editor);
                         }
                         ActiveForm::PortVariables(vars) => self.submit_port_variables(vars),
                     }
@@ -1102,6 +1126,21 @@ impl TerminalManager {
                 pkg_name = Some(f.package.value.trim().to_string());
             }
 
+            if let ActiveForm::EnvEditor(ref env_form) = *form
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code, KeyCode::Char('x') | KeyCode::Char('X'))
+            {
+                let editor = crate::editor::TextEditor::new(
+                    format!("instances/{}/.env", env_form.instance_id),
+                    env_form.to_raw_env(),
+                    "env".to_string(),
+                    false,
+                    Some(env_form.instance_id.clone()),
+                );
+                self.active_form = None;
+                self.editor_state = Some(editor);
+                return false;
+            }
             match form.handle_key(key) {
                 FormKeyResult::Consumed => {
                     if let ActiveForm::CreateInstance(f) = form
@@ -1125,8 +1164,26 @@ impl TerminalManager {
                             {
                                 let name = instance.id.clone();
                                 let version = update.version.value();
-                                self.execute_update_instance(&name, &version);
+                                self.start_update_instance_preview(&name, &version);
                             }
+                        }
+                        ActiveForm::EnvMigration(mig) => {
+                            let (vars, removes, ports) = mig.into_update_payload();
+                            self.execute_update_instance_reconciled(
+                                &mig.instance_id,
+                                &mig.target_version,
+                                Some(vars),
+                                if removes.is_empty() {
+                                    None
+                                } else {
+                                    Some(removes)
+                                },
+                                false,
+                                ports,
+                            );
+                        }
+                        ActiveForm::EnvEditor(editor) => {
+                            self.execute_save_env_editor(&editor);
                         }
                         ActiveForm::PortVariables(vars) => self.submit_port_variables(vars),
                     }
@@ -1723,23 +1780,25 @@ impl TerminalManager {
                         self.show_status("Fetching pod .env configuration...", 3000);
                         let client = self.client.clone();
                         let tx = self.task_tx.clone();
-                        std::thread::spawn(move || match client.fetch_instance_env_raw(&name) {
-                            Ok(content) => {
-                                let editor = crate::editor::TextEditor::new(
-                                    format!("instances/{}/.env", name),
-                                    content,
-                                    "env".to_string(),
-                                    false,
-                                    Some(name),
-                                );
-                                let _ = tx.send(TaskResult::OpenTextEditor(editor));
-                            }
-                            Err(err) => {
-                                let _ = tx.send(TaskResult::QuickActionComplete {
-                                    status_msg: format!("Error: {}", err),
-                                    duration_ms: 4000,
-                                    refresh: false,
-                                });
+                        std::thread::spawn(move || {
+                            let raw_example = client
+                                .fetch_instance_env_example_raw(&name)
+                                .unwrap_or_default();
+                            match client.fetch_instance_env_raw(&name) {
+                                Ok(raw_env) => {
+                                    let _ = tx.send(TaskResult::EnvEditorLoaded {
+                                        instance_id: name,
+                                        raw_env,
+                                        raw_example,
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = tx.send(TaskResult::QuickActionComplete {
+                                        status_msg: format!("Error: {}", err),
+                                        duration_ms: 4000,
+                                        refresh: false,
+                                    });
+                                }
                             }
                         });
                     }

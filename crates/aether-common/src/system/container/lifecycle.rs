@@ -509,6 +509,26 @@ pub fn update_instance_reconciled_with_progress(
     custom_ports: Option<std::collections::HashMap<String, String>>,
     progress: Option<ProgressCallback<'_>>,
 ) -> Result<(), String> {
+    update_instance_reconciled_full_with_progress(
+        instance_id,
+        new_version,
+        reconciled_vars,
+        None,
+        false,
+        custom_ports,
+        progress,
+    )
+}
+
+pub fn update_instance_reconciled_full_with_progress(
+    instance_id: &str,
+    new_version: &str,
+    reconciled_vars: Option<std::collections::HashMap<String, String>>,
+    remove_variables: Option<Vec<String>>,
+    prune_obsolete: bool,
+    custom_ports: Option<std::collections::HashMap<String, String>>,
+    progress: Option<ProgressCallback<'_>>,
+) -> Result<(), String> {
     crate::system::utils::validate_safe_identifier(instance_id)?;
     let resolved_version = resolve_instance_target_version(instance_id, new_version)?;
     let new_version = resolved_version.as_str();
@@ -605,38 +625,31 @@ pub fn update_instance_reconciled_with_progress(
     // 2. Resolve variables and ports through reconciliation
     let mut resolved_ports_override = custom_ports;
 
-    let final_variables = match reconciled_vars {
-        Some(vars) => {
-            let mut merged = current_vars.clone();
-            for (k, v) in vars {
-                merged.insert(k, v);
-            }
-            merged
+    let final_variables = {
+        let preview = crate::system::reconcile::compute_migration_preview(instance_id, new_version)?;
+        if resolved_ports_override.is_none()
+            && preview.port_diff.auto_migrated
+            && !preview.port_diff.auto_migrated_ports.is_empty()
+        {
+            resolved_ports_override = Some(preview.port_diff.auto_migrated_ports.clone());
         }
-        None => {
-            // Headless / non-interactive update: run preview diff and headless reconciliation
-            let preview =
-                crate::system::reconcile::compute_migration_preview(instance_id, new_version)?;
-            if resolved_ports_override.is_none()
-                && preview.port_diff.auto_migrated
-                && !preview.port_diff.auto_migrated_ports.is_empty()
-            {
-                resolved_ports_override = Some(preview.port_diff.auto_migrated_ports.clone());
-            }
 
-            match crate::system::reconcile::reconcile_variables_headless(
-                &preview,
-                &current_vars,
-                &std::collections::HashMap::new(),
-            ) {
-                Ok(vars) => vars,
-                Err(missing) => {
-                    return Err(format!(
-                        "Cannot update instance '{}' non-interactively: missing required configuration variables without defaults: [{}]. Please supply them via --env or run interactively.",
-                        instance_id,
-                        missing.join(", ")
-                    ));
-                }
+        let overrides = reconciled_vars.unwrap_or_default();
+        let removes = remove_variables.unwrap_or_default();
+        match crate::system::reconcile::reconcile_variables_with_options(
+            &preview,
+            &current_vars,
+            &overrides,
+            &removes,
+            prune_obsolete,
+        ) {
+            Ok(vars) => vars,
+            Err(missing) => {
+                return Err(format!(
+                    "Cannot update instance '{}' non-interactively: missing required configuration variables without defaults: [{}]. Please supply them via --env or run interactively.",
+                    instance_id,
+                    missing.join(", ")
+                ));
             }
         }
     };

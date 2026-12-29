@@ -1,6 +1,6 @@
 use crate::terminal::forms::{
-    ActiveForm, CreateInstanceForm, OrganizationForm, PortVariableField, PortVariablesForm,
-    RegistryForm, SettingsForm,
+    ActiveForm, CreateInstanceForm, EnvEditorForm, OrganizationForm, PortVariableField,
+    PortVariablesForm, RegistryForm, SettingsForm,
 };
 use crate::terminal::{Activity, ActivityStep, TaskResult, TerminalManager};
 use std::io::{Write, stdout};
@@ -180,7 +180,62 @@ impl TerminalManager {
         });
     }
 
+    pub(crate) fn start_update_instance_preview(&mut self, name: &str, version: &str) {
+        if name.is_empty() || version.is_empty() || version == "(failed to fetch)" {
+            self.show_status("FAILED: INVALID INSTANCE OR VERSION.", 3000);
+            return;
+        }
+        self.show_status(
+            &format!("Checking env migration for v{}...", version),
+            3000,
+        );
+        let client = self.client.clone();
+        let tx = self.task_tx.clone();
+        let name_clone = name.to_string();
+        let version_clone = version.to_string();
+
+        std::thread::spawn(move || {
+            let resolved = match client.resolve_version(&name_clone, &version_clone) {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = tx.send(crate::terminal::TaskResult::UpdatePreviewFailed {
+                        instance_id: name_clone,
+                        error: err,
+                    });
+                    return;
+                }
+            };
+            match client.get_migration_preview(&name_clone, &resolved) {
+                Ok(preview) => {
+                    let _ = tx.send(crate::terminal::TaskResult::UpdatePreviewLoaded {
+                        instance_id: name_clone,
+                        target_version: resolved,
+                        preview,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(crate::terminal::TaskResult::UpdatePreviewFailed {
+                        instance_id: name_clone,
+                        error: err,
+                    });
+                }
+            }
+        });
+    }
+
     pub(crate) fn execute_update_instance(&mut self, name: &str, version: &str) {
+        self.execute_update_instance_reconciled(name, version, None, None, false, None);
+    }
+
+    pub(crate) fn execute_update_instance_reconciled(
+        &mut self,
+        name: &str,
+        version: &str,
+        variables: Option<std::collections::HashMap<String, String>>,
+        remove_variables: Option<Vec<String>>,
+        prune_obsolete: bool,
+        ports: Option<std::collections::HashMap<String, String>>,
+    ) {
         if name.is_empty() || version.is_empty() || version == "(failed to fetch)" {
             self.show_status("FAILED: INVALID INSTANCE OR VERSION.", 3000);
             return;
@@ -211,8 +266,16 @@ impl TerminalManager {
         let version_clone = version.to_string();
         let act_id_clone = act_id.clone();
 
-        std::thread::spawn(
-            move || match client.update_instance(&name_clone, &version_clone) {
+        std::thread::spawn(move || {
+            match client.update_instance_with_env_options(
+                &name_clone,
+                &version_clone,
+                variables,
+                remove_variables,
+                prune_obsolete,
+                ports,
+                |_| {},
+            ) {
                 Ok(_) => {
                     let _ = tx.send(crate::terminal::TaskResult::ActivitySuccess {
                         id: act_id_clone,
@@ -226,8 +289,53 @@ impl TerminalManager {
                         message: format!("Error: {}", err),
                     });
                 }
-            },
-        );
+            }
+        });
+    }
+
+    pub(crate) fn execute_save_env_editor(&mut self, form: &EnvEditorForm) {
+        let inst_id = form.instance_id.clone();
+        let raw_env = form.to_raw_env();
+        let do_restart = form.should_restart();
+        self.show_status("SAVING .ENV CONFIGURATION...", 3000);
+
+        let client = self.client.clone();
+        let tx = self.task_tx.clone();
+        std::thread::spawn(move || match client.save_instance_env_raw(&inst_id, &raw_env) {
+            Ok(_) => {
+                if do_restart {
+                    match client.restart_instance(&inst_id, Some("blue-green")) {
+                        Ok(()) => {
+                            let _ = tx.send(TaskResult::QuickActionComplete {
+                                status_msg: ".ENV SAVED & BLUE-GREEN RESTARTED".to_string(),
+                                duration_ms: 4000,
+                                refresh: true,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(TaskResult::QuickActionComplete {
+                                status_msg: format!(".env saved, restart failed: {}", e),
+                                duration_ms: 5000,
+                                refresh: true,
+                            });
+                        }
+                    }
+                } else {
+                    let _ = tx.send(TaskResult::QuickActionComplete {
+                        status_msg: ".ENV SAVED (RESTART TO APPLY)".to_string(),
+                        duration_ms: 4000,
+                        refresh: true,
+                    });
+                }
+            }
+            Err(err) => {
+                let _ = tx.send(TaskResult::QuickActionComplete {
+                    status_msg: format!("Error saving .env: {}", err),
+                    duration_ms: 4000,
+                    refresh: false,
+                });
+            }
+        });
     }
 
     pub(crate) fn execute_remove_instance(&mut self, name: &str) {

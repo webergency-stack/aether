@@ -202,6 +202,20 @@ pub enum TaskResult {
     OpenTextEditor(crate::editor::TextEditor),
     OpenCapabilitiesEditor(crate::capabilities::CapabilitiesEditor),
     OpenPortVariablesForm(forms::PortVariablesForm),
+    UpdatePreviewLoaded {
+        instance_id: String,
+        target_version: String,
+        preview: aether_common::system::MigrationPreview,
+    },
+    UpdatePreviewFailed {
+        instance_id: String,
+        error: String,
+    },
+    EnvEditorLoaded {
+        instance_id: String,
+        raw_env: String,
+        raw_example: String,
+    },
     QuickActionComplete {
         status_msg: String,
         duration_ms: u64,
@@ -697,6 +711,62 @@ impl TerminalManager {
             },
             TaskResult::OpenTextEditor(editor) => {
                 self.editor_state = Some(editor);
+            }
+            TaskResult::UpdatePreviewLoaded {
+                instance_id,
+                target_version,
+                preview,
+            } => {
+                let has_env_changes = !preview.variable_diffs.is_empty()
+                    || !preview.renames.is_empty()
+                    || !preview.default_changes.is_empty();
+                if !has_env_changes {
+                    let port_override = if preview.port_diff.auto_migrated
+                        && !preview.port_diff.auto_migrated_ports.is_empty()
+                    {
+                        Some(preview.port_diff.auto_migrated_ports)
+                    } else {
+                        None
+                    };
+                    self.execute_update_instance_reconciled(
+                        &instance_id,
+                        &target_version,
+                        None,
+                        None,
+                        false,
+                        port_override,
+                    );
+                } else {
+                    self.active_form = Some(ActiveForm::EnvMigration(
+                        forms::EnvMigrationForm::from_preview(&instance_id, &preview),
+                    ));
+                    self.show_status("REVIEW ENV MIGRATION BEFORE DEPLOY", 4000);
+                }
+            }
+            TaskResult::UpdatePreviewFailed {
+                instance_id: _,
+                error,
+            } => {
+                self.show_status(&format!("Preview failed: {}", error), 5000);
+            }
+            TaskResult::EnvEditorLoaded {
+                instance_id,
+                raw_env,
+                raw_example,
+            } => {
+                let is_running = self
+                    .instances
+                    .iter()
+                    .find(|i| i.id == instance_id)
+                    .map(|i| i.status.eq_ignore_ascii_case("RUNNING"))
+                    .unwrap_or(false);
+                self.active_form = Some(ActiveForm::EnvEditor(forms::EnvEditorForm::from_raw(
+                    &instance_id,
+                    &raw_env,
+                    &raw_example,
+                    is_running,
+                )));
+                self.show_status(".ENV SCHEMA LOADED", 2000);
             }
             TaskResult::OpenCapabilitiesEditor(cap_editor) => {
                 self.capabilities_state = Some(cap_editor);

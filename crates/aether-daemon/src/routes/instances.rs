@@ -1503,15 +1503,25 @@ pub struct UpdateInstancePayload {
     pub id: String,
     pub version: String,
     pub variables: Option<std::collections::HashMap<String, String>>,
+    pub remove_variables: Option<Vec<String>>,
+    pub prune_obsolete: Option<bool>,
     pub ports: Option<std::collections::HashMap<String, String>>,
 }
 
 impl FromJson for UpdateInstancePayload {
     fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
+        let remove_variables = val
+            .get_as_opt("removeVariables")?
+            .or(val.get_as_opt("remove_variables")?);
+        let prune_obsolete = val
+            .get_as_opt("pruneObsolete")?
+            .or(val.get_as_opt("prune_obsolete")?);
         Ok(UpdateInstancePayload {
             id: val.get_or_default("id"),
             version: val.get_or_default("version"),
             variables: val.get_as_opt("variables")?,
+            remove_variables,
+            prune_obsolete,
             ports: val.get_as_opt("ports")?,
         })
     }
@@ -1614,6 +1624,8 @@ pub async fn handle_update_instance(
     }
 
     let variables = payload.variables.clone();
+    let remove_variables = payload.remove_variables.clone();
+    let prune_obsolete = payload.prune_obsolete.unwrap_or(false);
     let ports = payload.ports.clone();
 
     broadcast_event(
@@ -1681,10 +1693,12 @@ pub async fn handle_update_instance(
                     let _ = tx_progress.send(line.to_string());
                 };
 
-                system::update_instance_reconciled_with_progress(
+                system::update_instance_reconciled_full_with_progress(
                     &id_inner,
                     &ver_inner,
                     variables,
+                    remove_variables,
+                    prune_obsolete,
                     ports,
                     Some(&progress_cb),
                 )
@@ -1779,10 +1793,12 @@ pub async fn handle_update_instance(
                 });
             };
 
-            system::update_instance_reconciled_with_progress(
+            system::update_instance_reconciled_full_with_progress(
                 &id_task,
                 &ver_task,
                 variables,
+                remove_variables,
+                prune_obsolete,
                 ports,
                 Some(&progress_cb),
             )

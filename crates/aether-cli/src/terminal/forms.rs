@@ -855,12 +855,655 @@ pub trait Form: FormModel + Clone {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvMigrationRenameRow {
+    pub old_key: String,
+    pub new_key: String,
+    pub field: InputField,
+    pub is_secret: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvMigrationNewRow {
+    pub key: String,
+    pub field: InputField,
+    pub is_required: bool,
+    pub is_secret: bool,
+    pub default_value: Option<String>,
+    pub suggested_from: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvMigrationDefaultRow {
+    pub key: String,
+    pub old_default: String,
+    pub new_default: String,
+    pub current_value: String,
+    pub is_custom: bool,
+    pub select: SelectField,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvMigrationObsoleteRow {
+    pub key: String,
+    pub current_value: String,
+    pub select: SelectField,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvMigrationForm {
+    pub instance_id: String,
+    pub current_version: String,
+    pub target_version: String,
+    pub is_downgrade: bool,
+    pub renames: Vec<EnvMigrationRenameRow>,
+    pub new_vars: Vec<EnvMigrationNewRow>,
+    pub default_changes: Vec<EnvMigrationDefaultRow>,
+    pub obsolete_vars: Vec<EnvMigrationObsoleteRow>,
+    pub port_override: Option<std::collections::HashMap<String, String>>,
+    pub reveal_secrets: bool,
+    pub active_index: usize,
+}
+
+impl EnvMigrationForm {
+    pub fn from_preview(
+        instance_id: &str,
+        preview: &aether_common::system::MigrationPreview,
+    ) -> Self {
+        let renames = preview
+            .renames
+            .iter()
+            .filter(|r| r.explicit)
+            .map(|r| {
+                let is_secret = aether_common::system::is_secret_env_key(&r.new_key);
+                let val = r.current_value.clone().unwrap_or_default();
+                let field = if is_secret {
+                    InputField::new_masked(val)
+                } else {
+                    InputField::new(val)
+                };
+                EnvMigrationRenameRow {
+                    old_key: r.old_key.clone(),
+                    new_key: r.new_key.clone(),
+                    field,
+                    is_secret,
+                }
+            })
+            .collect();
+
+        let mut new_vars: Vec<EnvMigrationNewRow> = preview
+            .variable_diffs
+            .iter()
+            .filter(|d| d.change_type == aether_common::system::VariableChangeType::New)
+            .map(|d| {
+                let is_secret = aether_common::system::is_secret_env_key(&d.key);
+                let initial = d.default_value.clone().unwrap_or_default();
+                let field = if is_secret {
+                    InputField::new_masked(initial)
+                } else {
+                    InputField::new(initial)
+                };
+                let suggested_from = preview
+                    .renames
+                    .iter()
+                    .find(|r| !r.explicit && r.new_key == d.key)
+                    .map(|r| r.old_key.clone());
+                EnvMigrationNewRow {
+                    key: d.key.clone(),
+                    field,
+                    is_required: d.is_required,
+                    is_secret,
+                    default_value: d.default_value.clone(),
+                    suggested_from,
+                    error: None,
+                }
+            })
+            .collect();
+        new_vars.sort_by(|a, b| b.is_required.cmp(&a.is_required).then_with(|| a.key.cmp(&b.key)));
+
+        let default_changes = preview
+            .default_changes
+            .iter()
+            .map(|dc| EnvMigrationDefaultRow {
+                key: dc.key.clone(),
+                old_default: dc.old_default.clone(),
+                new_default: dc.new_default.clone(),
+                current_value: dc.current_value.clone().unwrap_or_default(),
+                is_custom: dc.is_custom,
+                select: SelectField::new(
+                    vec!["Keep current".to_string(), "Adopt new default".to_string()],
+                    "Keep current",
+                ),
+            })
+            .collect();
+
+        let obsolete_vars = preview
+            .variable_diffs
+            .iter()
+            .filter(|d| d.change_type == aether_common::system::VariableChangeType::Obsolete)
+            .map(|d| EnvMigrationObsoleteRow {
+                key: d.key.clone(),
+                current_value: d.current_value.clone().unwrap_or_default(),
+                select: SelectField::new(
+                    vec!["Drop".to_string(), "Keep".to_string()],
+                    "Drop",
+                ),
+            })
+            .collect();
+
+        let port_override = if preview.port_diff.auto_migrated
+            && !preview.port_diff.auto_migrated_ports.is_empty()
+        {
+            Some(preview.port_diff.auto_migrated_ports.clone())
+        } else {
+            None
+        };
+
+        Self {
+            instance_id: instance_id.to_string(),
+            current_version: preview.current_version.clone(),
+            target_version: preview.target_version.clone(),
+            is_downgrade: preview.is_downgrade,
+            renames,
+            new_vars,
+            default_changes,
+            obsolete_vars,
+            port_override,
+            reveal_secrets: false,
+            active_index: 0,
+        }
+    }
+
+    fn interactive_count(&self) -> usize {
+        self.renames.len()
+            + self.new_vars.len()
+            + self.default_changes.len()
+            + self.obsolete_vars.len()
+    }
+
+    pub fn toggle_reveal_secrets(&mut self) {
+        self.reveal_secrets = !self.reveal_secrets;
+        let masked = !self.reveal_secrets;
+        for r in &mut self.renames {
+            if r.is_secret {
+                r.field.masked = masked;
+            }
+        }
+        for n in &mut self.new_vars {
+            if n.is_secret {
+                n.field.masked = masked;
+            }
+        }
+    }
+
+    pub fn map_focused_from_obsolete(&mut self) -> bool {
+        let ren_len = self.renames.len();
+        let new_len = self.new_vars.len();
+        if self.active_index < ren_len || self.active_index >= ren_len + new_len {
+            return false;
+        }
+        let n_idx = self.active_index - ren_len;
+        let suggested = self.new_vars[n_idx].suggested_from.clone();
+        let obs_pos = suggested
+            .as_deref()
+            .and_then(|s| self.obsolete_vars.iter().position(|o| o.key == s))
+            .or_else(|| if !self.obsolete_vars.is_empty() { Some(0) } else { None });
+        if let Some(pos) = obs_pos {
+            let val = self.obsolete_vars[pos].current_value.clone();
+            self.new_vars[n_idx].field.value = val;
+            self.new_vars[n_idx].field.move_end();
+            self.new_vars[n_idx].error = None;
+            self.obsolete_vars[pos].select.selected_idx = 0; // Drop
+            self.obsolete_vars[pos].select.active_idx = 0;
+            return true;
+        }
+        false
+    }
+
+    pub fn validate(&mut self) -> bool {
+        let mut ok = true;
+        for n in &mut self.new_vars {
+            n.error = None;
+            if n.is_required && n.field.value.trim().is_empty() {
+                n.error = Some("Required variable cannot be empty".to_string());
+                ok = false;
+            }
+        }
+        ok
+    }
+
+    pub fn clear_error_at(&mut self, index: usize) {
+        let ren_len = self.renames.len();
+        if index >= ren_len && index < ren_len + self.new_vars.len() {
+            self.new_vars[index - ren_len].error = None;
+        }
+    }
+
+    pub fn into_update_payload(
+        &self,
+    ) -> (
+        std::collections::HashMap<String, String>,
+        Vec<String>,
+        Option<std::collections::HashMap<String, String>>,
+    ) {
+        let mut vars = std::collections::HashMap::new();
+        let mut removes = Vec::new();
+
+        for r in &self.renames {
+            vars.insert(r.new_key.clone(), r.field.value.clone());
+            removes.push(r.old_key.clone());
+        }
+        for n in &self.new_vars {
+            vars.insert(n.key.clone(), n.field.value.clone());
+        }
+        for dc in &self.default_changes {
+            if dc.select.selected_idx == 1 {
+                vars.insert(dc.key.clone(), dc.new_default.clone());
+            }
+        }
+        for o in &self.obsolete_vars {
+            if o.select.selected_idx == 0 {
+                removes.push(o.key.clone());
+            }
+        }
+
+        (vars, removes, self.port_override.clone())
+    }
+
+    pub fn to_modal_spec(&self, instance_display_name: &str) -> FormModalSpec<ClickAction> {
+        let count = self.interactive_count();
+        let is_submit = self.active_index == count;
+        let is_cancel = self.active_index == count + 1;
+        let mut items = Vec::new();
+        let mut idx = 0usize;
+
+        let mode_label = if self.is_downgrade {
+            "Downgrade"
+        } else {
+            "Upgrade"
+        };
+        items.push(FormModalItem::info(format!(
+            "  {} {} (v{} -> v{})",
+            mode_label, instance_display_name, self.current_version, self.target_version
+        )));
+
+        if !self.renames.is_empty() {
+            items.push(FormModalItem::info(format!("  RENAMED ({})", self.renames.len())));
+            for r in &self.renames {
+                let prompt = format!("  ⇄ {}->{}: ", r.old_key, r.new_key);
+                items.push(FormModalItem::input(idx, prompt, &r.field, 32, self.active_index == idx));
+                idx += 1;
+            }
+        }
+
+        if !self.new_vars.is_empty() {
+            items.push(FormModalItem::info(format!("  NEW ({})", self.new_vars.len())));
+            for n in &self.new_vars {
+                let tag = if n.is_required { "*" } else { "+" };
+                let hint = if let Some(ref s) = n.suggested_from {
+                    format!(" ({}?)", s)
+                } else {
+                    String::new()
+                };
+                let prompt = format!("  {} {}{}: ", tag, n.key, hint);
+                items.push(
+                    FormModalItem::input(idx, prompt, &n.field, 32, self.active_index == idx)
+                        .with_error(n.error.clone()),
+                );
+                idx += 1;
+            }
+        }
+
+        if !self.default_changes.is_empty() {
+            items.push(FormModalItem::info(format!(
+                "  DEFAULT CHANGED ({})",
+                self.default_changes.len()
+            )));
+            for dc in &self.default_changes {
+                let prompt = format!(
+                    "  ~ {} ({}->{}): ",
+                    dc.key, dc.old_default, dc.new_default
+                );
+                items.push(FormModalItem::select(
+                    idx,
+                    prompt,
+                    &dc.select,
+                    24,
+                    self.active_index == idx,
+                    4,
+                ));
+                idx += 1;
+            }
+        }
+
+        if !self.obsolete_vars.is_empty() {
+            items.push(FormModalItem::info(format!(
+                "  OBSOLETE ({})",
+                self.obsolete_vars.len()
+            )));
+            for o in &self.obsolete_vars {
+                let preview_val =
+                    aether_common::system::mask_secret_value(&o.key, &o.current_value);
+                let prompt = format!("  - {} (={}): ", o.key, preview_val);
+                items.push(FormModalItem::select(
+                    idx,
+                    prompt,
+                    &o.select,
+                    16,
+                    self.active_index == idx,
+                    4,
+                ));
+                idx += 1;
+            }
+        }
+
+        items.push(FormModalItem::info(format!(
+            "  [Ctrl+M] Map obsolete  [Ctrl+R] {} secrets",
+            if self.reveal_secrets { "Mask" } else { "Reveal" }
+        )));
+
+        build_modal_spec(
+            78,
+            " ENV MIGRATION ",
+            items,
+            false,
+            is_submit,
+            is_cancel,
+        )
+    }
+}
+
+impl FormModel for EnvMigrationForm {
+    fn field_count(&self) -> usize {
+        self.interactive_count() + 2
+    }
+    fn active_index(&self) -> usize {
+        self.active_index
+    }
+    fn set_active_index(&mut self, index: usize) {
+        self.active_index = index;
+    }
+    fn field_at_mut(&mut self, index: usize) -> FormField<'_> {
+        let r_len = self.renames.len();
+        let n_len = self.new_vars.len();
+        let d_len = self.default_changes.len();
+        let o_len = self.obsolete_vars.len();
+        if index < r_len {
+            FormField::Input(&mut self.renames[index].field)
+        } else if index < r_len + n_len {
+            FormField::Input(&mut self.new_vars[index - r_len].field)
+        } else if index < r_len + n_len + d_len {
+            FormField::Select(&mut self.default_changes[index - r_len - n_len].select)
+        } else if index < r_len + n_len + d_len + o_len {
+            FormField::Select(&mut self.obsolete_vars[index - r_len - n_len - d_len].select)
+        } else if index == r_len + n_len + d_len + o_len {
+            FormField::Submit
+        } else {
+            FormField::Cancel
+        }
+    }
+    fn open_dropdown(&mut self) -> Option<&mut SelectField> {
+        for dc in &mut self.default_changes {
+            if dc.select.is_open {
+                return Some(&mut dc.select);
+            }
+        }
+        for o in &mut self.obsolete_vars {
+            if o.select.is_open {
+                return Some(&mut o.select);
+            }
+        }
+        None
+    }
+}
+
+impl Form for EnvMigrationForm {
+    fn validate_form(&mut self) -> bool {
+        self.validate()
+    }
+    fn clear_error_at(&mut self, index: usize) {
+        EnvMigrationForm::clear_error_at(self, index);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvRowStatus {
+    Ok,
+    Missing,
+    Obsolete,
+    Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvEditorRow {
+    pub key: String,
+    pub field: InputField,
+    pub status: EnvRowStatus,
+    pub is_secret: bool,
+    pub dropped: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvEditorForm {
+    pub instance_id: String,
+    pub rows: Vec<EnvEditorRow>,
+    pub apply_action: SelectField,
+    pub reveal_secrets: bool,
+    pub active_index: usize,
+}
+
+impl EnvEditorForm {
+    fn parse_kv(raw: &str) -> std::collections::BTreeMap<String, String> {
+        let mut map = std::collections::BTreeMap::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let key = k.trim();
+                if !key.is_empty() {
+                    map.insert(key.to_string(), v.trim().to_string());
+                }
+            } else {
+                map.insert(trimmed.to_string(), String::new());
+            }
+        }
+        map
+    }
+
+    pub fn from_raw(instance_id: &str, raw_env: &str, raw_example: &str, is_running: bool) -> Self {
+        let active = Self::parse_kv(raw_env);
+        let schema = Self::parse_kv(raw_example);
+        let mut all_keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        all_keys.extend(active.keys().cloned());
+        all_keys.extend(schema.keys().cloned());
+
+        let rows = all_keys
+            .into_iter()
+            .map(|key| {
+                let (val, status) = match (active.get(&key), schema.get(&key)) {
+                    (Some(v), Some(_)) => (v.clone(), EnvRowStatus::Ok),
+                    (None, Some(def)) => (def.clone(), EnvRowStatus::Missing),
+                    (Some(v), None) if schema.is_empty() => (v.clone(), EnvRowStatus::Custom),
+                    (Some(v), None) => (v.clone(), EnvRowStatus::Obsolete),
+                    (None, None) => (String::new(), EnvRowStatus::Custom),
+                };
+                let is_secret = aether_common::system::is_secret_env_key(&key);
+                let field = if is_secret {
+                    InputField::new_masked(val)
+                } else {
+                    InputField::new(val)
+                };
+                EnvEditorRow {
+                    key,
+                    field,
+                    status,
+                    is_secret,
+                    dropped: false,
+                }
+            })
+            .collect();
+
+        let default_apply = if is_running {
+            "Save & Blue-Green Restart"
+        } else {
+            "Save only"
+        };
+        let apply_action = SelectField::new(
+            vec![
+                "Save & Blue-Green Restart".to_string(),
+                "Save only".to_string(),
+            ],
+            default_apply,
+        );
+
+        Self {
+            instance_id: instance_id.to_string(),
+            rows,
+            apply_action,
+            reveal_secrets: false,
+            active_index: 0,
+        }
+    }
+
+    pub fn toggle_reveal_secrets(&mut self) {
+        self.reveal_secrets = !self.reveal_secrets;
+        let masked = !self.reveal_secrets;
+        for row in &mut self.rows {
+            if row.is_secret {
+                row.field.masked = masked;
+            }
+        }
+    }
+
+    pub fn toggle_drop_focused(&mut self) {
+        if let Some(row) = self.rows.get_mut(self.active_index) {
+            row.dropped = !row.dropped;
+        }
+    }
+
+    pub fn prune_all_obsolete(&mut self) {
+        for row in &mut self.rows {
+            if row.status == EnvRowStatus::Obsolete {
+                row.dropped = true;
+            }
+        }
+    }
+
+    pub fn to_raw_env(&self) -> String {
+        let mut out = String::new();
+        for row in &self.rows {
+            if !row.dropped {
+                out.push_str(&row.key);
+                out.push('=');
+                out.push_str(row.field.value.trim());
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    pub fn should_restart(&self) -> bool {
+        self.apply_action.selected_idx == 0
+    }
+
+    pub fn to_modal_spec(&self, instance_display_name: &str) -> FormModalSpec<ClickAction> {
+        let rows_len = self.rows.len();
+        let is_apply = self.active_index == rows_len;
+        let is_submit = self.active_index == rows_len + 1;
+        let is_cancel = self.active_index == rows_len + 2;
+
+        let mut items = Vec::with_capacity(rows_len + 3);
+        items.push(FormModalItem::info(format!(
+            "  Instance: {}  ({} keys)",
+            instance_display_name, rows_len
+        )));
+
+        for (i, row) in self.rows.iter().enumerate() {
+            let badge = if row.dropped {
+                "DROP"
+            } else {
+                match row.status {
+                    EnvRowStatus::Ok => "OK  ",
+                    EnvRowStatus::Missing => "MISS",
+                    EnvRowStatus::Obsolete => "OBSO",
+                    EnvRowStatus::Custom => "CUST",
+                }
+            };
+            let prompt = format!("  [{}] {}: ", badge, row.key);
+            items.push(FormModalItem::input(
+                i,
+                prompt,
+                &row.field,
+                34,
+                self.active_index == i,
+            ));
+        }
+
+        items.push(FormModalItem::select(
+            rows_len,
+            "  Apply mode: ",
+            &self.apply_action,
+            30,
+            is_apply,
+            4,
+        ));
+        items.push(FormModalItem::info(format!(
+            "  [Ctrl+D] Drop  [Ctrl+P] Prune obs  [Ctrl+R] {}  [Ctrl+X] Raw",
+            if self.reveal_secrets { "Mask" } else { "Reveal" }
+        )));
+
+        build_modal_spec(78, " EDIT .ENV (SCHEMA) ", items, false, is_submit, is_cancel)
+    }
+}
+
+impl FormModel for EnvEditorForm {
+    fn field_count(&self) -> usize {
+        self.rows.len() + 3
+    }
+    fn active_index(&self) -> usize {
+        self.active_index
+    }
+    fn set_active_index(&mut self, index: usize) {
+        self.active_index = index;
+    }
+    fn field_at_mut(&mut self, index: usize) -> FormField<'_> {
+        let r_len = self.rows.len();
+        if index < r_len {
+            FormField::Input(&mut self.rows[index].field)
+        } else if index == r_len {
+            FormField::Select(&mut self.apply_action)
+        } else if index == r_len + 1 {
+            FormField::Submit
+        } else {
+            FormField::Cancel
+        }
+    }
+    fn open_dropdown(&mut self) -> Option<&mut SelectField> {
+        if self.apply_action.is_open {
+            Some(&mut self.apply_action)
+        } else {
+            None
+        }
+    }
+}
+
+impl Form for EnvEditorForm {
+    fn validate_form(&mut self) -> bool {
+        true
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveForm {
     Settings(SettingsForm),
     Registry(RegistryForm),
     Org(OrganizationForm),
     CreateInstance(CreateInstanceForm),
     UpdateInstance(UpdateInstanceForm),
+    EnvMigration(EnvMigrationForm),
+    EnvEditor(EnvEditorForm),
     PortVariables(PortVariablesForm),
 }
 
@@ -883,6 +1526,8 @@ impl ActiveForm {
             ActiveForm::Org(f) => f.validate(),
             ActiveForm::CreateInstance(f) => f.validate(),
             ActiveForm::UpdateInstance(f) => f.validate(),
+            ActiveForm::EnvMigration(f) => f.validate(),
+            ActiveForm::EnvEditor(_) => true,
             ActiveForm::PortVariables(f) => f.validate(),
         }
     }
@@ -894,6 +1539,8 @@ impl ActiveForm {
             ActiveForm::Org(f) => f.clear_error_at(index),
             ActiveForm::CreateInstance(f) => f.clear_error_at(index),
             ActiveForm::UpdateInstance(f) => f.clear_error_at(index),
+            ActiveForm::EnvMigration(f) => f.clear_error_at(index),
+            ActiveForm::EnvEditor(_) => {}
             ActiveForm::PortVariables(f) => f.clear_error_at(index),
         }
     }
@@ -909,6 +1556,14 @@ impl ActiveForm {
                 let display_name = mgr.format_instance_display_name(&instance.id);
                 let package_name = instance.package.as_deref().unwrap_or("unknown");
                 Some(f.to_modal_spec(&display_name, package_name, &instance.version))
+            }
+            ActiveForm::EnvMigration(f) => {
+                let display_name = mgr.format_instance_display_name(&f.instance_id);
+                Some(f.to_modal_spec(&display_name))
+            }
+            ActiveForm::EnvEditor(f) => {
+                let display_name = mgr.format_instance_display_name(&f.instance_id);
+                Some(f.to_modal_spec(&display_name))
             }
             ActiveForm::PortVariables(f) => {
                 let display_name = mgr.format_instance_display_name(&f.instance_id);
@@ -932,6 +1587,40 @@ impl ActiveForm {
             ActiveForm::UpdateInstance(f) => {
                 map_key_result(handle_key_form_generic(f, key), ActiveForm::UpdateInstance)
             }
+            ActiveForm::EnvMigration(f) => {
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && let KeyCode::Char(c) = key.code
+                {
+                    if c == 'r' || c == 'R' {
+                        f.toggle_reveal_secrets();
+                        return FormKeyResult::Consumed;
+                    }
+                    if c == 'm' || c == 'M' {
+                        f.map_focused_from_obsolete();
+                        return FormKeyResult::Consumed;
+                    }
+                }
+                map_key_result(handle_key_form_generic(f, key), ActiveForm::EnvMigration)
+            }
+            ActiveForm::EnvEditor(f) => {
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && let KeyCode::Char(c) = key.code
+                {
+                    if c == 'r' || c == 'R' {
+                        f.toggle_reveal_secrets();
+                        return FormKeyResult::Consumed;
+                    }
+                    if c == 'd' || c == 'D' {
+                        f.toggle_drop_focused();
+                        return FormKeyResult::Consumed;
+                    }
+                    if c == 'p' || c == 'P' {
+                        f.prune_all_obsolete();
+                        return FormKeyResult::Consumed;
+                    }
+                }
+                map_key_result(handle_key_form_generic(f, key), ActiveForm::EnvEditor)
+            }
             ActiveForm::PortVariables(f) => {
                 map_key_result(handle_key_form_generic(f, key), ActiveForm::PortVariables)
             }
@@ -947,6 +1636,8 @@ impl FormModel for ActiveForm {
             ActiveForm::Org(f) => f.field_count(),
             ActiveForm::CreateInstance(f) => f.field_count(),
             ActiveForm::UpdateInstance(f) => f.field_count(),
+            ActiveForm::EnvMigration(f) => f.field_count(),
+            ActiveForm::EnvEditor(f) => f.field_count(),
             ActiveForm::PortVariables(f) => f.field_count(),
         }
     }
@@ -958,6 +1649,8 @@ impl FormModel for ActiveForm {
             ActiveForm::Org(f) => f.active_index(),
             ActiveForm::CreateInstance(f) => f.active_index(),
             ActiveForm::UpdateInstance(f) => f.active_index(),
+            ActiveForm::EnvMigration(f) => f.active_index(),
+            ActiveForm::EnvEditor(f) => f.active_index(),
             ActiveForm::PortVariables(f) => f.active_index(),
         }
     }
@@ -969,6 +1662,8 @@ impl FormModel for ActiveForm {
             ActiveForm::Org(f) => f.set_active_index(index),
             ActiveForm::CreateInstance(f) => f.set_active_index(index),
             ActiveForm::UpdateInstance(f) => f.set_active_index(index),
+            ActiveForm::EnvMigration(f) => f.set_active_index(index),
+            ActiveForm::EnvEditor(f) => f.set_active_index(index),
             ActiveForm::PortVariables(f) => f.set_active_index(index),
         }
     }
@@ -980,6 +1675,8 @@ impl FormModel for ActiveForm {
             ActiveForm::Org(f) => f.field_at_mut(index),
             ActiveForm::CreateInstance(f) => f.field_at_mut(index),
             ActiveForm::UpdateInstance(f) => f.field_at_mut(index),
+            ActiveForm::EnvMigration(f) => f.field_at_mut(index),
+            ActiveForm::EnvEditor(f) => f.field_at_mut(index),
             ActiveForm::PortVariables(f) => f.field_at_mut(index),
         }
     }
@@ -991,6 +1688,8 @@ impl FormModel for ActiveForm {
             ActiveForm::Org(f) => f.open_dropdown(),
             ActiveForm::CreateInstance(f) => f.open_dropdown(),
             ActiveForm::UpdateInstance(f) => f.open_dropdown(),
+            ActiveForm::EnvMigration(f) => f.open_dropdown(),
+            ActiveForm::EnvEditor(f) => f.open_dropdown(),
             ActiveForm::PortVariables(f) => f.open_dropdown(),
         }
     }
@@ -1260,5 +1959,93 @@ mod tests {
         );
         assert!(port_form.variables[0].error.is_none());
         assert!(port_form.validate());
+    }
+
+    #[test]
+    fn env_migration_and_schema_env_editor_forms() {
+        use aether_common::system::{
+            DefaultValueChange, MigrationPreview, PortDiff, VariableChangeType, VariableDiff,
+            VariableRename,
+        };
+        let preview = MigrationPreview {
+            instance_id: "inst1".to_string(),
+            current_version: "1.5.0".to_string(),
+            target_version: "1.6.0".to_string(),
+            is_downgrade: false,
+            has_history: false,
+            renames: vec![
+                VariableRename {
+                    old_key: "OLD_URL".to_string(),
+                    new_key: "NEW_URL".to_string(),
+                    current_value: Some("https://api.example".to_string()),
+                    explicit: true,
+                },
+                VariableRename {
+                    old_key: "OLD_TOKEN".to_string(),
+                    new_key: "API_TOKEN".to_string(),
+                    current_value: Some("tok-123456".to_string()),
+                    explicit: false,
+                },
+            ],
+            default_changes: vec![DefaultValueChange {
+                key: "GREETING".to_string(),
+                old_default: "hi-1".to_string(),
+                new_default: "hi-2".to_string(),
+                current_value: Some("custom".to_string()),
+                is_custom: true,
+            }],
+            variable_diffs: vec![
+                VariableDiff {
+                    key: "API_TOKEN".to_string(),
+                    change_type: VariableChangeType::New,
+                    current_value: None,
+                    default_value: None,
+                    historical_value: None,
+                    is_required: true,
+                },
+                VariableDiff {
+                    key: "OLD_TOKEN".to_string(),
+                    change_type: VariableChangeType::Obsolete,
+                    current_value: Some("tok-123456".to_string()),
+                    default_value: None,
+                    historical_value: None,
+                    is_required: false,
+                },
+            ],
+            port_diff: PortDiff::default(),
+        };
+
+        let mut mig = EnvMigrationForm::from_preview("inst1", &preview);
+        assert!(!mig.validate()); // API_TOKEN required & empty
+        assert!(mig.new_vars[0].is_secret && mig.new_vars[0].field.masked);
+        mig.toggle_reveal_secrets();
+        assert!(!mig.new_vars[0].field.masked);
+        mig.active_index = mig.renames.len(); // focus API_TOKEN
+        assert!(mig.map_focused_from_obsolete());
+        assert_eq!(mig.new_vars[0].field.value, "tok-123456");
+        assert!(mig.validate());
+        let (vars, removes, _) = mig.into_update_payload();
+        assert_eq!(vars.get("NEW_URL").map(String::as_str), Some("https://api.example"));
+        assert_eq!(vars.get("API_TOKEN").map(String::as_str), Some("tok-123456"));
+        assert!(removes.contains(&"OLD_URL".to_string()));
+        assert!(removes.contains(&"OLD_TOKEN".to_string()));
+
+        // EnvEditorForm status classification, prune obsolete, drop, serialize
+        let mut editor = EnvEditorForm::from_raw(
+            "inst1",
+            "SHARED=val\nOLD_KEY=dead\nSECRET_KEY=topsecret\n",
+            "SHARED=def\nMISSING_KEY=abc\nSECRET_KEY=\n",
+            true,
+        );
+        assert!(editor.should_restart());
+        assert_eq!(editor.rows.iter().find(|r| r.key == "SHARED").unwrap().status, EnvRowStatus::Ok);
+        assert_eq!(editor.rows.iter().find(|r| r.key == "MISSING_KEY").unwrap().status, EnvRowStatus::Missing);
+        assert_eq!(editor.rows.iter().find(|r| r.key == "OLD_KEY").unwrap().status, EnvRowStatus::Obsolete);
+        assert!(editor.rows.iter().find(|r| r.key == "SECRET_KEY").unwrap().is_secret);
+        editor.prune_all_obsolete();
+        let raw = editor.to_raw_env();
+        assert!(raw.contains("SHARED=val\n"));
+        assert!(raw.contains("MISSING_KEY=abc\n"));
+        assert!(!raw.contains("OLD_KEY="));
     }
 }

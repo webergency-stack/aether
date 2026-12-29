@@ -740,6 +740,31 @@ impl DaemonClient {
     where
         F: FnMut(&str),
     {
+        self.update_instance_with_env_options(
+            id,
+            version,
+            variables,
+            None,
+            false,
+            ports,
+            on_progress,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_instance_with_env_options<F>(
+        &self,
+        id: &str,
+        version: &str,
+        variables: Option<HashMap<String, String>>,
+        remove_variables: Option<Vec<String>>,
+        prune_obsolete: bool,
+        ports: Option<HashMap<String, String>>,
+        on_progress: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&str),
+    {
         let real_id = self
             .resolve_instance_id(id)
             .unwrap_or_else(|_| id.to_string());
@@ -749,6 +774,14 @@ impl DaemonClient {
         });
         if let Some(vars) = variables {
             payload["variables"] = vars.to_json();
+        }
+        if let Some(rem) = remove_variables
+            && !rem.is_empty()
+        {
+            payload["removeVariables"] = rem.to_json();
+        }
+        if prune_obsolete {
+            payload["pruneObsolete"] = ConfigValue::Bool(true);
         }
         if let Some(p) = ports {
             payload["ports"] = p.to_json();

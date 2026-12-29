@@ -60,19 +60,7 @@ fn build_cli_app() -> CliApp {
     .with_tui_mode(true)
     .with_config_ext("yml")
     .with_global_flag(token_flag())
-    .with_global_flag(FlagSpec::boolean(None, "json", "Output in JSON format"))
     .with_global_flag(FlagSpec::boolean(None, "yaml", "Output in YAML format"))
-    .with_global_flag(FlagSpec::value(
-        None,
-        "format",
-        "fmt",
-        "Output format (table, json, yaml, quiet)",
-    ))
-    .with_global_flag(FlagSpec::boolean(
-        Some('q'),
-        "quiet",
-        "Quiet mode (minimal ID/token output)",
-    ))
     // Instance Management
     .with_command(
         CommandSpec::new(
@@ -281,8 +269,26 @@ fn build_cli_app() -> CliApp {
             "KEY=VAL",
             "Supply environment variable override (repeatable)",
         ))
+        .with_flag(FlagSpec::value(
+            None,
+            "unset",
+            "KEY",
+            "Remove an environment variable (repeatable)",
+        ))
+        .with_flag(FlagSpec::value(
+            None,
+            "rename",
+            "OLD=NEW",
+            "Copy active value from OLD to NEW and remove OLD (repeatable)",
+        ))
+        .with_flag(FlagSpec::boolean(
+            None,
+            "prune-obsolete",
+            "Automatically drop obsolete variables absent from target .env.example",
+        ))
         .with_example("aether update pod-test latest")
-        .with_example("aether update pod-test 1.0.8 -y"),
+        .with_example("aether update pod-test 1.0.8 -y --prune-obsolete")
+        .with_example("aether update pod-test 1.0.8 --rename API_ENDPOINT=SERVICE_API_URL --unset LEGACY_FLAG"),
     )
     // Security & Firewall (Egress)
     .with_command(
@@ -3689,6 +3695,9 @@ fn handle_subcommands(args: &[String]) -> bool {
             }
             let mut positional = Vec::new();
             let mut explicit_vars = std::collections::HashMap::new();
+            let mut remove_vars: Vec<String> = Vec::new();
+            let mut rename_pairs: Vec<(String, String)> = Vec::new();
+            let mut prune_obsolete = false;
             let mut assume_yes = false;
             let mut custom_token = None;
 
@@ -3700,6 +3709,24 @@ fn handle_subcommands(args: &[String]) -> bool {
                         explicit_vars.insert(pair[..pos].to_string(), pair[pos + 1..].to_string());
                     }
                     i += 2;
+                } else if args[i] == "--unset" && i + 1 < args.len() {
+                    let key = args[i + 1].trim();
+                    if !key.is_empty() {
+                        remove_vars.push(key.to_string());
+                    }
+                    i += 2;
+                } else if args[i] == "--rename" && i + 1 < args.len() {
+                    if let Some((old_k, new_k)) = args[i + 1].split_once('=') {
+                        let ok = old_k.trim();
+                        let nk = new_k.trim();
+                        if !ok.is_empty() && !nk.is_empty() {
+                            rename_pairs.push((ok.to_string(), nk.to_string()));
+                        }
+                    }
+                    i += 2;
+                } else if args[i] == "--prune-obsolete" {
+                    prune_obsolete = true;
+                    i += 1;
                 } else if args[i] == "-y" || args[i] == "--yes" {
                     assume_yes = true;
                     i += 1;
@@ -3716,7 +3743,7 @@ fn handle_subcommands(args: &[String]) -> bool {
 
             if positional.is_empty() {
                 eprintln!(
-                    "Usage: aether update <instance_id> [new_version] [--env KEY=VAL] [-y|--yes] [--token <token>]\nRun 'aether help update' for more details."
+                    "Usage: aether update <instance_id> [new_version] [--env KEY=VAL] [--unset KEY] [--rename OLD=NEW] [--prune-obsolete] [-y|--yes] [--token <token>]\nRun 'aether help update' for more details."
                 );
                 std::process::exit(1);
             }
@@ -3766,12 +3793,43 @@ fn handle_subcommands(args: &[String]) -> bool {
                 }
             };
 
-            let (reconciled_vars, port_override) = if assume_yes {
-                // Headless mode
+            // Apply CLI --rename OLD=NEW against current env snapshot
+            if !rename_pairs.is_empty() {
+                let live_env: std::collections::HashMap<String, String> = client
+                    .fetch_instance_env_raw(inst_id)
+                    .map(|raw| parse_simple_env_lines(&raw))
+                    .unwrap_or_default();
+                for (old_k, new_k) in &rename_pairs {
+                    if !explicit_vars.contains_key(new_k)
+                        && let Some(val) = live_env.get(old_k).or_else(|| {
+                            preview
+                                .variable_diffs
+                                .iter()
+                                .find(|d| d.key == *old_k)
+                                .and_then(|d| d.current_value.as_ref())
+                        })
+                    {
+                        explicit_vars.insert(new_k.clone(), val.clone());
+                    }
+                    if !remove_vars.contains(old_k) {
+                        remove_vars.push(old_k.clone());
+                    }
+                }
+            }
+
+            let (reconciled_vars, mut merged_removes, port_override) = if assume_yes {
+                // Headless mode (explicit `# @renamed-from` directives carry over automatically)
+                let explicit_rename_targets: std::collections::HashSet<&str> = preview
+                    .renames
+                    .iter()
+                    .filter(|r| r.explicit && r.current_value.is_some())
+                    .map(|r| r.new_key.as_str())
+                    .collect();
                 let mut missing = Vec::new();
                 for diff in &preview.variable_diffs {
                     if diff.change_type == aether_common::system::VariableChangeType::New
                         && !explicit_vars.contains_key(&diff.key)
+                        && !explicit_rename_targets.contains(diff.key.as_str())
                     {
                         if let Some(ref def) = diff.default_value {
                             if def.is_empty() && diff.is_required {
@@ -3788,11 +3846,14 @@ fn handle_subcommands(args: &[String]) -> bool {
                         "\nError: Cannot perform non-interactive update. Missing required variables without defaults: [{}].",
                         missing.join(", ")
                     );
-                    eprintln!("Supply them using --env KEY=VALUE or run interactively without -y.");
+                    eprintln!(
+                        "Supply them using --env KEY=VALUE, map renames with --rename OLD=NEW, or run interactively without -y."
+                    );
                     std::process::exit(1);
                 }
                 (
                     Some(explicit_vars),
+                    Vec::new(),
                     if preview.port_diff.auto_migrated {
                         Some(preview.port_diff.auto_migrated_ports.clone())
                     } else {
@@ -3804,11 +3865,24 @@ fn handle_subcommands(args: &[String]) -> bool {
                 run_interactive_cli_merge(&preview, &explicit_vars)
             };
 
+            for k in remove_vars {
+                if !merged_removes.contains(&k) {
+                    merged_removes.push(k);
+                }
+            }
+            let removes_opt = if merged_removes.is_empty() {
+                None
+            } else {
+                Some(merged_removes)
+            };
+
             println!("\nApplying update to v{}...", new_version);
-            match client.update_instance_reconciled_with_progress(
+            match client.update_instance_with_env_options(
                 inst_id,
                 &new_version,
                 reconciled_vars,
+                removes_opt,
+                prune_obsolete,
                 port_override,
                 |msg| {
                     println!("  \x1b[36m-->\x1b[0m {}", msg);
@@ -4222,19 +4296,44 @@ fn print_prune_summary(res: &aether_common::system::PruneResult) {
 
 type StringMap = std::collections::HashMap<String, String>;
 
+fn parse_simple_env_lines(raw: &str) -> StringMap {
+    let mut map = std::collections::HashMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            if !key.is_empty() {
+                map.insert(key.to_string(), v.trim().to_string());
+            }
+        }
+    }
+    map
+}
+
 fn run_interactive_cli_merge(
     preview: &aether_common::system::MigrationPreview,
     explicit_vars: &StringMap,
-) -> (Option<StringMap>, Option<StringMap>) {
+) -> (Option<StringMap>, Vec<String>, Option<StringMap>) {
     let mut reconciled = std::collections::HashMap::new();
+    let mut remove_vars: Vec<String> = Vec::new();
+    let mut mapped_obsolete = std::collections::HashSet::new();
 
-    let total_changes = preview.variable_diffs.len();
+    let total_changes = preview.variable_diffs.len()
+        + preview.renames.iter().filter(|r| r.explicit).count()
+        + preview.default_changes.len();
     if total_changes == 0 && preview.port_diff.auto_migrated {
         println!(
             "No variable changes detected between v{} and v{}.",
             preview.current_version, preview.target_version
         );
-        return (None, Some(preview.port_diff.auto_migrated_ports.clone()));
+        return (
+            None,
+            Vec::new(),
+            Some(preview.port_diff.auto_migrated_ports.clone()),
+        );
     }
 
     println!("\n============================================================");
@@ -4251,21 +4350,100 @@ fn run_interactive_cli_merge(
         println!(" Mode: Upgrade");
     }
     println!(
-        " Found {} configuration variable difference(s):",
-        total_changes
+        " Found {} configuration change(s) ({} explicit rename(s), {} default change(s), {} diff(s)):",
+        total_changes,
+        preview.renames.iter().filter(|r| r.explicit).count(),
+        preview.default_changes.len(),
+        preview.variable_diffs.len()
     );
     println!("============================================================");
 
+    // 1. Explicit renames (`# @renamed-from`)
+    for ren in preview.renames.iter().filter(|r| r.explicit) {
+        let carried = ren.current_value.as_deref().unwrap_or("");
+        let masked = aether_common::system::mask_secret_value(&ren.new_key, carried);
+        println!(
+            "\n\x1b[36mRENAMED\x1b[0m: \x1b[1m{} -> {}\x1b[0m",
+            ren.old_key, ren.new_key
+        );
+        if let Some(val) = explicit_vars.get(&ren.new_key) {
+            println!(
+                "  Supplied via --env: {}",
+                aether_common::system::mask_secret_value(&ren.new_key, val)
+            );
+            reconciled.insert(ren.new_key.clone(), val.clone());
+        } else {
+            println!("  Carried value: {}", masked);
+            let input = prompt_input("  Press Enter to keep carried value, or enter new value", None)
+                .unwrap_or_default();
+            if input.is_empty() {
+                reconciled.insert(ren.new_key.clone(), carried.to_string());
+            } else {
+                reconciled.insert(ren.new_key.clone(), input);
+            }
+        }
+        remove_vars.push(ren.old_key.clone());
+        mapped_obsolete.insert(ren.old_key.clone());
+    }
+
+    // 2. Default-value drift in .env.example
+    for dc in &preview.default_changes {
+        let curr = dc.current_value.as_deref().unwrap_or("");
+        let curr_disp = aether_common::system::mask_secret_value(&dc.key, curr);
+        let old_disp = aether_common::system::mask_secret_value(&dc.key, &dc.old_default);
+        let new_disp = aether_common::system::mask_secret_value(&dc.key, &dc.new_default);
+        println!(
+            "\n\x1b[33mDEFAULT CHANGED\x1b[0m: \x1b[1m{}\x1b[0m ({} -> {})",
+            dc.key, old_disp, new_disp
+        );
+        println!(
+            "  Current active value: {} ({})",
+            curr_disp,
+            if dc.is_custom { "custom" } else { "old default" }
+        );
+        if let Some(val) = explicit_vars.get(&dc.key) {
+            reconciled.insert(dc.key.clone(), val.clone());
+            continue;
+        }
+        let choice = prompt_input(
+            "  Keep current [K], adopt new default [A], or enter custom value",
+            Some("K"),
+        )
+        .unwrap_or_else(|_| "K".to_string());
+        if choice.eq_ignore_ascii_case("a") {
+            reconciled.insert(dc.key.clone(), dc.new_default.clone());
+        } else if !choice.eq_ignore_ascii_case("k") {
+            reconciled.insert(dc.key.clone(), choice);
+        }
+    }
+
+    // 3. New / Modified / Obsolete diffs
+    let obsolete_values: std::collections::HashMap<String, String> = preview
+        .variable_diffs
+        .iter()
+        .filter(|d| d.change_type == aether_common::system::VariableChangeType::Obsolete)
+        .filter_map(|d| d.current_value.clone().map(|v| (d.key.clone(), v)))
+        .collect();
+
     for (idx, diff) in preview.variable_diffs.iter().enumerate() {
+        if diff.change_type == aether_common::system::VariableChangeType::Obsolete
+            && mapped_obsolete.contains(&diff.key)
+        {
+            continue;
+        }
+
         println!(
             "\n[{}/{}] Variable: \x1b[1m{}\x1b[0m",
             idx + 1,
-            total_changes,
+            preview.variable_diffs.len(),
             diff.key
         );
 
         if let Some(val) = explicit_vars.get(&diff.key) {
-            println!("  Supplied via --env: {}", val);
+            println!(
+                "  Supplied via --env: {}",
+                aether_common::system::mask_secret_value(&diff.key, val)
+            );
             reconciled.insert(diff.key.clone(), val.clone());
             continue;
         }
@@ -4276,15 +4454,53 @@ fn run_interactive_cli_merge(
                     "  Status: \x1b[32mNEW\x1b[0m variable required by v{}",
                     preview.target_version
                 );
+                let hint = preview
+                    .renames
+                    .iter()
+                    .find(|r| !r.explicit && r.new_key == diff.key && !mapped_obsolete.contains(&r.old_key));
+                if let Some(h) = hint {
+                    let hval = aether_common::system::mask_secret_value(
+                        &h.old_key,
+                        h.current_value.as_deref().unwrap_or(""),
+                    );
+                    println!(
+                        "  \x1b[36mHint:\x1b[0m Looks renamed from obsolete \x1b[1m{}\x1b[0m (= {}). Type 'm' to copy & drop old.",
+                        h.old_key, hval
+                    );
+                }
+
                 if let Some(ref def) = diff.default_value
                     && !def.is_empty()
                 {
-                    let val = prompt_input("  Accept default or type new value", Some(def))
-                        .unwrap_or_else(|_| def.clone());
-                    reconciled.insert(diff.key.clone(), val);
+                    let def_disp = aether_common::system::mask_secret_value(&diff.key, def);
+                    let val = prompt_input(
+                        &format!("  Accept default ({}) or type new value", def_disp),
+                        Some(def),
+                    )
+                    .unwrap_or_else(|_| def.clone());
+                    if val.eq_ignore_ascii_case("m")
+                        && let Some(h) = hint
+                        && let Some(old_val) = obsolete_values.get(&h.old_key)
+                    {
+                        reconciled.insert(diff.key.clone(), old_val.clone());
+                        remove_vars.push(h.old_key.clone());
+                        mapped_obsolete.insert(h.old_key.clone());
+                    } else {
+                        reconciled.insert(diff.key.clone(), val);
+                    }
                 } else {
                     loop {
-                        let val = prompt_input("  Enter value", None).unwrap_or_default();
+                        let val = prompt_input("  Enter value (or 'm' to map suggested obsolete)", None)
+                            .unwrap_or_default();
+                        if val.eq_ignore_ascii_case("m")
+                            && let Some(h) = hint
+                            && let Some(old_val) = obsolete_values.get(&h.old_key)
+                        {
+                            reconciled.insert(diff.key.clone(), old_val.clone());
+                            remove_vars.push(h.old_key.clone());
+                            mapped_obsolete.insert(h.old_key.clone());
+                            break;
+                        }
                         if !val.is_empty() || !diff.is_required {
                             reconciled.insert(diff.key.clone(), val);
                             break;
@@ -4303,8 +4519,14 @@ fn run_interactive_cli_merge(
                 println!(
                     "  Status: \x1b[33mMODIFIED\x1b[0m between current running pod and target version"
                 );
-                println!("  Current active value : {}", curr);
-                println!("  Historical / default : {}", hist);
+                println!(
+                    "  Current active value : {}",
+                    aether_common::system::mask_secret_value(&diff.key, curr)
+                );
+                println!(
+                    "  Historical / default : {}",
+                    aether_common::system::mask_secret_value(&diff.key, hist)
+                );
                 let choice = prompt_input(
                     "  Keep current [C], restore target [T], or enter custom value",
                     Some("C"),
@@ -4324,8 +4546,13 @@ fn run_interactive_cli_merge(
                     "  Status: \x1b[35mOBSOLETE\x1b[0m (present in running pod, but not defined in v{})",
                     preview.target_version
                 );
-                println!("  Current value: {}", curr);
-                if prompt_confirm("  Keep variable?", true).unwrap_or(true) {
+                println!(
+                    "  Current value: {}",
+                    aether_common::system::mask_secret_value(&diff.key, curr)
+                );
+                if prompt_confirm("  Drop obsolete variable?", true).unwrap_or(true) {
+                    remove_vars.push(diff.key.clone());
+                } else {
                     reconciled.insert(diff.key.clone(), curr.to_string());
                 }
             }
@@ -4344,7 +4571,7 @@ fn run_interactive_cli_merge(
         None
     };
 
-    (Some(reconciled), port_override)
+    (Some(reconciled), remove_vars, port_override)
 }
 
 fn main() {
