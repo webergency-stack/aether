@@ -195,6 +195,31 @@ fn build_npmrc_content(
     }
 }
 
+fn write_temp_npmrc(npmrc_content: &str) -> Result<TempFileGuard, String> {
+    let tmp_npmrc = std::env::temp_dir().join(format!(
+        ".aether-npmrc-{}-{}",
+        std::process::id(),
+        next_bundler_tmp_seq()
+    ));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&tmp_npmrc)
+        .map_err(|e| format!("Failed creating temp npmrc {:?}: {}", tmp_npmrc, e))?;
+    use std::io::Write;
+    f.write_all(npmrc_content.as_bytes())
+        .map_err(|e| format!("Failed writing temp npmrc {:?}: {}", tmp_npmrc, e))?;
+    f.sync_all()
+        .map_err(|e| format!("Failed syncing temp npmrc {:?}: {}", tmp_npmrc, e))?;
+    drop(f);
+    Ok(TempFileGuard(tmp_npmrc))
+}
+
 fn build_static_builder_args(
     container_name: &str,
     target_dir: &Path,
@@ -1263,6 +1288,19 @@ fn run_bundler_with_options(
         })
         .unwrap_or_else(|| "1.0.0".to_string());
 
+    let default_npm = aether_common::system::NpmConfig::default();
+    let npm_cfg = aether_config
+        .as_ref()
+        .map(|c| &c.npm)
+        .unwrap_or(&default_npm);
+    let env_npm_token = if rt_opts.use_env_npm_token {
+        env::var("NPM_TOKEN").ok()
+    } else {
+        None
+    };
+    let npmrc_content = build_npmrc_content(npm_cfg, env_npm_token.as_deref());
+    let use_npmrc_secret = npmrc_content.is_some();
+
     let (default_command, dockerfile_content) = build_dockerfile_and_default_command(
         &runtime_str,
         &pkg_name,
@@ -1271,6 +1309,7 @@ fn run_bundler_with_options(
         &build_dir,
         has_build_script,
         is_bun,
+        use_npmrc_secret,
     )?;
 
     let allowed_domains = container_cfg
@@ -1536,41 +1575,8 @@ fn run_bundler_with_options(
                 std::process::id(),
                 next_bundler_tmp_seq()
             );
-            let default_npm = aether_common::system::NpmConfig::default();
-            let npm_cfg = aether_config
-                .as_ref()
-                .map(|c| &c.npm)
-                .unwrap_or(&default_npm);
-            let env_npm_token = if rt_opts.use_env_npm_token {
-                env::var("NPM_TOKEN").ok()
-            } else {
-                None
-            };
-            let _npmrc_guard = if let Some(npmrc_content) =
-                build_npmrc_content(npm_cfg, env_npm_token.as_deref())
-            {
-                let tmp_npmrc = std::env::temp_dir().join(format!(
-                    ".aether-npmrc-{}-{}",
-                    std::process::id(),
-                    next_bundler_tmp_seq()
-                ));
-                let mut opts = fs::OpenOptions::new();
-                opts.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    opts.mode(0o600);
-                }
-                let mut f = opts
-                    .open(&tmp_npmrc)
-                    .map_err(|e| format!("Failed creating temp npmrc {:?}: {}", tmp_npmrc, e))?;
-                use std::io::Write;
-                f.write_all(npmrc_content.as_bytes())
-                    .map_err(|e| format!("Failed writing temp npmrc {:?}: {}", tmp_npmrc, e))?;
-                f.sync_all()
-                    .map_err(|e| format!("Failed syncing temp npmrc {:?}: {}", tmp_npmrc, e))?;
-                drop(f);
-                Some(TempFileGuard(tmp_npmrc))
+            let _npmrc_guard = if let Some(ref content) = npmrc_content {
+                Some(write_temp_npmrc(content)?)
             } else {
                 None
             };
@@ -1674,6 +1680,19 @@ fn run_bundler_with_options(
                 build_cmd.arg("--pull");
             }
 
+            let _npmrc_guard = if let Some(ref content) = npmrc_content {
+                let guard = write_temp_npmrc(content)?;
+                if build_tool == "docker" {
+                    build_cmd.env("DOCKER_BUILDKIT", "1");
+                }
+                build_cmd
+                    .arg("--secret")
+                    .arg(format!("id=npmrc,src={}", guard.0.display()));
+                Some(guard)
+            } else {
+                None
+            };
+
             build_cmd
                 .arg("-f")
                 .arg(&dockerfile_path)
@@ -1687,10 +1706,16 @@ fn run_bundler_with_options(
             } else {
                 "--pull "
             };
+            let secret_flag = if _npmrc_guard.is_some() {
+                "--secret id=npmrc,src=<ephemeral> "
+            } else {
+                ""
+            };
             println!(
-                "Executing: \x1b[90m{} build {}-f \"{}\" -t {} .\x1b[0m in {}",
+                "Executing: \x1b[90m{} build {}{}-f \"{}\" -t {} .\x1b[0m in {}",
                 build_tool,
                 pull_flag,
+                secret_flag,
                 dockerfile_path.display(),
                 image,
                 target_dir.display()
@@ -1948,6 +1973,7 @@ fn build_dockerfile_and_default_command(
     build_dir: &str,
     has_build_script: bool,
     is_bun: bool,
+    use_npmrc_secret: bool,
 ) -> Result<(Vec<String>, String), String> {
     let escaped_name = sanitize_dockerfile_env_value(pkg_name, "package name")?;
     let escaped_version = sanitize_dockerfile_env_value(pkg_version, "package version")?;
@@ -1967,21 +1993,28 @@ fn build_dockerfile_and_default_command(
         // Pure static sites are served directly from host disk via aether-ingress; no container image is built.
         let _ = has_build_script;
         let _ = is_bun;
+        let _ = use_npmrc_secret;
         default_command = Vec::new();
         dockerfile_content = String::new();
     } else if runtime_str == "bun" {
         default_command = vec!["bun".to_string(), "run".to_string(), main_file.to_string()];
         let cmd_json = webergency_stack_core::codec::json::to_string(&default_command);
+        let install_step = if use_npmrc_secret {
+            "RUN --mount=type=secret,id=npmrc NPM_CONFIG_USERCONFIG=/run/secrets/npmrc bun install --production\n"
+        } else {
+            "RUN bun install --production\n"
+        };
         dockerfile_content = format!(
             "FROM oven/bun:alpine\n\
             WORKDIR /app\n\
             {}COPY package*.json bun.lockb* ./\n\
-            RUN bun install --production\n\
+            {}\
             COPY . .\n\
             CMD {}\n",
-            env_instructions, cmd_json
+            env_instructions, install_step, cmd_json
         );
     } else if runtime_str == "deno" {
+        let _ = use_npmrc_secret;
         default_command = vec![
             "deno".to_string(),
             "run".to_string(),
@@ -1999,14 +2032,19 @@ fn build_dockerfile_and_default_command(
         );
     } else {
         default_command = vec!["node".to_string(), ".".to_string()];
+        let install_step = if use_npmrc_secret {
+            "RUN --mount=type=secret,id=npmrc NPM_CONFIG_USERCONFIG=/run/secrets/npmrc npm install --omit=dev\n"
+        } else {
+            "RUN npm install --omit=dev\n"
+        };
         dockerfile_content = format!(
             "FROM node:alpine\n\
             WORKDIR /app\n\
             {}COPY package*.json ./\n\
-            RUN npm install --omit=dev\n\
+            {}\
             COPY . .\n\
             CMD [\"node\", \".\"]\n",
-            env_instructions
+            env_instructions, install_step
         );
     }
 
@@ -2112,6 +2150,7 @@ mod tests {
                 "dist",
                 false,
                 false,
+                false,
             )
             .is_err()
         );
@@ -2124,6 +2163,7 @@ mod tests {
                 "index.js",
                 "../etc/passwd",
                 true,
+                false,
                 false,
             )
             .is_err()
@@ -2138,6 +2178,7 @@ mod tests {
                 "dist",
                 false,
                 false,
+                false,
             )
             .is_err()
         );
@@ -2150,10 +2191,46 @@ mod tests {
             "dist",
             false,
             true,
+            false,
         )
         .unwrap();
         assert_eq!(cmd, vec!["bun", "run", "src/index.ts"]);
         assert!(dockerfile.contains("CMD [\"bun\",\"run\",\"src/index.ts\"]"));
+        assert!(dockerfile.contains("RUN bun install --production\n"));
+        assert!(!dockerfile.contains("--mount=type=secret"));
+    }
+
+    #[test]
+    fn test_dockerfile_generation_with_npmrc_secret() {
+        let (_cmd, node_df) = build_dockerfile_and_default_command(
+            "node",
+            "@ramp-utils/test-aether-app-1",
+            "1.0.0",
+            "dist/index.js",
+            "dist",
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(node_df.contains(
+            "RUN --mount=type=secret,id=npmrc NPM_CONFIG_USERCONFIG=/run/secrets/npmrc npm install --omit=dev\n"
+        ));
+
+        let (_cmd, bun_df) = build_dockerfile_and_default_command(
+            "bun",
+            "@ramp-utils/test-aether-app-1",
+            "1.0.0",
+            "src/index.ts",
+            "dist",
+            false,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(bun_df.contains(
+            "RUN --mount=type=secret,id=npmrc NPM_CONFIG_USERCONFIG=/run/secrets/npmrc bun install --production\n"
+        ));
     }
 
     #[test]
