@@ -66,6 +66,24 @@ pub fn json_value_as_string(v: &ConfigValue) -> Option<String> {
     None
 }
 
+/// Deterministically select the primary port for a sandbox/instance.
+/// Prefers an explicit `health_check_port` (> 0), otherwise picks the lowest valid
+/// numeric port (> 0) from `ports`, falling back to `80`.
+pub fn select_primary_port(
+    ports: &HashMap<String, String>,
+    health_check_port: Option<u16>,
+) -> u16 {
+    if let Some(p) = health_check_port.filter(|&p| p > 0) {
+        return p;
+    }
+    ports
+        .keys()
+        .filter_map(|k| k.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .min()
+        .unwrap_or(80)
+}
+
 /// Extract ports map from a container-like object.
 ///
 /// Accepts both:
@@ -1269,5 +1287,23 @@ container:
         let map_renames = extract_port_renames_from_yaml(yaml_map);
         assert_eq!(map_renames.get("3022").map(String::as_str), Some("3012"));
         assert_eq!(map_renames.len(), 1);
+    }
+
+    #[test]
+    fn test_select_primary_port_deterministic() {
+        let mut ports = HashMap::new();
+        ports.insert("3032".to_string(), String::new());
+        ports.insert("3002".to_string(), "app".to_string());
+        ports.insert("3022".to_string(), "admin".to_string());
+
+        assert_eq!(select_primary_port(&ports, Some(3022)), 3022);
+        assert_eq!(select_primary_port(&ports, None), 3002);
+        assert_eq!(select_primary_port(&ports, Some(0)), 3002);
+
+        let mut invalid = HashMap::new();
+        invalid.insert("abc".to_string(), "x".to_string());
+        invalid.insert("0".to_string(), "y".to_string());
+        assert_eq!(select_primary_port(&invalid, None), 80);
+        assert_eq!(select_primary_port(&HashMap::new(), None), 80);
     }
 }

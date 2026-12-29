@@ -610,10 +610,7 @@ fn spawn_health_check_loop(
                     && let Some(ref sb) = entry.sandbox
                     && let Some(ref hc) = sb.health_check
                 {
-                    let base_port = hc
-                        .port
-                        .or_else(|| sb.ports.keys().next().and_then(|k| k.parse::<u16>().ok()))
-                        .unwrap_or(80);
+                    let base_port = system::select_primary_port(&sb.ports, hc.port);
                     let timeout = std::cmp::max(hc.timeout_seconds, 1) as u64;
                     let expected_status = hc.expected_status;
                     let (_, container_ip) = system::get_sandbox_ips(sb.id);

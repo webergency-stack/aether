@@ -406,11 +406,11 @@ pub async fn list_instances(processes: &[ProcessInfo]) -> Vec<InstanceInfo> {
             let base_port = entry
                 .sandbox
                 .as_ref()
-                .and_then(|s| {
-                    s.health_check
-                        .as_ref()
-                        .and_then(|hc| hc.port)
-                        .or_else(|| s.ports.keys().next().and_then(|k| k.parse::<u16>().ok()))
+                .map(|s| {
+                    crate::system::select_primary_port(
+                        &s.ports,
+                        s.health_check.as_ref().and_then(|hc| hc.port),
+                    )
                 })
                 .unwrap_or(80);
 

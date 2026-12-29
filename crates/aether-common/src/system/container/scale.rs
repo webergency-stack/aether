@@ -18,12 +18,10 @@ use webergency_stack_core::obs::host::System;
 pub(crate) fn probe_endpoints(
     sb: &crate::system::registry::SandboxRegistryConfig,
 ) -> Vec<(String, u16)> {
-    let base_port = sb
-        .health_check
-        .as_ref()
-        .and_then(|hc| hc.port)
-        .or_else(|| sb.ports.keys().next().and_then(|k| k.parse::<u16>().ok()))
-        .unwrap_or(80);
+    let base_port = crate::system::select_primary_port(
+        &sb.ports,
+        sb.health_check.as_ref().and_then(|hc| hc.port),
+    );
 
     if let Some(ref rep) = sb.replicas {
         let count = std::cmp::max(rep.count, 1);
@@ -235,12 +233,10 @@ pub fn rollout_pod_blue_green(
     {
         let count = std::cmp::max(rep.count, 1);
         let step = rep.port_step;
-        let base_port = sb
-            .health_check
-            .as_ref()
-            .and_then(|hc| hc.port)
-            .or_else(|| sb.ports.keys().next().and_then(|k| k.parse::<u16>().ok()))
-            .unwrap_or(80);
+        let base_port = crate::system::select_primary_port(
+            &sb.ports,
+            sb.health_check.as_ref().and_then(|hc| hc.port),
+        );
 
         if count > 1 && rep.mode == "pod" {
             let mut sids = vec![candidate_sandbox_id];
@@ -269,12 +265,10 @@ pub fn rollout_pod_blue_green(
             (vec![candidate_sandbox_id], vec![(ip, base_port)])
         }
     } else {
-        let base_port = sb
-            .health_check
-            .as_ref()
-            .and_then(|hc| hc.port)
-            .or_else(|| sb.ports.keys().next().and_then(|k| k.parse::<u16>().ok()))
-            .unwrap_or(80);
+        let base_port = crate::system::select_primary_port(
+            &sb.ports,
+            sb.health_check.as_ref().and_then(|hc| hc.port),
+        );
         let (_, ip) = get_sandbox_ips(candidate_sandbox_id);
         (vec![candidate_sandbox_id], vec![(ip, base_port)])
     };

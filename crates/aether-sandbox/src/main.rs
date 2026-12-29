@@ -268,6 +268,7 @@ async fn async_main() -> Result<(), String> {
     let mut config_domains = Vec::new();
     let mut config_ips = Vec::new();
     let mut config_ports: HashMap<String, String> = HashMap::new();
+    let mut config_health_check_port: Option<u16> = None;
     let mut config_mounts: Vec<String> = Vec::new();
     let mut config_workdir: Option<String> = None;
     let mut config_vpn: Option<system::VpnSandboxConfig> = None;
@@ -373,6 +374,13 @@ async fn async_main() -> Result<(), String> {
                     }
                 }
 
+                if let Some(p) = system::extract_health_check(sb)
+                    .and_then(|hc| hc.port)
+                    .filter(|&p| p > 0)
+                {
+                    config_health_check_port = Some(p);
+                }
+
                 if let Some(img) = sb.get("image").and_then(|v| v.as_str())
                     && !img.trim().is_empty()
                 {
@@ -474,12 +482,16 @@ async fn async_main() -> Result<(), String> {
                         .collect();
                 }
 
-                if let Some(ports) = c.get("ports").and_then(|v| v.as_object()) {
-                    for (k, v) in ports {
-                        if let Some(val) = v.as_str() {
-                            config_ports.insert(k.clone(), val.to_string());
-                        }
-                    }
+                for (k, v) in system::extract_ports_map(c) {
+                    config_ports.entry(k).or_insert(v);
+                }
+
+                if config_health_check_port.is_none()
+                    && let Some(p) = system::extract_health_check(c)
+                        .and_then(|hc| hc.port)
+                        .filter(|&p| p > 0)
+                {
+                    config_health_check_port = Some(p);
                 }
 
                 if let Some(img) = c.get("image").and_then(|v| v.as_str())
@@ -521,12 +533,16 @@ async fn async_main() -> Result<(), String> {
                     config_ips = ips;
                 }
 
-                if let Some(ports) = config.get("ports").and_then(|v| v.as_object()) {
-                    for (k, v) in ports {
-                        if let Some(val) = v.as_str() {
-                            config_ports.insert(k.clone(), val.to_string());
-                        }
-                    }
+                for (k, v) in system::extract_ports_map(&config) {
+                    config_ports.entry(k).or_insert(v);
+                }
+
+                if config_health_check_port.is_none()
+                    && let Some(p) = system::extract_health_check(&config)
+                        .and_then(|hc| hc.port)
+                        .filter(|&p| p > 0)
+                {
+                    config_health_check_port = Some(p);
                 }
 
                 if let Some(img) = config.get("image").and_then(|v| v.as_str())
@@ -996,11 +1012,7 @@ async fn async_main() -> Result<(), String> {
     let port_step = config_replicas.as_ref().map(|r| r.port_step).unwrap_or(1);
     let is_process_mode = replica_mode == "process" && replica_count > 1;
 
-    let base_port: u16 = config_ports
-        .keys()
-        .next()
-        .and_then(|k| k.parse::<u16>().ok())
-        .unwrap_or(80);
+    let base_port: u16 = system::select_primary_port(&config_ports, config_health_check_port);
 
     let log_path = pod_dir.join("instance.log");
     write_log_marker(&log_path, "Instance started");
