@@ -1534,9 +1534,17 @@ pub struct UpdateQuery {
 
 impl FromJson for UpdateQuery {
     fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
-        Ok(UpdateQuery {
-            stream: val.get_as_opt("stream")?,
-        })
+        let stream = match val.get("stream") {
+            Some(ConfigValue::Bool(b)) => Some(*b),
+            Some(ConfigValue::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" => Some(true),
+                "false" | "0" | "no" => Some(false),
+                _ => None,
+            },
+            Some(ConfigValue::Null) | None => None,
+            _ => None,
+        };
+        Ok(UpdateQuery { stream })
     }
 }
 
