@@ -37,7 +37,11 @@ pub async fn handle_fast_crash_event(inst_id: &str, state: &Arc<RwLock<DaemonSta
         s.last_crash_restart.insert(inst_id.to_string(), now);
     }
 
-    let mut reg = system::load_instance_registry();
+    let reg_lock = read_state(state).registry_lock.clone();
+    let mut reg = {
+        let _g = reg_lock.lock().unwrap_or_else(|e| e.into_inner());
+        system::load_instance_registry()
+    };
     let entry = match reg.get_mut(inst_id) {
         Some(e) => e,
         None => return,
@@ -760,10 +764,16 @@ pub fn start_background_monitor(
             restart_tick += 1;
             if restart_tick >= 3 {
                 restart_tick = 0;
-                let mut reg = system::load_instance_registry();
-                let mut reg_changed = false;
+                let reg_lock = read_state(&state_clone).registry_lock.clone();
+                let reg = {
+                    let _g = reg_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    system::load_instance_registry()
+                };
+                let mut cleared_failures: Vec<String> = Vec::new();
+                let mut crash_loop_ids: Vec<String> = Vec::new();
+                let mut exit_diags: Vec<(String, i32, String)> = Vec::new();
 
-                for (inst_id, entry) in reg.iter_mut() {
+                for (inst_id, entry) in reg.iter() {
                     // Per-instance update check (R20)
                     if is_instance_updating(&state_clone, inst_id) {
                         continue;
@@ -773,6 +783,14 @@ pub fn start_background_monitor(
                         && entry.events.started.is_some()
                         && entry.events.stopped.is_none()
                     {
+                        if entry
+                            .sandbox
+                            .as_ref()
+                            .map(|s| s.is_pure_static())
+                            .unwrap_or(false)
+                        {
+                            continue;
+                        }
                         let policy = entry.restart_policy.as_deref().unwrap_or("on-failure");
                         if policy == "no" || policy == "never" {
                             if entry.crash_diagnosis.is_none() {
@@ -783,9 +801,11 @@ pub fn start_background_monitor(
                                 .await
                                 .unwrap_or(None)
                                 {
-                                    entry.last_exit_code = Some(diag.exit_code);
-                                    entry.crash_diagnosis = Some(diag.summary);
-                                    reg_changed = true;
+                                    exit_diags.push((
+                                        inst_id.clone(),
+                                        diag.exit_code,
+                                        diag.summary,
+                                    ));
                                 }
                             }
                             continue;
@@ -818,8 +838,7 @@ pub fn start_background_monitor(
                                 && last_restart > 0
                                 && now_secs.saturating_sub(last_restart) > 300
                             {
-                                entry.consecutive_failures = Some(0);
-                                reg_changed = true;
+                                cleared_failures.push(inst_id.clone());
                             }
                             continue;
                         }
@@ -846,7 +865,7 @@ pub fn start_background_monitor(
                             let next_restart_count = entry.restart_count.unwrap_or(0) + 1;
 
                             let backoff_secs = if next_consecutive >= 5 {
-                                entry.health_status = Some("CRASH_LOOP_BACKOFF".to_string());
+                                crash_loop_ids.push(inst_id.clone());
                                 broadcast_event(
                                     &state_clone,
                                     DaemonEvent::InstanceHealthChanged {
@@ -909,8 +928,35 @@ pub fn start_background_monitor(
                     }
                 }
 
-                if reg_changed {
-                    system::save_instance_registry(&reg);
+                if !cleared_failures.is_empty()
+                    || !crash_loop_ids.is_empty()
+                    || !exit_diags.is_empty()
+                {
+                    let _g = reg_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut fresh_reg = system::load_instance_registry();
+                    let mut changed = false;
+                    for id in cleared_failures {
+                        if let Some(entry) = fresh_reg.get_mut(&id) {
+                            entry.consecutive_failures = Some(0);
+                            changed = true;
+                        }
+                    }
+                    for id in crash_loop_ids {
+                        if let Some(entry) = fresh_reg.get_mut(&id) {
+                            entry.health_status = Some("CRASH_LOOP_BACKOFF".to_string());
+                            changed = true;
+                        }
+                    }
+                    for (id, exit_code, summary) in exit_diags {
+                        if let Some(entry) = fresh_reg.get_mut(&id) {
+                            entry.last_exit_code = Some(exit_code);
+                            entry.crash_diagnosis = Some(summary);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        system::save_instance_registry(&fresh_reg);
+                    }
                 }
             }
 
@@ -918,11 +964,14 @@ pub fn start_background_monitor(
             health_check_tick += 1;
             if health_check_tick >= 3 {
                 health_check_tick = 0;
-                let mut reg = system::load_instance_registry();
-                let mut reg_changed = false;
-                let mut nginx_sync_ids: Vec<String> = Vec::new();
+                let reg_lock = read_state(&state_clone).registry_lock.clone();
+                let reg = {
+                    let _g = reg_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    system::load_instance_registry()
+                };
+                let mut probe_updates: Vec<(String, Vec<(usize, bool)>)> = Vec::new();
 
-                for (inst_id, entry) in reg.iter_mut() {
+                for (inst_id, entry) in reg.iter() {
                     if entry.enabled
                         && entry.events.started.is_some()
                         && entry.events.stopped.is_none()
@@ -993,6 +1042,21 @@ pub fn start_background_monitor(
                         .await
                         .unwrap_or_default();
 
+                        probe_updates.push((inst_id.clone(), probe_results));
+                    }
+                }
+
+                let mut nginx_sync_ids: Vec<String> = Vec::new();
+                let mut health_events: Vec<DaemonEvent> = Vec::new();
+                if !probe_updates.is_empty() {
+                    let _g = reg_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut fresh_reg = system::load_instance_registry();
+                    let mut reg_changed = false;
+
+                    for (inst_id, probe_results) in probe_updates {
+                        let Some(entry) = fresh_reg.get_mut(&inst_id) else {
+                            continue;
+                        };
                         let total_reps = probe_results.len();
                         let healthy_reps = probe_results.iter().filter(|(_, ok)| *ok).count();
 
@@ -1021,31 +1085,64 @@ pub fn start_background_monitor(
                         {
                             if entry.health_status.as_deref() != Some(&new_status) {
                                 entry.health_status = Some(new_status.clone());
-                                broadcast_event(
-                                    &state_clone,
-                                    DaemonEvent::InstanceHealthChanged {
-                                        id: inst_id.clone(),
-                                        health_status: new_status,
-                                        message: None,
-                                    },
-                                );
+                                health_events.push(DaemonEvent::InstanceHealthChanged {
+                                    id: inst_id.clone(),
+                                    health_status: new_status,
+                                    message: None,
+                                });
                             }
                             if rep_health_changed {
-                                nginx_sync_ids.push(inst_id.clone());
+                                nginx_sync_ids.push(inst_id);
                             }
                             reg_changed = true;
                         }
                     }
-                }
 
-                if reg_changed {
-                    system::save_instance_registry(&reg);
+                    if reg_changed {
+                        system::save_instance_registry(&fresh_reg);
+                    }
+                }
+                for ev in health_events {
+                    broadcast_event(&state_clone, ev);
                 }
                 for inst_id in nginx_sync_ids {
                     let _ = spawn_blocking(move || {
                         system::sync_nginx_upstream_health(&inst_id);
                     })
                     .await;
+                }
+
+                // Reap expired or idle ephemeral agentic task sessions
+                let expired_tasks: Vec<Arc<system::TaskSessionHandle>> = {
+                    let sessions_arc = {
+                        let s = read_state(&state_clone);
+                        s.task_sessions.clone()
+                    };
+                    let mut guard = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    let expired_ids: Vec<String> = guard
+                        .iter()
+                        .filter(|(_, h)| h.is_expired(now_secs))
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    expired_ids
+                        .into_iter()
+                        .filter_map(|id| guard.remove(&id))
+                        .collect()
+                };
+                let previews_arc = read_state(&state_clone).task_previews.clone();
+                previews_arc.reap_expired(now_secs);
+                for h in expired_tasks {
+                    let tid = h.id.clone();
+                    previews_arc.revoke_for_task(&tid);
+                    let _ = spawn_blocking(move || h.teardown()).await;
+                    system::log_audit(
+                        "TASK_REAP",
+                        "monitor",
+                        Some(&tid),
+                        "SUCCESS",
+                        Some("Expired TTL or idle timeout"),
+                        None,
+                    );
                 }
             }
 
@@ -1343,16 +1440,24 @@ mod tests {
             cached_snapshot: Arc::new(BTreeMap::new()),
             last_client_active: std::sync::atomic::AtomicU64::new(0),
             updating_instances: Arc::new(Mutex::new(HashSet::new())),
+            registry_lock: Arc::new(Mutex::new(())),
             client_wants_services: std::sync::atomic::AtomicBool::new(false),
             client_wants_processes: std::sync::atomic::AtomicBool::new(false),
             last_crash_restart: HashMap::new(),
             restarting_instances: HashSet::new(),
             event_tx,
-            identity: Arc::new(system::IdentityStore::open(dir)),
+            identity: Arc::new(system::IdentityStore::open(&dir)),
             machine_token: None,
             sign_in_limiter: Arc::new(SignInRateLimiter::new()),
             argon2_semaphore: Arc::new(webergency_stack_core::rt::sync::Semaphore::new(2)),
             cancel_token,
+            task_sessions: Arc::new(Mutex::new(HashMap::new())),
+            task_quota: Arc::new(system::TaskQuotaTracker::new()),
+            job_store: Arc::new(system::JobStore::open(dir.join("jobs.json"))),
+            schedule_store: Arc::new(system::ScheduleStore::open(dir.join("schedules.json"))),
+            metering: Arc::new(system::MeteringStore::open(dir.join("usage_receipts.jsonl"))),
+            task_previews: Arc::new(system::TaskPreviewStore::new()),
+            job_log_channels: Arc::new(Mutex::new(HashMap::new())),
         }))
     }
 

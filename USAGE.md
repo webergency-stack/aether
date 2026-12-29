@@ -8,36 +8,51 @@ This guide walks you through building, configuring, and running the components o
 
 Before starting, ensure you have the following installed on your host system:
 1. **Rust Toolchain**: `cargo`, `rustc` (for compiling the Daemon, Sandbox, CLI, and Bundler).
-2. **Node.js & npm** (for running the Frontend Dashboard).
-3. **Podman** (preferred) or **Docker** (for compiling container images).
-4. **Curl, Git, Tar, and Unzip** (on the host system, used by the Bundler to download remote sources).
+2. **Podman** (preferred) or **Docker** (for compiling container images).
+3. **Curl, Git, Tar, and Unzip** (on the host system, used by the Bundler to download remote sources).
+4. **Nginx + Certbot** (for production ingress and TLS termination; `aether-daemon` binds `http://127.0.0.1:8585`).
+
+Aether is controlled exclusively via **TUI + CLI + REST API** (plus MCP stdio server). There is no web dashboard.
 
 ---
 
-## 1. Compiling the Codebase
+## 1. Compiling & Installing
 
-Build the Rust binaries from the root of the workspace or inside their respective directories:
+Build the Rust workspace from `aether/`:
 
-### Build Daemon & CLI
 ```bash
-# Build the main daemon and TUI CLI
-cd aether-daemon && cargo build --release
-cd ../aether-cli && cargo build --release
+cargo build --release
 ```
 
-### Build Bundler
+### Canonical Install Layout
+
+Install the compiled binaries into `/usr/local/lib/aether/` and symlink the CLI into `/usr/local/bin/aether`:
+
 ```bash
-# Build the Rust bundler utility
-cd aether-bundler && cargo build --release
+sudo install -d /usr/local/lib/aether
+sudo install -m 0755 target/release/aether-daemon  /usr/local/lib/aether/aether-daemon
+sudo install -m 0755 target/release/aether-sandbox /usr/local/lib/aether/aether-sandbox
+sudo install -m 0755 target/release/aether-cli     /usr/local/lib/aether/aether-cli
+sudo install -m 0755 target/release/aether-bundler /usr/local/lib/aether/aether-bundler
+sudo install -m 0755 target/release/aether-ingress /usr/local/lib/aether/aether-ingress
+sudo ln -sfn /usr/local/lib/aether/aether-cli /usr/local/bin/aether
 ```
 
-### Build Dashboard
+When running under systemd, configure `aether-daemon.service` with `KillMode=process` so restarting the daemon never terminates running container or sandbox worker processes. Run `aether-ingress.service` independently of `aether-daemon.service` when using native `:80`/`:443` TLS ingress (stop/disable `nginx.service` if both would bind `:80`/`:443`).
+
+### Isolation Runtimes (`oci`, `gvisor`, `krun`)
+
+Aether supports `oci` (default), `gvisor`, and `krun`. Inspect or install optional isolation runtimes with:
+
 ```bash
-# Install dependencies and build frontend dashboard
-cd aether-dashboard
-npm install
-npm run build
+aether runtime status
+aether runtime install gvisor
+aether runtime install krun
 ```
+
+When `auto_install_isolation: true` is set in `/etc/aether/aether.yml` (under `task_policy`), Aether automatically installs `gvisor` or `krun` on first use.
+
+> **Ubuntu 26.04 note for `krun`:** Stock Ubuntu 26.04 does not include apt packages for `crun-krun` or `libkrun`. Use `gvisor` on stock Ubuntu or non-KVM hosts, or install `crun-krun`/`libkrun` manually from a PPA/source build before running `sudo aether runtime install krun`.
 
 ---
 
@@ -46,22 +61,21 @@ npm run build
 Follow these steps to run the complete environment:
 
 ### Step 1: Start the Daemon
-The daemon controls routing tables, namespaces, and exposes the HTTP controller API. It binds to `127.0.0.1:8585`.
+The daemon controls routing tables, namespaces, concurrent async jobs (`job_worker_concurrency`, default `4`), and exposes the HTTP controller API on `http://127.0.0.1:8585` (TLS terminates exclusively at Nginx with Certbot).
 ```bash
-cd aether-daemon
-# Note: Because the daemon configures veth link interfaces and nftables, 
-# it may require running with root/sudo privileges depending on your OS configuration.
-sudo ./target/release/aether-daemon
+# Note: Because the daemon configures veth link interfaces and nftables,
+# it runs as root under systemd (aether-daemon.service, KillMode=process).
+sudo /usr/local/lib/aether/aether-daemon
 ```
 
 ### Step 2: Bundle a Pod Application
-Use the `aether-bundler` executable to build a pod. The source can be local or remote:
+Use the `aether-bundler` executable (source at `crates/aether-bundler`, built to `target/release/aether-bundler`) to build a pod from `aether/`. The source can be local or remote:
 
 ```bash
-cd aether-bundler
+# Run from aether/ after `cargo build --release`
 
 # Option A: Bundle a local directory
-./target/release/aether-bundler ../sandbox/packages/hello-world --overwrite
+./target/release/aether-bundler sandbox/packages/hello-world --overwrite
 
 # Option B: Bundle a remote Git repository
 ./target/release/aether-bundler https://github.com/expressjs/express.git
@@ -80,11 +94,91 @@ cd aether-bundler
 
 ---
 
-## 3. Configuration File (`.aether`)
+## 3. Configuration Files (`.aether` & `/etc/aether/aether.yml`)
 
-You can place an extensionless `.aether` file containing YAML or JSON in your project root, parent workspace directory, or home directory (`~/.aether`).
+**Schema convention:** YAML configuration files use **`snake_case`**, while the REST JSON API uses **`camelCase`**. Key daemon settings under `task_policy` in `/etc/aether/aether.yml` include:
 
-The config supports registry scope credentials and remote storage targets:
+```yaml
+task_isolation: oci            # Default isolation runtime: oci | gvisor | krun
+task_policy:
+  auto_install_isolation: true # Auto-install gvisor/krun on first use
+  job_worker_concurrency: 4    # Concurrent async job workers (10s graceful drain on shutdown)
+ingress:
+  enabled: false               # Set true when running aether-ingress.service
+  http_bind: "0.0.0.0:80"
+  https_bind: "0.0.0.0:443"
+  cert_mode: auto              # auto | acme | custom | self_ca
+  acme_challenge: http-01      # http-01 | dns-01
+  acme_dns_provider: cloudflare # cloudflare | hetzner | webhook (for dns-01)
+  cert_storage_dir: "/var/lib/aether/certs"
+  hsts_max_age: 31536000
+  security:
+    hsts_max_age: 31536000
+    hsts_include_subdomains: true
+    hsts_preload: true
+    x_content_type_options: "nosniff"
+    referrer_policy: "strict-origin-when-cross-origin"
+    permissions_policy: "geolocation=(), microphone=(), camera=(), payment=()"
+    # Optional opt-in headers (set null on defaulted headers to disable):
+    # x_frame_options: "SAMEORIGIN"
+    # cross_origin_opener_policy: "same-origin"
+    # cross_origin_resource_policy: "same-site"
+    strip_server_headers: true # Strips Server, X-Powered-By, X-AspNet-Version, X-Runtime, X-Generator, Via, etc.
+    tls_session_tickets: false     # Keep legacy TLS 1.2 RFC 5077 stateless tickets strictly off
+    tls_session_resumption: true   # TLS 1.3 rotating-STEK psk_dhe_ke (no 0-RTT) + TLS 1.2 stateful EMS Session-ID cache
+    tls_session_cache_ttl_secs: 600 # 10m TTL (validated 60..=7200 when tls_session_resumption is true)
+    tls_session_cache_capacity: 4096 # Max LRU entries (validated 1..=65536 when tls_session_resumption is true)
+    tls_allow_v12: true        # TLS 1.2 (6 ECDHE+AEAD suites only) + TLS 1.3; false = TLS 1.3 only
+    tls_prefer_server_ciphers: false # Honor client cipher order (ssl_prefer_server_ciphers off)
+    compression_enabled: true  # Dynamic zstd/gzip compression (1 KiB–10 MiB)
+    compression_min_bytes: 1024
+    compression_max_bytes: 10485760
+    static_cache_enabled: true # Hot-file RAM cache (2-hit admission, LRU budget, mtime+size check)
+    static_cache_max_bytes: 33554432
+    static_cache_max_file_bytes: 262144
+    static_cache_min_hits: 2
+    auto_csp: true             # Synthesizes CSP from each instance's domains + allowedDomains
+    # csp: "default-src 'self'; object-src 'none'; base-uri 'self'"  # Raw override (wins verbatim)
+    # csp_directives:          # Structured per-directive overrides (example matching Ramp Global):
+    #   connect_src: ["*.ramp.global", "*.sentry.io", "*.amazonaws.com", "*.mapbox.com"]
+    #   font_src: ["'self'", "data:", "https://fonts.gstatic.com"]
+    #   img_src: ["'self'", "data:", "blob:", "https://*.amazonaws.com", "https://*.mapbox.com"]
+    #   media_src: ["'self'", "blob:", "https://*.amazonaws.com"]
+    #   worker_src: ["'self'", "blob:"]
+    #   frame_src: ["'self'", "https://www.youtube-nocookie.com", "https://view.officeapps.live.com", "https://*.amazonaws.com"]
+    #   script_src: ["'self'", "'unsafe-inline'", "*.ramp.global"]
+    #   style_src: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"]
+    #   object_src: ["'none'"]
+    #   base_uri: ["'self'"]
+    #   form_action: ["'self'", "*.ramp.global"]
+    #   frame_ancestors: ["'self'"]
+    csrf_protection: false     # Enable Sec-Fetch-Site + Origin/Referer checks on POST/PUT/PATCH/DELETE
+    auto_csrf: true            # Derive https://<domain> trusted origins from instance domains
+    csrf_trusted_origins: []   # Extra exact or wildcard origins (e.g. "https://*.ramp.global")
+    csrf_exempt_paths: []      # Exact or trailing-* prefix paths exempt from CSRF checks
+    # extra_headers: {}        # Custom headers (CR/LF/NUL rejected; RFC 9110 header names enforced)
+    cache_control_immutable: "public, max-age=31536000, immutable"
+    cache_control_html: "no-cache, must-revalidate"
+    cache_control_default: "public, max-age=3600"
+  routes:
+    - host: "atlas.example.com"
+      upstream: "http://127.0.0.1:7443"
+    - host: "atlas-tls.example.com"
+      upstream: "tcp://127.0.0.1:7443"
+      tls_passthrough: true
+```
+
+#### `aether-ingress` Streaming Static Serving & Hardening Notes
+- **Hot-file RAM cache (`HotFileCache`)**: Controlled by `static_cache_enabled: true`, `static_cache_max_bytes: 33554432` (32 MiB), `static_cache_max_file_bytes: 262144` (256 KiB), and `static_cache_min_hits: 2`. Uses a 2-hit admission filter backed by a bounded **8,192-key hit table with halving decay** (when full, all counters halve and zeros drop), a strict LRU global byte budget, and `(mtime, size)` staleness validation on every lookup. Files larger than `static_cache_max_file_bytes` stay in the OS page cache and stream from disk in 64 KiB chunks.
+- **Disk streaming & byte-range resume**: Static assets (and proxied upstream response bodies) stream in **64 KiB chunks** without buffering full payloads in RAM. Static responses always include `Accept-Ranges: bytes`, support `Range: bytes=OFFSET-`, `bytes=START-END`, and `bytes=-SUFFIX`, honor `If-Range` conditional resume (matching strong `ETag` or RFC 7231 IMF-fixdate `Last-Modified`; mismatch returns full `200 OK`), and return `416 Range Not Satisfiable` with `Content-Range: bytes */TOTAL` for invalid ranges.
+- **Conditional caching, pre-compressed sidecars & dynamic compression**: Strong `ETag` and `Last-Modified` enable `304 Not Modified` via `If-None-Match` and `If-Modified-Since`. Serving priority for non-`Range` requests is: (1) `HotFileCache`, (2) pre-compressed `.zst`/`.br`/`.gz` sidecars inside `static_root` (`zstd` → `br` → `gzip`), (3) dynamic `zstd`/`gzip` compression (`compression_enabled: true`, `compression_min_bytes: 1024`, `compression_max_bytes: 10 MiB`) for compressible MIME types (`text/*`, `application/javascript`, `application/json`, `application/xml`, `application/wasm`, `image/svg+xml`, `font/ttf`, `font/otf`, etc., only when smaller than raw), and (4) raw file from cache or 64 KiB disk stream. Compressed responses carry `Vary: Accept-Encoding` and encoding-scoped `ETag`s; `Range` requests bypass compression to preserve exact byte offsets. Proxied upstream responses with known `Content-Length` in range and compressible MIME types are compressed dynamically, while SSE (`text/event-stream`), WebSocket (`101`), chunked/unknown-length, `HEAD`, `204`/`304`/`1xx`, already-encoded, and binary responses stream untouched. Cache lifetimes use `cache_control_immutable` (hashed assets under `/assets/`, `/_nuxt/`, `/_next/static/`), `cache_control_html` (`.html` / SPA fallback), and `cache_control_default` (other assets).
+- **Hardened TLS 1.2 + TLS 1.3 & Forward-Secret Session Resumption**: Keeps `tls_allow_v12: true` (set `false` for TLS 1.3-only), `tls_prefer_server_ciphers: false`, `tls_session_tickets: false` (legacy TLS 1.2 RFC 5077 stateless tickets stay strictly off), `tls_session_resumption: true` (disableable via `false`), `tls_session_cache_ttl_secs: 600` (10m, validated `60..=7200`), and `tls_session_cache_capacity: 4096` (validated `1..=65536`). **TLS 1.3 (`psk_dhe_ke`)** performs forward-secret ephemeral ECDHE on resume with a 1-hour auto-rotating STEK (2-slot key ring, zeroized on retirement), SNI-bound AAD (safe with multi-domain `ServerCertResolver`), and zero 0-RTT early data (replay-immune). **TLS 1.2** uses a stateful RFC 5246 server-side LRU Session-ID cache (`4096` entries, `10m` TTL) requiring RFC 7627 Extended Master Secret (EMS), SNI binding, volatile zeroization of `master_secret` on eviction/expiry/drop, and NO legacy RFC 5077 stateless tickets (matches Nginx `ssl_session_cache shared:SSL:10m; ssl_session_timeout 10m; ssl_session_tickets off;`). TLS 1.3 enforces AEAD-only ciphers and `X25519MLKEM768` / `X25519` / `secp256r1` key exchange. TLS 1.2 allows only the 6 ECDHE+AEAD suites (`ECDHE-ECDSA-AES128-GCM-SHA256`, `ECDHE-RSA-AES128-GCM-SHA256`, `ECDHE-ECDSA-AES256-GCM-SHA384`, `ECDHE-RSA-AES256-GCM-SHA384`, `ECDHE-ECDSA-CHACHA20-POLY1305`, `ECDHE-RSA-CHACHA20-POLY1305`) with zero CBC/weak suites, RFC 5746 Renegotiation Info, and the RFC 8446 downgrade sentinel.
+- **Security headers `always` & overrides**: Configured headers (HSTS on TLS, `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, opt-in `X-Frame-Options`/`COOP`/`CORP`, `Content-Security-Policy`, and `extra_headers`) are applied to static (`200`/`206`/`304`), proxied (`2xx`–`5xx`), and ingress error (`403`/`404`/`413`/`416`/`429`/`502`/`503`) responses, deduplicating any upstream copies. Per-route (`ingress.routes[].security`) and per-instance (`container.ingress.security`) blocks override the global `ingress.security` policy; JSON APIs use `camelCase` (`securityHeaders` / `security`, `cspDirectives`, etc.) with dual-case `FromJson` accepting explicit `null` to disable defaulted headers.
+- **Auto-CSP & Auto-CSRF**: With `auto_csp: true`, Aether builds `default-src`, `connect-src` (including `wss:` and `allowedDomains`), `font-src`, `img-src`, `object-src 'none'`, `base-uri 'self'`, and `form-action` from each instance's normalized `domains` and `allowedDomains` (stripping scheme/path/port, preserving bracketed IPv6 and `*.domain` wildcards, skipping bare `*`). When `csrf_protection: true`, state-changing methods (`POST`, `PUT`, `PATCH`, `DELETE`) exempt `csrf_exempt_paths` and stateless `Authorization: Bearer ...` requests (no `Cookie:` header), reject `Sec-Fetch-Site: cross-site`, and validate `Origin` (or `Referer` origin fallback) against auto-derived `https://<domain>` and `csrf_trusted_origins`, returning `403 Forbidden` on failure.
+
+You can also place an extensionless `.aether` file containing YAML or JSON in your project root, parent workspace directory, or home directory (`~/.aether`).
+
+The `.aether` config supports registry scope credentials and remote storage targets:
 
 ```yaml
 # Example `.aether` configuration (YAML syntax)
@@ -105,17 +199,8 @@ storage:
     endpoint: "https://s3.eu-central-1.wasabisys.com"
     bucket: "aether-pods"
     region: "eu-central-1"
-    accessKeyId: "access_key"
-    secretAccessKey: "secret_key"
-
-  # SFTP directory upload
-  my-sftp:
-    type: "sftp"
-    host: "sftp.example.com"
-    port: 22
-    username: "sftp_user"
-    password: "sftp_password"
-    path: "/var/www/pods"
+    access_key_id: "access_key"
+    secret_access_key: "secret_key"
 
   # HTTP PUT upload with Authorization header
   my-http:
@@ -130,23 +215,25 @@ storage:
 
 ## 4. Monitoring & Managing Pods
 
-Once the daemon is running and pods are built, you can monitor and manage them using either the CLI or Web Dashboard:
+Once the daemon is running and pods are built, manage them via **TUI + CLI + REST API** (plus `aether mcp`):
 
-### Option A: TUI Terminal Client
-Start the crossterm terminal interface to inspect active processes, log tails, and socket connections:
+### Option A: Interactive 60fps TUI
+Start the POSIX `termios` terminal interface to inspect active processes, log tails, socket connections, and the **`7:Platform`** view (`Runtimes | Tasks | Jobs | Schedules | Usage` — switch tabs with `1`–`5` or `[`/`]`, run Doctor with `d`, GC dry-run/apply with `g`/`G`, and manage tasks/jobs/schedules asynchronously):
 ```bash
-cd aether-cli
-./target/release/aether-cli
+aether
 ```
 
-### Option B: Frontend Dashboard
-Run the dashboard in developer mode and navigate to the web page:
+### Option B: CLI & REST API / MCP
+Script any operation against `http://127.0.0.1:8585` using `aether` subcommands (`aether ps`, `aether logs`, `aether job submit`, `aether schedule create --timezone <tz>`, `aether runtime status`, `aether doctor [--local] [--json]`, `aether gc [--dry-run] [--json]`, `aether ingress status`, `aether ingress route add/remove`, `aether ingress ca-cert`, etc.), direct REST calls with a Bearer token (`GET /api/doctor`, `POST /api/gc`, `GET /api/ingress/status`, `POST /api/ingress/routes`, `DELETE /api/ingress/routes/:host`, `GET /api/ingress/ca`, etc.), or the stdio MCP server (`aether mcp`). Cron schedules default to **UTC** and support IANA timezones (TZif/POSIX, DST-safe) plus fixed offsets via `--timezone` / `--tz`; job webhooks use single-lookup pinned-IP delivery with zero redirects.
+
 ```bash
-cd aether-dashboard
-npm run dev
+# Manage native TLS ingress (supports L7 HTTP/HTTPS and L4 SNI TLS passthrough for Atlas on 127.0.0.1:7443)
+aether ingress status [--json]
+aether ingress route add atlas.example.com http://127.0.0.1:7443 [--cert-mode auto|acme|custom|self_ca] [--static-root <dir>] [--insecure-upstream] [--no-websocket] [--json]
+aether ingress route add atlas.example.com tcp://127.0.0.1:7443 --tls-passthrough
+aether ingress route remove atlas.example.com [--json]
+aether ingress ca-cert
 ```
-*   **Vite Dev Server URL**: Typically defaults to `http://localhost:5173` (inspect Vite stdout console for confirmation).
-*   The dashboard dynamically queries `/api/state` on `127.0.0.1:8585` and permits starting, stopping, restarting, and viewing telemetry of your sandboxed pods.
 
 ---
 

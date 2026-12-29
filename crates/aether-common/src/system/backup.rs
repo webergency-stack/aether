@@ -9,6 +9,33 @@ use crate::system::utils::{
 use std::fs;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static BACKUP_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn build_temp_backup_path(backup_path: &Path) -> PathBuf {
+    let seq = BACKUP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = backup_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("backup.tar.gz");
+    let tmp_name = format!(".{}.tmp.{}.{}", file_name, std::process::id(), seq);
+    match backup_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    }
+}
+
+fn create_private_temp_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
 use webergency_stack_core::codec::{ConfigValue, FromJson, ToJson};
 use webergency_stack_core::storage::archive::{
     ArchiveExtractOptions, ArchiveLimits, TarStreamWriter, read_tar_file,
@@ -99,7 +126,7 @@ pub fn create_instance_backup(
         let _ = fs::create_dir_all(parent);
     }
 
-    let tmp_backup_path = backup_path.with_extension("tar.gz.tmp");
+    let tmp_backup_path = build_temp_backup_path(&backup_path);
 
     // Host ciphertext and the master key never travel in the archive.
     // Portable secrets, when requested, are the passphrase payload below.
@@ -107,7 +134,7 @@ pub fn create_instance_backup(
         secrets_omitted_for_backup(passphrase, instance_dir.join(".env.enc").exists());
 
     let build_result: Result<(), String> = (|| {
-        let tmp_file = fs::File::create(&tmp_backup_path)
+        let tmp_file = create_private_temp_file(&tmp_backup_path)
             .map_err(|e| format!("Failed to create temporary backup file: {}", e))?;
         let buf_writer = BufWriter::new(tmp_file);
         let gz = GzipEncoder::new(buf_writer)
@@ -174,6 +201,12 @@ pub fn create_instance_backup(
             "Failed to finalize backup file {:?}: {}",
             backup_path, e
         ));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o600));
     }
 
     Ok(BackupCreateResult {
@@ -344,8 +377,18 @@ pub fn restore_instance_backup(
     }
 
     let instances_path = get_instances_path();
-    let temp_extract = std::env::temp_dir().join(format!(
-        "aether_restore_{}_{}",
+    let staging_parent = instances_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(instances_path.as_path());
+    fs::create_dir_all(staging_parent).map_err(|e| {
+        format!(
+            "Failed to create restore staging parent directory {:?}: {}",
+            staging_parent, e
+        )
+    })?;
+    let temp_extract = staging_parent.join(format!(
+        ".aether_restore_{}_{}",
         std::process::id(),
         webergency_stack_core::rt::time::UtcDateTime::now_nanos()
     ));
@@ -634,12 +677,10 @@ mod tests {
         fs::create_dir_all(&temp_dir).unwrap();
         set_test_managed_backups_dir(Some(temp_dir.clone()));
 
+        let test_cfg_path = temp_dir.join("aether.yml");
+        crate::system::config::set_test_config_path(Some(test_cfg_path.clone()));
         let dummy_cfg = format!("instances_path: {:?}\n", temp_dir.join("instances"));
-        crate::system::config::save_daemon_config_raw_to_path(
-            &dummy_cfg,
-            &temp_dir.join("aether.yml"),
-        )
-        .unwrap();
+        crate::system::config::save_daemon_config_raw_to_path(&dummy_cfg, &test_cfg_path).unwrap();
 
         let inst_id = "test-app";
         let inst_dir = crate::system::get_instances_path().join(inst_id);
@@ -682,7 +723,18 @@ mod tests {
         let backup_file = temp_dir.join("test_backup.tar.gz");
         let res = create_instance_backup(inst_id, Some(&backup_file), None);
         assert!(res.is_ok(), "Backup creation failed: {:?}", res);
-        assert!(!backup_file.with_extension("tar.gz.tmp").exists());
+        let tmp_leftovers: Vec<_> = fs::read_dir(&temp_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(tmp_leftovers.is_empty(), "No temp backup files should remain");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&backup_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "Backup archive must have 0600 permissions");
+        }
 
         let decompressed = gzip_decompress(&fs::read(&backup_file).unwrap()).unwrap();
         let names = list_tar_entry_names(&decompressed);
@@ -848,6 +900,7 @@ mod tests {
         save_instance_registry(&registry);
         let _ =
             crate::system::config::save_daemon_config_raw_to_path("", &temp_dir.join("aether.yml"));
+        crate::system::config::set_test_config_path(None);
         set_test_managed_backups_dir(None);
         let _ = fs::remove_dir_all(&temp_dir);
     }
@@ -861,12 +914,10 @@ mod tests {
         fs::create_dir_all(&temp_dir).unwrap();
         set_test_managed_backups_dir(Some(temp_dir.clone()));
 
+        let test_cfg_path = temp_dir.join("aether.yml");
+        crate::system::config::set_test_config_path(Some(test_cfg_path.clone()));
         let dummy_cfg = format!("instances_path: {:?}\n", temp_dir.join("instances"));
-        crate::system::config::save_daemon_config_raw_to_path(
-            &dummy_cfg,
-            &temp_dir.join("aether.yml"),
-        )
-        .unwrap();
+        crate::system::config::save_daemon_config_raw_to_path(&dummy_cfg, &test_cfg_path).unwrap();
 
         let inst_id = "pax-app";
         let inst_dir = crate::system::get_instances_path().join(inst_id);
@@ -984,6 +1035,7 @@ mod tests {
         save_instance_registry(&registry);
         let _ =
             crate::system::config::save_daemon_config_raw_to_path("", &temp_dir.join("aether.yml"));
+        crate::system::config::set_test_config_path(None);
         set_test_managed_backups_dir(None);
         let _ = fs::remove_dir_all(&temp_dir);
     }
@@ -1103,6 +1155,8 @@ mod tests {
                         health_check: None,
                         replicas: None,
                         replica_sandboxes: None,
+                        static_config: None,
+                        isolation: None,
                     }),
                     restart_count: None,
                     last_restart_secs: None,
@@ -1129,5 +1183,33 @@ mod tests {
 
         set_test_managed_backups_dir(None);
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_temp_backup_path_unique_and_private_mode() {
+        let p = Path::new("/var/backups/aether/my_app.tar.gz");
+        let t1 = build_temp_backup_path(p);
+        let t2 = build_temp_backup_path(p);
+        assert_ne!(t1, t2);
+        let n1 = t1.file_name().unwrap().to_string_lossy();
+        assert!(!n1.contains(".tar.tar.gz"));
+        assert!(n1.starts_with(".my_app.tar.gz.tmp."));
+
+        let dir = std::env::temp_dir().join(format!(
+            "aether_backup_mode_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let tmp = dir.join("secret.tar.gz.tmp");
+        let f = create_private_temp_file(&tmp).unwrap();
+        drop(f);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&tmp).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

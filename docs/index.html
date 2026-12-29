@@ -1,0 +1,1575 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      document.querySelector('meta[name="color-scheme"]').content = localStorage.getItem("color-scheme") ?? "light dark";
+    } catch {}
+  </script>
+  <title>Aether Documentation — Container Micro-PaaS, Enterprise Sandboxes &amp; Agent Runtime</title>
+  <meta name="description" content="Complete reference for Aether: zero-dependency Rust container orchestration, pure static and hybrid hosting, ephemeral agentic sandboxes, zero-secret credential proxy, SSRF defense, async jobs, cron schedules, metering, CLI, TUI, and MCP server.">
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="header-left">
+        <button id="menu-open" class="icon-btn menu-toggle" type="button" aria-label="Open navigation menu" aria-controls="nav-drawer">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h16" stroke-linecap="round"/>
+          </svg>
+        </button>
+        <a class="brand" href="#overview">
+          <span class="brand-mark" aria-hidden="true">Æ</span>
+          <span>Aether</span>
+          <span class="brand-badge">Docs v0.2</span>
+        </a>
+      </div>
+
+      <div class="header-actions">
+        <button id="search-open" class="icon-btn search-trigger" type="button" aria-label="Search documentation">
+          <span class="search-trigger-left">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <circle cx="11" cy="11" r="7"/>
+              <path d="m20 20-3.5-3.5" stroke-linecap="round"/>
+            </svg>
+            <span class="search-text">Search docs…</span>
+          </span>
+          <span class="kbd" aria-hidden="true">⌘K</span>
+        </button>
+
+        <button id="theme-toggle" class="icon-btn theme-toggle" type="button" aria-label="Toggle color scheme">
+          <span class="icon-sun" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="12" r="4"/>
+              <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41" stroke-linecap="round"/>
+            </svg>
+          </span>
+          <span class="icon-moon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79Z" stroke-linejoin="round"/>
+            </svg>
+          </span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <div class="docs-shell">
+    <aside class="sidebar" aria-label="Documentation sidebar">
+      <nav class="sidebar-nav" aria-label="Documentation sections">
+        <div>
+          <p class="nav-group-label">Foundation</p>
+          <ul class="nav-list">
+            <li><a href="#overview">Overview</a></li>
+            <li><a href="#architecture">Architecture &amp; Crates</a></li>
+            <li><a href="#hosting">Hosting, Static &amp; Hybrid</a></li>
+            <li><a href="#ingress">Native TLS Ingress</a></li>
+          </ul>
+        </div>
+        <div>
+          <p class="nav-group-label">Sandboxes &amp; Agents</p>
+          <ul class="nav-list">
+            <li><a href="#sandboxes">Ephemeral Sandboxes</a></li>
+            <li><a href="#templates">Templates &amp; Isolation</a></li>
+            <li><a href="#streaming-fork-preview">Files, Shell, Fork &amp; Preview</a></li>
+          </ul>
+        </div>
+        <div>
+          <p class="nav-group-label">Enterprise &amp; SaaS</p>
+          <ul class="nav-list">
+            <li><a href="#security">Security &amp; Zero-Secret Proxy</a></li>
+            <li><a href="#policies-quotas">Policies, Quotas &amp; Diagnosis</a></li>
+            <li><a href="#jobs-schedules">Async Jobs &amp; Cron</a></li>
+            <li><a href="#metering">Metering &amp; Observability</a></li>
+          </ul>
+        </div>
+        <div>
+          <p class="nav-group-label">Reference</p>
+          <ul class="nav-list">
+            <li><a href="#api-reference">REST API Reference</a></li>
+            <li><a href="#cli-tui">CLI &amp; 60fps TUI</a></li>
+            <li><a href="#mcp-reference">MCP Server (17 Tools)</a></li>
+            <li><a href="#configuration">Configuration &amp; Self-Hosting</a></li>
+          </ul>
+        </div>
+      </nav>
+    </aside>
+
+    <main id="main-content" class="docs-main">
+      <div class="content-column">
+
+        <!-- HERO / OVERVIEW -->
+        <header id="overview" class="hero" data-keywords="aether rust micro-paas container sandbox agent runtime zero dependencies enterprise saas">
+          <div class="hero-pills">
+            <span class="pill blue">Zero External Crates</span>
+            <span class="pill violet">Zero Warm Pools</span>
+            <span class="pill emerald">Offline-by-Default</span>
+            <span class="pill amber">Multi-Tenant SaaS Ready</span>
+          </div>
+          <h1>Aether <span class="hero-gradient">Platform Docs</span></h1>
+          <p class="lead">
+            High-performance container micro-PaaS, enterprise sandbox engine, async/cron job runner, and agent runtime written in pure Rust on top of <code>webergency-stack-core</code>. Built for zero-downtime web apps, untrusted third-party scripts, multi-tenant SaaS workloads, and AI agents.
+          </p>
+          <div class="hero-cta-row">
+            <a class="btn btn-primary" href="#sandboxes">Explore Sandboxes</a>
+            <a class="btn btn-secondary" href="#security">Security Architecture</a>
+            <a class="btn btn-secondary" href="#api-reference">REST API Reference</a>
+          </div>
+          <div class="stats-grid">
+            <div class="stat-card">
+              <div class="stat-value">5 Crates</div>
+              <div class="stat-label">Pure Rust workspace, 0 external crates.io deps</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-value">3 Runtimes</div>
+              <div class="stat-label">oci, gVisor, libkrun (auto-installable)</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-value">17 Tools</div>
+              <div class="stat-label">Built-in stdio MCP server (<code>aether mcp</code>)</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-value">32 Replicas</div>
+              <div class="stat-label">Readiness-gated Nginx &amp; 500ms failover</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-value">232 Tests</div>
+              <div class="stat-label">Unit &amp; integration verified, musl static build</div>
+            </div>
+          </div>
+        </header>
+
+        <!-- ARCHITECTURE -->
+        <section id="architecture" class="doc-section" data-keywords="architecture crates topology aether-common aether-daemon aether-sandbox aether-bundler aether-cli webergency-stack-core">
+          <span class="section-eyebrow">Foundation</span>
+          <h2>Architecture &amp; 5-Crate Topology</h2>
+          <p>
+            Every Aether binary compiles as a static <code>x86_64-unknown-linux-musl</code> executable with zero external <code>crates.io</code> dependencies. Production TLS terminates exclusively at Nginx (Certbot); <code>aether-daemon</code> binds locally on <code>http://127.0.0.1:8585</code> and is managed via <strong>TUI + CLI + REST API</strong> (plus MCP) — there is no web dashboard.
+          </p>
+          <p>
+            <strong>Canonical install layout:</strong> binaries live under <code>/usr/local/lib/aether/{aether-daemon,aether-sandbox,aether-cli,aether-bundler,aether-ingress}</code> with a <code>/usr/local/bin/aether</code> symlink. Under systemd, <code>aether-daemon.service</code> uses <code>KillMode=process</code> so daemon restarts never tear down running sandboxed workloads, and <code>aether-ingress.service</code> runs independently so control-plane restarts never drop public <code>:80</code>/<code>:443</code> connections.
+          </p>
+
+          <figure class="diagram-card">
+            <svg viewBox="0 0 820 315" role="img" aria-label="Aether architecture showing Nginx reverse proxy, static assets, aether-daemon control plane, isolated container namespaces, and zero-secret credential proxy">
+              <defs>
+                <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>
+                </marker>
+              </defs>
+              <!-- Clients -->
+              <rect x="18" y="24" width="175" height="58" rx="9" fill="#1d4ed8" fill-opacity="0.12" stroke="#3b82f6" stroke-width="1.5"/>
+              <text x="105" y="49" text-anchor="middle" font-size="13" font-weight="700" fill="currentColor">HTTP/S Traffic</text>
+              <text x="105" y="68" text-anchor="middle" font-size="11" fill="#64748b">Browsers, Webhooks, Users</text>
+
+              <rect x="18" y="130" width="175" height="66" rx="9" fill="#6d28d9" fill-opacity="0.12" stroke="#8b5cf6" stroke-width="1.5"/>
+              <text x="105" y="156" text-anchor="middle" font-size="13" font-weight="700" fill="currentColor">Operators &amp; Agents</text>
+              <text x="105" y="174" text-anchor="middle" font-size="11" fill="#64748b">aether CLI / TUI / MCP</text>
+              <text x="105" y="188" text-anchor="middle" font-size="11" fill="#64748b">REST API / Bearer / RBAC</text>
+
+              <!-- Nginx -->
+              <rect x="255" y="18" width="230" height="72" rx="9" fill="#047857" fill-opacity="0.12" stroke="#10b981" stroke-width="1.5"/>
+              <text x="370" y="42" text-anchor="middle" font-size="13" font-weight="700" fill="currentColor">Nginx Reverse Proxy + TLS</text>
+              <text x="370" y="60" text-anchor="middle" font-size="11" fill="#64748b">Readiness-Gated Upstreams (500ms retry)</text>
+              <text x="370" y="76" text-anchor="middle" font-size="11" fill="#64748b">Static Fast-Path (Pure &amp; Hybrid Mode)</text>
+
+              <!-- Static host folder -->
+              <rect x="550" y="18" width="250" height="72" rx="9" fill="#047857" fill-opacity="0.08" stroke="#10b981" stroke-dasharray="5 3" stroke-width="1.5"/>
+              <text x="675" y="42" text-anchor="middle" font-size="12.5" font-weight="700" fill="currentColor">Host Static Releases</text>
+              <text x="675" y="60" text-anchor="middle" font-size="10.5" fill="#64748b">/var/lib/aether/instances/&lt;id&gt;/static</text>
+              <text x="675" y="76" text-anchor="middle" font-size="10.5" fill="#64748b">→ static-releases/&lt;version&gt;/ (atomic)</text>
+
+              <!-- Daemon -->
+              <rect x="255" y="122" width="230" height="172" rx="9" fill="#1d4ed8" fill-opacity="0.08" stroke="#3b82f6" stroke-width="1.5"/>
+              <text x="370" y="146" text-anchor="middle" font-size="13" font-weight="700" fill="currentColor">aether-daemon (http://127.0.0.1:8585)</text>
+              <text x="370" y="168" text-anchor="middle" font-size="11" fill="#64748b">• Multi-tenant RBAC, CSRF &amp; Argon2id</text>
+              <text x="370" y="186" text-anchor="middle" font-size="11" fill="#64748b">• Policy Engine &amp; RAII Quota Leases</text>
+              <text x="370" y="204" text-anchor="middle" font-size="11" fill="#64748b">• Async Job Queue &amp; Cron Ticker</text>
+              <text x="370" y="222" text-anchor="middle" font-size="11" fill="#64748b">• Preview Proxy (/preview/&lt;token&gt;/)</text>
+              <text x="370" y="240" text-anchor="middle" font-size="11" fill="#64748b">• Metering Ledger &amp; Prometheus /metrics</text>
+              <text x="370" y="258" text-anchor="middle" font-size="11" fill="#64748b">• AES-256-GCM Secrets &amp; Audit Logs</text>
+              <text x="370" y="276" text-anchor="middle" font-size="11" fill="#64748b">• Blue-Green Rollout &amp; TTL Reaper</text>
+
+              <!-- Sandbox Namespace -->
+              <rect x="550" y="122" width="250" height="172" rx="9" fill="#b45309" fill-opacity="0.09" stroke="#f59e0b" stroke-width="1.5"/>
+              <text x="675" y="146" text-anchor="middle" font-size="13" font-weight="700" fill="currentColor">Isolated Pod / Task Namespace</text>
+              <text x="675" y="168" text-anchor="middle" font-size="11" fill="#64748b">aether-sandbox + oci / gVisor / krun</text>
+              <rect x="568" y="182" width="214" height="44" rx="6" fill="#0f172a" fill-opacity="0.08" stroke="#64748b" stroke-width="1"/>
+              <text x="675" y="201" text-anchor="middle" font-size="11" font-weight="600" fill="currentColor">DNS Proxy + Atomic nftables</text>
+              <text x="675" y="217" text-anchor="middle" font-size="10.5" fill="#64748b">SSRF Blocklist + Allowlist (egress.log)</text>
+              <rect x="568" y="236" width="214" height="44" rx="6" fill="#be123c" fill-opacity="0.09" stroke="#fb7185" stroke-width="1"/>
+              <text x="675" y="255" text-anchor="middle" font-size="11" font-weight="600" fill="currentColor">Zero-Secret Proxy (10.200.X.1)</text>
+              <text x="675" y="271" text-anchor="middle" font-size="10.5" fill="#64748b">Placeholder → Real Key on allowedHosts</text>
+
+              <!-- Arrows -->
+              <line x1="193" y1="53" x2="253" y2="53" stroke="#64748b" stroke-width="1.6" marker-end="url(#arr)"/>
+              <line x1="485" y1="53" x2="548" y2="53" stroke="#64748b" stroke-width="1.6" marker-end="url(#arr)"/>
+              <line x1="193" y1="163" x2="253" y2="163" stroke="#64748b" stroke-width="1.6" marker-end="url(#arr)"/>
+              <line x1="485" y1="204" x2="548" y2="204" stroke="#64748b" stroke-width="1.6" marker-end="url(#arr)"/>
+              <line x1="460" y1="90" x2="555" y2="128" stroke="#64748b" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arr)"/>
+            </svg>
+          </figure>
+
+          <div tabindex="0" role="region" aria-labelledby="crates-table-caption" class="table-wrapper">
+            <table>
+              <caption id="crates-table-caption">Workspace crates and responsibilities</caption>
+              <thead>
+                <tr>
+                  <th>Crate</th>
+                  <th>Output</th>
+                  <th>Core Modules Used</th>
+                  <th>Purpose</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr data-search="aether-common lib manifest policy ssrf tasks jobs schedules metering preview secret_proxy" data-search-cat="Architecture">
+                  <th><code>aether-common</code></th>
+                  <td data-label="Output">Library</td>
+                  <td data-label="Core Modules"><code>codec</code>, <code>obs</code>, <code>security</code>, <code>storage</code></td>
+                  <td data-label="Purpose">Shared schemas, <code>static_assets</code>, <code>tasks</code>, <code>ssrf</code>, <code>policy</code>, <code>secret_proxy</code>, <code>jobs</code>, <code>schedules</code>, <code>metering</code>, <code>preview</code>, <code>nftables</code>, <code>nginx</code>, <code>identity</code>, and <code>crypto</code>.</td>
+                </tr>
+                <tr data-search="aether-daemon rest api sse auth rbac monitor job worker cron ticker preview proxy" data-search-cat="Architecture">
+                  <th><code>aether-daemon</code></th>
+                  <td data-label="Output"><code>aether-daemon</code></td>
+                  <td data-label="Core Modules"><code>net::http</code>, <code>net::tls</code>, <code>rt</code>, <code>sys</code></td>
+                  <td data-label="Purpose">Control-plane systemd daemon on <code>127.0.0.1:8585</code> managing deployments, namespaces, task sessions, async job worker, cron ticker, preview proxy, RBAC, and Prometheus <code>/metrics</code>.</td>
+                </tr>
+                <tr data-search="aether-sandbox dns proxy nftables net-only ssrf supervisor" data-search-cat="Architecture">
+                  <th><code>aether-sandbox</code></th>
+                  <td data-label="Output"><code>aether-sandbox</code></td>
+                  <td data-label="Core Modules"><code>net</code>, <code>rt</code>, <code>sys</code>, <code>codec</code></td>
+                  <td data-label="Purpose">In-namespace runner hosting the intercepting DNS whitelist proxy with SSRF filtering, atomic <code>nft -f -</code> rules, <code>--net-only</code> mode for tasks, and multi-worker supervision.</td>
+                </tr>
+                <tr data-search="aether-bundler package dockerfile pure static hybrid s3 http" data-search-cat="Architecture">
+                  <th><code>aether-bundler</code></th>
+                  <td data-label="Output"><code>aether-bundler</code></td>
+                  <td data-label="Core Modules"><code>cli</code>, <code>codec</code>, <code>storage</code>, <code>net::http</code></td>
+                  <td data-label="Purpose">Detects Node/Bun/Deno or pure static builds, generates Dockerfiles and <code>pod.json</code>, stages static assets, and uploads bundles to S3-compatible or HTTPS storage.</td>
+                </tr>
+                <tr data-search="aether-cli cli tui mcp terminal command palette" data-search-cat="Architecture">
+                  <th><code>aether-cli</code></th>
+                  <td data-label="Output"><code>aether</code></td>
+                  <td data-label="Core Modules"><code>cli::CliApp</code>, <code>cli::tui</code>, <code>net::http</code></td>
+                  <td data-label="Purpose">Interactive 60fps POSIX <code>termios</code> TUI, scriptable CLI for apps/tasks/jobs/schedules/usage/ingress, interactive shell, and 17-tool stdio MCP server.</td>
+                </tr>
+                <tr data-search="aether-ingress tls sni acme http-01 dns-01 cloudflare hetzner webhook root ca static websocket passthrough atlas" data-search-cat="Architecture">
+                  <th><code>aether-ingress</code></th>
+                  <td data-label="Output"><code>aether-ingress</code></td>
+                  <td data-label="Core Modules"><code>net::tls</code>, <code>net::http</code>, <code>security::crypto</code></td>
+                  <td data-label="Purpose">Standalone native <code>:80</code>/<code>:443</code> TLS ingress (<code>aether-ingress.service</code>) with dynamic SNI, ACMEv2 (<code>http-01</code> &amp; <code>dns-01</code>), custom PEMs, built-in Root CA, static/hybrid serving, WebSocket tunneling, and L4 SNI TLS passthrough (e.g. Atlas on <code>127.0.0.1:7443</code>).</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- HOSTING, PURE STATIC & HYBRID -->
+        <section id="hosting" class="doc-section" data-keywords="hosting blue green replicas process pod nginx failover pure static hybrid static-releases symlink rollback tls certbot backup restore">
+          <span class="section-eyebrow">Web &amp; Service Hosting</span>
+          <h2>Blue-Green, Replicas, Pure Static &amp; Hybrid Mode</h2>
+          <p>
+            Aether supports three deployment models side-by-side: containerized services with multi-replica blue-green rollouts, containerless <strong>Pure Static Mode</strong>, and <strong>Hybrid Mode</strong> (e.g. Nuxt/Next/SSR apps where static assets sit on the host and dynamic routes run in a container).
+          </p>
+
+          <div class="card-grid">
+            <article class="card">
+              <div class="card-icon pill blue">BG</div>
+              <h4>Zero-Downtime Blue-Green</h4>
+              <p>Starts candidate generation beside the live one, probes readiness, atomically flips Nginx upstream and static symlink, and only terminates the old container once traffic is healthy.</p>
+            </article>
+            <article class="card">
+              <div class="card-icon pill emerald">32×</div>
+              <h4>Multi-Replica &amp; Instant Failover</h4>
+              <p>Scale up to 32 workers in <code>process</code> mode (single container, low RAM) or <code>pod</code> mode (separate isolated containers). Only healthy ports enter the Nginx pool via <code>select_ready_replica_ports</code> with <code>500ms</code> retry failover across <code>502/503/504</code>.</p>
+            </article>
+            <article class="card">
+              <div class="card-icon pill violet">ST</div>
+              <h4>Pure Static Mode</h4>
+              <p>No container or runtime booted at all. Versioned bundles live in <code>static-releases/&lt;version&gt;/</code> with an atomic relative symlink at <code>/var/lib/aether/instances/&lt;instance&gt;/static</code> for instant rollbacks.</p>
+            </article>
+            <article class="card">
+              <div class="card-icon pill amber">HY</div>
+              <h4>Hybrid Mode</h4>
+              <p>Static paths (e.g. <code>/_nuxt/</code>, <code>/assets/</code>, <code>/public/</code>) are extracted to the host and served directly by Nginx without shipping Nginx inside your container. Dynamic SSR/API routes proxy into the container.</p>
+            </article>
+          </div>
+
+          <h3>Versioned Static Directory Layout &amp; Atomic Rollback</h3>
+          <div class="code-block">
+            <div class="code-header"><span>filesystem layout</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code>/var/lib/aether/instances/my-nuxt-app/
+├── static -&gt; static-releases/2.4.1   # Atomic symlink flipped during blue-green cutover
+└── static-releases/
+    ├── 2.4.0/                        # Kept for instant zero-copy rollback
+    └── 2.4.1/                        # Active release served directly by Nginx</code></pre>
+          </div>
+
+          <div class="accordion">
+            <details>
+              <summary>Multi-replica &amp; hybrid manifest example (aether.yml)</summary>
+              <div class="details-body">
+                <div class="code-block">
+                  <div class="code-header"><span>yaml</span><button class="copy-btn" type="button">Copy</button></div>
+                  <pre><code>name: "web-app"
+version: "2.4.1"
+port: 3000
+isolation: krun          # Optional per-instance runtime: oci | gvisor | krun
+replicas:
+  count: 3
+  mode: process          # "process" (workers in 1 container) or "pod" (separate containers)
+  port_step: 1           # 3000, 3001, 3002
+  hash: ip
+static:
+  dir: ".output/public"
+  paths:
+    - "/_nuxt"
+    - "/assets"
+health_check:
+  path: "/health"
+  interval_secs: 5
+  timeout_secs: 2
+  retries: 3
+restart_policy:
+  policy: "on-failure"
+  max_retries: 5</code></pre>
+                </div>
+              </div>
+            </details>
+            <details>
+              <summary>TLS automation, self-signed Ed25519 certs &amp; encrypted backups</summary>
+              <div class="details-body">
+                <ul class="clean-list">
+                  <li><strong>Certbot + Nginx TLS:</strong> TLS terminates at Nginx (Certbot) only, with automated provisioning and periodic renewal checks inside <code>aether-daemon</code> (renews when &lt; 12h remain). The daemon itself always binds plain HTTP on <code>http://127.0.0.1:8585</code>.</li>
+                  <li><strong>Pure-Rust Ed25519 Self-Signed Certs:</strong> Built-in SAN certificate generation for private/staging domains without shelling out to OpenSSL.</li>
+                  <li><strong>Encrypted Backups &amp; Restore:</strong> Creates path-traversal-hardened local <code>.tar.gz</code> archives (<code>backup.rs</code>) supporting PAX long/unicode paths and AES-256-GCM passphrase encryption. Remote S3-compatible / HTTPS upload is handled by <code>aether-bundler</code>, not <code>backup.rs</code>.</li>
+                </ul>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <!-- NATIVE TLS INGRESS -->
+        <section id="ingress" class="doc-section" data-keywords="aether-ingress ingress tls 1.2 tls 1.3 sni acme http-01 dns-01 cloudflare hetzner webhook custom pem root ca self_ca static hybrid websocket passthrough atlas 7443 streaming 64 kib hot file cache hotfilecache lru static_cache_enabled static_cache_max_bytes static_cache_max_file_bytes static_cache_min_hits halving decay staleness mtime dynamic compression compression_enabled compression_min_bytes compression_max_bytes zstd gzip accept-ranges range if-range 416 304 etag last-modified imf-fixdate zst br gz vary accept-encoding cache-control immutable tls_allow_v12 tls_prefer_server_ciphers tls_session_tickets tls_session_resumption tls_session_cache_ttl_secs tls_session_cache_capacity psk_dhe_ke stek 0-rtt session-id rfc 5246 rfc 5077 zeroize x25519mlkem768 aead ecdhe ems rfc 7627 rfc 5746 rfc 8446 downgrade sentinel strip_server_headers hsts preload nosniff referrer-policy permissions-policy x-frame-options coop corp extra_headers csp auto_csp csp_directives csrf csrf_protection auto_csrf sec-fetch-site bearer origin referer">
+          <span class="section-eyebrow">Web &amp; Service Hosting</span>
+          <h2>Native TLS Ingress (<code>aether-ingress</code>)</h2>
+          <p>
+            <code>aether-ingress</code> is an optional zero-dependency edge proxy running as an independent systemd unit (<code>aether-ingress.service</code>) on <code>:80</code> and <code>:443</code>. Because it is decoupled from <code>aether-daemon.service</code>, daemon restarts never interrupt active TLS connections, WebSocket tunnels, or proxied sibling services.
+          </p>
+          <div class="card-grid">
+            <article class="card">
+              <div class="card-icon pill emerald">TLS</div>
+              <h4>Hardened TLS 1.2 / 1.3 &amp; Dynamic SNI</h4>
+              <p>Selects certificates per hostname via dynamic SNI across <code>auto</code>, <code>acme</code>, <code>custom</code> PEM bundles, and built-in Root CA (<code>self_ca</code>). Enforces AEAD-only TLS 1.3 (<code>X25519MLKEM768</code>/<code>X25519</code>/<code>secp256r1</code>), 6 ECDHE+AEAD TLS 1.2 suites only (<code>tls_allow_v12: true</code>; <code>false</code> for TLS 1.3-only), <code>tls_prefer_server_ciphers: false</code>, forward-secret session resumption (<code>tls_session_resumption: true</code>, TLS 1.3 <code>psk_dhe_ke</code> + TLS 1.2 stateful EMS Session-ID LRU, no 0-RTT, <code>tls_session_tickets: false</code>), RFC 7627 EMS, RFC 5746 Renegotiation Info, and the RFC 8446 downgrade sentinel.</p>
+            </article>
+            <article class="card">
+              <div class="card-icon pill blue">64K</div>
+              <h4>Hot-File Cache, Compression &amp; Resume</h4>
+              <p>Promotes hot small files into a <strong>32 MiB LRU RAM cache</strong> (2-hit admission, 256 KiB cap, <code>(mtime, size)</code> check) while large files stay in the OS page cache via <strong>64 KiB disk streaming</strong>. Adds dynamic <code>zstd</code>/<code>gzip</code> compression (1 KiB–10 MiB), sidecar priority, <code>Accept-Ranges: bytes</code>, <code>If-Range</code>, and <code>416</code>.</p>
+            </article>
+            <article class="card">
+              <div class="card-icon pill violet">AC</div>
+              <h4>ACMEv2, WebSockets &amp; Passthrough</h4>
+              <p>Supports <code>http-01</code> and wildcard-capable <code>dns-01</code> (<code>cloudflare</code>, <code>hetzner</code>, <code>webhook</code>), bidirectional WebSocket tunneling, hybrid static/dynamic routing, and L4 SNI TLS passthrough (e.g. <strong>Atlas</strong> on <code>tcp://127.0.0.1:7443</code> with <code>tls_passthrough: true</code>).</p>
+            </article>
+            <article class="card">
+              <div class="card-icon pill amber">SEC</div>
+              <h4>Zero Tech-Leak &amp; Headers <code>always</code></h4>
+              <p>Strips fingerprinting headers (<code>strip_server_headers: true</code>) and emits HSTS (<code>preload</code>), <code>X-Content-Type-Options: nosniff</code>, <code>Referrer-Policy</code>, <code>Permissions-Policy</code>, opt-in <code>X-Frame-Options</code>/<code>COOP</code>/<code>CORP</code>, auto-CSP, and <code>extra_headers</code> on static, proxied, and error responses.</p>
+            </article>
+          </div>
+
+          <h3 id="ingress-streaming">Hot-File RAM Cache, Dynamic Compression &amp; Streaming</h3>
+          <ul class="clean-list">
+            <li><strong>Hot-File RAM Cache (<code>HotFileCache</code>):</strong> Controlled by <code>static_cache_enabled: true</code>, <code>static_cache_max_bytes: 32 MiB</code> (<code>33554432</code>), <code>static_cache_max_file_bytes: 256 KiB</code> (<code>262144</code>), and <code>static_cache_min_hits: 2</code>. A <strong>2-hit admission filter</strong> backed by a bounded <strong>8,192-key hit table with halving decay</strong> (halves all counters and drops zeros when full) prevents one-hit scans from polluting RAM. Entries live under a strict <strong>LRU global byte budget</strong>, validate <code>(mtime, size)</code> on every lookup to evict stale files, and leave larger files in the OS page cache via 64 KiB disk streaming.</li>
+            <li><strong>Dynamic Compression (<code>zstd</code> / <code>gzip</code>):</strong> Enabled by default (<code>compression_enabled: true</code>, <code>compression_min_bytes: 1024</code>, <code>compression_max_bytes: 10 MiB</code> / <code>10485760</code>) for compressible MIME types (<code>text/*</code>, <code>application/javascript</code>, <code>application/x-javascript</code>, <code>application/json</code>, <code>application/xml</code>, <code>application/xhtml+xml</code>, <code>application/wasm</code>, <code>application/manifest+json</code>, <code>application/ld+json</code>, <code>image/svg+xml</code>, <code>font/ttf</code>, <code>font/otf</code>). Never compresses raster images, video, audio, <code>woff2</code>, <code>zip</code>, <code>pdf</code>, or pre-compressed formats. Emits <code>Vary: Accept-Encoding</code> and encoding-scoped <code>ETag</code> (<code>-zst</code> / <code>-gz</code>) only when the compressed output is smaller than raw.</li>
+            <li><strong>Static Priority &amp; Pre-Compressed Sidecars (<code>.zst</code> / <code>.br</code> / <code>.gz</code>):</strong> For non-<code>Range</code> requests, serving checks: (1) <code>HotFileCache</code>, (2) pre-compressed sidecars inside canonicalized <code>static_root</code> (<code>zstd</code> → <code>br</code> → <code>gzip</code>), (3) dynamic <code>zstd</code> → <code>gzip</code> compression, and (4) raw file from cache or 64 KiB disk stream. <code>Range</code> requests bypass compression to preserve exact byte offsets.</li>
+            <li><strong>Proxied Response Compression:</strong> Known-length proxied upstream responses within <code>compression_min_bytes..=compression_max_bytes</code> with compressible MIME types are compressed dynamically (updating <code>Content-Length</code>, adding <code>Content-Encoding</code> and <code>Vary: Accept-Encoding</code>, and scoping strong <code>ETag</code>). SSE (<code>text/event-stream</code>), WebSocket upgrades (<code>101</code>), chunked/unknown-length, <code>HEAD</code>, <code>204</code>/<code>304</code>/<code>1xx</code>, already-encoded, and binary responses stream untouched in 64 KiB chunks.</li>
+            <li><strong>Conditional Caching (<code>304 Not Modified</code>) &amp; <code>If-Range</code>:</strong> Every static response emits a strong <code>ETag</code> and RFC 7231 IMF-fixdate <code>Last-Modified</code> header. Honors <code>If-None-Match</code> (comma-separated tags or <code>*</code>) and falls back to <code>If-Modified-Since</code>. <code>If-Range</code> matches strong <code>ETag</code> or <code>Last-Modified</code> (serving <code>206 Partial Content</code> on match or full <code>200 OK</code> on mismatch).</li>
+            <li><strong>Tiered <code>Cache-Control</code>:</strong> Configurable under <code>ingress.security</code> (set any tier to <code>null</code> to omit): <code>cache_control_immutable</code> (default <code>public, max-age=31536000, immutable</code> for hashed assets under <code>/assets/</code>, <code>/_nuxt/</code>, <code>/_next/static/</code>), <code>cache_control_html</code> (default <code>no-cache, must-revalidate</code> for HTML and SPA fallbacks), and <code>cache_control_default</code> (default <code>public, max-age=3600</code>).</li>
+          </ul>
+
+          <h3 id="ingress-tls-hardening">TLS 1.2 &amp; TLS 1.3 Cipher, Protocol &amp; Session Resumption Hardening</h3>
+          <p>
+            TLS 1.3 allows only AEAD ciphers (<code>TLS_AES_256_GCM_SHA384</code>, <code>TLS_CHACHA20_POLY1305_SHA256</code>, <code>TLS_AES_128_GCM_SHA256</code>) with <code>X25519MLKEM768</code>, <code>X25519</code>, and <code>secp256r1</code>. When <code>tls_allow_v12: true</code> (default), TLS 1.2 is restricted strictly to the 6 ECDHE+AEAD suites below — zero CBC, RSA key-exchange, 3DES, RC4, or static DH suites are permitted. Protocol guards enforce <strong>RFC 7627 Extended Master Secret (EMS)</strong>, <strong>RFC 5746 Renegotiation Info</strong> (rejecting non-empty initial reneg info and disabling renegotiation), the <strong>RFC 8446 §4.1.3 downgrade sentinel</strong>, strict cert/suite matching (rejecting ML-DSA-65 on TLS 1.2), and rejection of TLS &lt; 1.2.
+          </p>
+          <ul class="clean-list">
+            <li><strong>TLS 1.3 Resumption (<code>psk_dhe_ke</code>):</strong> Forward-secret ephemeral ECDHE key exchange on every resume. Uses a <strong>1-hour auto-rotating STEK</strong> (2-slot key ring zeroized on retirement), <strong>SNI-bound AAD</strong> (safe with multi-domain <code>ServerCertResolver</code>), and <strong>zero 0-RTT early data</strong> (replay-immune).</li>
+            <li><strong>TLS 1.2 Resumption (stateful Session-ID cache):</strong> RFC 5246 server-side LRU cache (default <code>4096</code> entries, <code>10m</code> / <code>600s</code> TTL) requiring <strong>RFC 7627 Extended Master Secret (EMS)</strong>, bound to normalized SNI, with <strong>volatile zeroization</strong> of <code>master_secret</code> on eviction, expiry, or drop. <strong>NO legacy RFC 5077 stateless tickets</strong> (<code>tls_session_tickets: false</code>) — matching Nginx <code>ssl_session_cache shared:SSL:10m; ssl_session_timeout 10m; ssl_session_tickets off;</code>.</li>
+            <li><strong>Configuration &amp; Bounds:</strong> Defaults to <code>tls_session_resumption: true</code> (disableable via <code>false</code>), <code>tls_session_cache_ttl_secs: 600</code> (validated <code>60..=7200</code>), <code>tls_session_cache_capacity: 4096</code> (validated <code>1..=65536</code>), and <code>tls_session_tickets: false</code>.</li>
+          </ul>
+          <div tabindex="0" role="region" aria-labelledby="tls12-suites-caption" class="table-wrapper">
+            <table id="tls12-suites-table">
+              <caption id="tls12-suites-caption">Exact 6 permitted TLS 1.2 ECDHE+AEAD cipher suites (zero CBC/weak suites)</caption>
+              <thead>
+                <tr>
+                  <th>OpenSSL Name</th>
+                  <th>IANA Constant</th>
+                  <th>ID</th>
+                  <th>Auth / AEAD</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr data-search="ECDHE-ECDSA-AES128-GCM-SHA256 0xC02B tls 1.2 aead" data-search-cat="Ingress TLS">
+                  <th><code>ECDHE-ECDSA-AES128-GCM-SHA256</code></th>
+                  <td data-label="IANA Constant"><code>TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256</code></td>
+                  <td data-label="ID"><code>0xC02B</code></td>
+                  <td data-label="Auth / AEAD">ECDSA / AES-128-GCM (RFC 5288)</td>
+                </tr>
+                <tr data-search="ECDHE-RSA-AES128-GCM-SHA256 0xC02F tls 1.2 aead" data-search-cat="Ingress TLS">
+                  <th><code>ECDHE-RSA-AES128-GCM-SHA256</code></th>
+                  <td data-label="IANA Constant"><code>TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256</code></td>
+                  <td data-label="ID"><code>0xC02F</code></td>
+                  <td data-label="Auth / AEAD">RSA / AES-128-GCM (RFC 5288)</td>
+                </tr>
+                <tr data-search="ECDHE-ECDSA-AES256-GCM-SHA384 0xC02C tls 1.2 aead" data-search-cat="Ingress TLS">
+                  <th><code>ECDHE-ECDSA-AES256-GCM-SHA384</code></th>
+                  <td data-label="IANA Constant"><code>TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384</code></td>
+                  <td data-label="ID"><code>0xC02C</code></td>
+                  <td data-label="Auth / AEAD">ECDSA / AES-256-GCM (RFC 5288)</td>
+                </tr>
+                <tr data-search="ECDHE-RSA-AES256-GCM-SHA384 0xC030 tls 1.2 aead" data-search-cat="Ingress TLS">
+                  <th><code>ECDHE-RSA-AES256-GCM-SHA384</code></th>
+                  <td data-label="IANA Constant"><code>TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384</code></td>
+                  <td data-label="ID"><code>0xC030</code></td>
+                  <td data-label="Auth / AEAD">RSA / AES-256-GCM (RFC 5288)</td>
+                </tr>
+                <tr data-search="ECDHE-ECDSA-CHACHA20-POLY1305 0xCCA9 tls 1.2 aead" data-search-cat="Ingress TLS">
+                  <th><code>ECDHE-ECDSA-CHACHA20-POLY1305</code></th>
+                  <td data-label="IANA Constant"><code>TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256</code></td>
+                  <td data-label="ID"><code>0xCCA9</code></td>
+                  <td data-label="Auth / AEAD">ECDSA / ChaCha20-Poly1305 (RFC 7905)</td>
+                </tr>
+                <tr data-search="ECDHE-RSA-CHACHA20-POLY1305 0xCCA8 tls 1.2 aead" data-search-cat="Ingress TLS">
+                  <th><code>ECDHE-RSA-CHACHA20-POLY1305</code></th>
+                  <td data-label="IANA Constant"><code>TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256</code></td>
+                  <td data-label="ID"><code>0xCCA8</code></td>
+                  <td data-label="Auth / AEAD">RSA / ChaCha20-Poly1305 (RFC 7905)</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3 id="ingress-security">Security Headers, Header Stripping, Auto-CSP &amp; Auto-CSRF</h3>
+          <div tabindex="0" role="region" aria-labelledby="ingress-sec-caption" class="table-wrapper">
+            <table id="ingress-sec-table">
+              <caption id="ingress-sec-caption">Hardened defaults in <code>ingress.security</code> (<code>snake_case</code> YAML / <code>camelCase</code> JSON)</caption>
+              <thead>
+                <tr>
+                  <th>YAML Key</th>
+                  <th>Default</th>
+                  <th>Behavior</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr data-search="hsts_max_age hsts_include_subdomains hsts_preload strict-transport-security" data-search-cat="Ingress">
+                  <th><code>hsts_max_age</code> / <code>hsts_include_subdomains</code> / <code>hsts_preload</code></th>
+                  <td data-label="Default"><code>31536000</code> / <code>true</code> / <code>true</code></td>
+                  <td data-label="Behavior">Emits <code>Strict-Transport-Security: max-age=31536000; includeSubDomains; preload</code> on TLS responses (always applied, omitted if <code>0</code> or HTTP).</td>
+                </tr>
+                <tr data-search="x_content_type_options referrer_policy permissions_policy nosniff" data-search-cat="Ingress">
+                  <th><code>x_content_type_options</code> / <code>referrer_policy</code> / <code>permissions_policy</code></th>
+                  <td data-label="Default"><code>nosniff</code> / <code>strict-origin-when-cross-origin</code> / <code>geolocation=(), microphone=(), camera=(), payment=()</code></td>
+                  <td data-label="Behavior">Applied <code>always</code> across static (<code>200</code>/<code>206</code>/<code>304</code>), proxied (<code>2xx</code>–<code>5xx</code>), and error (<code>403</code>/<code>404</code>/<code>413</code>/<code>416</code>/<code>429</code>/<code>502</code>/<code>503</code>) responses; set <code>null</code> to disable.</td>
+                </tr>
+                <tr data-search="x_frame_options cross_origin_opener_policy cross_origin_resource_policy coop corp extra_headers" data-search-cat="Ingress">
+                  <th><code>x_frame_options</code> / <code>cross_origin_opener_policy</code> / <code>cross_origin_resource_policy</code> / <code>extra_headers</code></th>
+                  <td data-label="Default">unset / <code>{}</code></td>
+                  <td data-label="Behavior">Opt-in framing, COOP, CORP, and custom headers (CR/LF/NUL rejected; RFC 9110 header names enforced; upstream duplicates replaced).</td>
+                </tr>
+                <tr data-search="strip_server_headers server x-powered-by x-aspnet-version x-runtime x-generator via" data-search-cat="Ingress">
+                  <th><code>strip_server_headers</code></th>
+                  <td data-label="Default"><code>true</code></td>
+                  <td data-label="Behavior">Strips <code>Server</code>, <code>X-Powered-By</code>, <code>X-AspNet-Version</code>, <code>X-AspNetMvc-Version</code>, <code>X-Runtime</code>, <code>X-Generator</code>, <code>X-Drupal-Cache</code>, <code>X-Envoy-Upstream-Service-Time</code>, and <code>Via</code> on every proxied response; never emitted on static/redirect/error responses.</td>
+                </tr>
+                <tr data-search="tls_session_tickets tls_session_resumption tls_session_cache_ttl_secs tls_session_cache_capacity tls_allow_v12 tls_prefer_server_ciphers forward secrecy psk_dhe_ke stek 0-rtt session-id rfc 5246 rfc 5077 ems aead x25519mlkem768 ecdhe" data-search-cat="Ingress">
+                  <th><code>tls_allow_v12</code> / <code>tls_prefer_server_ciphers</code> / <code>tls_session_tickets</code></th>
+                  <td data-label="Default"><code>true</code> / <code>false</code> / <code>false</code></td>
+                  <td data-label="Behavior">Enables hardened TLS 1.2 (6 ECDHE+AEAD suites only, RFC 7627 EMS, RFC 5746 Renegotiation Info, RFC 8446 downgrade sentinel; set <code>false</code> for TLS 1.3-only), honors client cipher order by default, and keeps legacy TLS 1.2 RFC 5077 stateless tickets strictly off.</td>
+                </tr>
+                <tr data-search="tls_session_resumption tls_session_cache_ttl_secs tls_session_cache_capacity psk_dhe_ke stek 2-slot zeroize sni aad 0-rtt session-id lru rfc 5246 rfc 7627 ems" data-search-cat="Ingress">
+                  <th><code>tls_session_resumption</code> / <code>tls_session_cache_ttl_secs</code> / <code>tls_session_cache_capacity</code></th>
+                  <td data-label="Default"><code>true</code> / <code>600</code> / <code>4096</code></td>
+                  <td data-label="Behavior">Forward-secret resumption (disableable via <code>false</code>). TLS 1.3 uses <code>psk_dhe_ke</code> (ephemeral ECDHE), 1-hour auto-rotating 2-slot STEK (zeroized on retirement), SNI-bound AAD, and no 0-RTT early data. TLS 1.2 uses a stateful RFC 5246 LRU Session-ID cache (TTL <code>60..=7200</code>s, capacity <code>1..=65536</code>) requiring EMS, SNI binding, and volatile zeroization of <code>master_secret</code>.</td>
+                </tr>
+                <tr data-search="compression_enabled compression_min_bytes compression_max_bytes zstd gzip vary etag" data-search-cat="Ingress">
+                  <th><code>compression_enabled</code> / <code>compression_min_bytes</code> / <code>compression_max_bytes</code></th>
+                  <td data-label="Default"><code>true</code> / <code>1024</code> / <code>10485760</code> (10 MiB)</td>
+                  <td data-label="Behavior">Dynamic <code>zstd</code>/<code>gzip</code> compression for compressible MIME types (sidecars take priority; <code>Range</code> bypassed; skips SSE/WebSocket/chunked/binary proxied responses).</td>
+                </tr>
+                <tr data-search="static_cache_enabled static_cache_max_bytes static_cache_max_file_bytes static_cache_min_hits hotfilecache lru mtime" data-search-cat="Ingress">
+                  <th><code>static_cache_enabled</code> / <code>static_cache_max_bytes</code> / <code>static_cache_max_file_bytes</code> / <code>static_cache_min_hits</code></th>
+                  <td data-label="Default"><code>true</code> / <code>33554432</code> (32 MiB) / <code>262144</code> (256 KiB) / <code>2</code></td>
+                  <td data-label="Behavior">In-memory <code>HotFileCache</code> with 2-hit admission (8,192-key hit table with halving decay), strict LRU byte budget, and <code>(mtime, size)</code> staleness checks; larger files stream in 64 KiB chunks from OS page cache.</td>
+                </tr>
+                <tr data-search="csp auto_csp csp_directives content-security-policy allowedDomains ramp global" data-search-cat="Ingress">
+                  <th><code>auto_csp</code> / <code>csp</code> / <code>csp_directives</code></th>
+                  <td data-label="Default"><code>true</code> / unset / empty</td>
+                  <td data-label="Behavior">Raw <code>csp</code> wins verbatim; <code>auto_csp: false</code> omits CSP. Otherwise synthesizes CSP from each instance's <code>domains</code> + <code>allowedDomains</code> (normalizing hosts, keeping <code>*.domain</code> and bracketed IPv6, skipping bare <code>*</code>, preserving hash/nonce case) with optional per-directive <code>csp_directives</code> overrides.</td>
+                </tr>
+                <tr data-search="csrf_protection auto_csrf csrf_trusted_origins csrf_exempt_paths sec-fetch-site bearer origin referer" data-search-cat="Ingress">
+                  <th><code>csrf_protection</code> / <code>auto_csrf</code> / <code>csrf_trusted_origins</code> / <code>csrf_exempt_paths</code></th>
+                  <td data-label="Default"><code>false</code> / <code>true</code> / <code>[]</code> / <code>[]</code></td>
+                  <td data-label="Behavior">When enabled, guards <code>POST</code>/<code>PUT</code>/<code>PATCH</code>/<code>DELETE</code>: exempts <code>csrf_exempt_paths</code> (exact or trailing <code>*</code>) and stateless <code>Authorization: Bearer</code> requests without <code>Cookie</code>; rejects <code>Sec-Fetch-Site: cross-site</code>; validates <code>Origin</code> (or <code>Referer</code> fallback) against auto-derived <code>https://&lt;domain&gt;</code> plus trusted origins (supports <code>https://*.domain</code>) with <code>403 Forbidden</code>.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="accordion">
+            <details>
+              <summary>Auto-CSP &amp; structured <code>csp_directives</code> example (Ramp Global style)</summary>
+              <div class="details-body">
+                <p>Per-route (<code>ingress.routes[].security</code>) and per-instance (<code>container.ingress.security</code>) blocks merge over global <code>ingress.security</code>. <code>default_src</code> and <code>connect_src</code> append to auto-derived <code>'self'</code>, <code>domains</code>, and <code>allowedDomains</code> (plus <code>wss:</code> in <code>connect-src</code>), while all other specified directives emit verbatim.</p>
+                <div class="code-block">
+                  <div class="code-header"><span>yaml — /etc/aether/aether.yml</span><button class="copy-btn" type="button">Copy</button></div>
+                  <pre><code>ingress:
+  enabled: true
+  security:
+    hsts_max_age: 31536000
+    hsts_include_subdomains: true
+    hsts_preload: true
+    x_content_type_options: "nosniff"
+    referrer_policy: "strict-origin-when-cross-origin"
+    permissions_policy: "geolocation=(), microphone=(), camera=(), payment=()"
+    strip_server_headers: true
+    tls_session_tickets: false
+    tls_session_resumption: true
+    tls_session_cache_ttl_secs: 600
+    tls_session_cache_capacity: 4096
+    tls_allow_v12: true
+    tls_prefer_server_ciphers: false
+    compression_enabled: true
+    compression_min_bytes: 1024
+    compression_max_bytes: 10485760
+    static_cache_enabled: true
+    static_cache_max_bytes: 33554432
+    static_cache_max_file_bytes: 262144
+    static_cache_min_hits: 2
+    auto_csp: true
+    csp_directives:
+      connect_src: ["*.ramp.global", "*.sentry.io", "*.amazonaws.com", "*.mapbox.com"]
+      font_src: ["'self'", "data:", "https://fonts.gstatic.com"]
+      img_src: ["'self'", "data:", "blob:", "https://*.amazonaws.com", "https://*.mapbox.com"]
+      media_src: ["'self'", "blob:", "https://*.amazonaws.com"]
+      worker_src: ["'self'", "blob:"]
+      frame_src: ["'self'", "https://www.youtube-nocookie.com", "https://view.officeapps.live.com", "https://*.amazonaws.com"]
+      script_src: ["'self'", "'unsafe-inline'", "*.ramp.global"]
+      style_src: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"]
+      object_src: ["'none'"]
+      base_uri: ["'self'"]
+      form_action: ["'self'", "*.ramp.global"]
+      frame_ancestors: ["'self'"]
+    csrf_protection: false
+    auto_csrf: true
+    csrf_trusted_origins: []
+    csrf_exempt_paths: []
+    cache_control_immutable: "public, max-age=31536000, immutable"
+    cache_control_html: "no-cache, must-revalidate"
+    cache_control_default: "public, max-age=3600"</code></pre>
+                </div>
+              </div>
+            </details>
+          </div>
+          <p>
+            API tokens (such as <code>acme_dns_api_token</code>) are redacted to <code>"***"</code> in <code>GET /api/ingress/status</code> and <code>[REDACTED]</code> in debug logs. Download the built-in Root CA certificate with <code>GET /api/ingress/ca</code> (<code>application/x-pem-file</code>) or <code>aether ingress ca-cert</code>.
+          </p>
+        </section>
+
+        <!-- EPHEMERAL SANDBOXES -->
+        <section id="sandboxes" class="doc-section" data-keywords="sandbox ephemeral task run session offline zero warm pools ttl idle">
+          <span class="section-eyebrow">Sandboxes &amp; Agents</span>
+          <h2>Agentic Ephemeral Sandboxes (Zero Warm Pools)</h2>
+          <p>
+            Aether deliberately runs <strong>zero warm sandbox pools</strong>. Every task boots cleanly on demand, binds strictly to its task lifecycle, stays isolated from <code>instances.json</code>, and discards its container, network namespace, secret proxy, env file, and <code>/workspace</code> immediately on exit, destroy, TTL expiry, or idle timeout.
+          </p>
+
+          <div class="card-grid two-col">
+            <article class="card">
+              <div class="card-icon pill blue">1×</div>
+              <h4>One-Shot Execution</h4>
+              <p><code>POST /api/tasks/run</code> (or <code>aether run</code>) uploads inline files, pipes optional <code>stdin</code>, streams live NDJSON stdout/stderr (<code>?stream=true</code>), collects requested output artifacts, tears down the sandbox, and records an immutable <code>ExecutionReceipt</code>.</p>
+            </article>
+            <article class="card">
+              <div class="card-icon pill violet">∞</div>
+              <h4>Multi-Step Task Sessions</h4>
+              <p><code>POST /api/tasks</code> keeps a single <code>/workspace</code> alive across multiple <code>exec</code>, file, archive, shell, fork, and preview calls until <code>DELETE /api/tasks/:id</code> or TTL / idle reaper expiration.</p>
+            </article>
+          </div>
+
+          <div class="code-block">
+            <div class="code-header"><span>bash — one-shot offline sandbox</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code>aether run --template python --isolation gvisor --read-only \
+  --stdin "21 * 2" \
+  -- python3 -c "import sys; print(eval(sys.stdin.read()))"</code></pre>
+          </div>
+
+          <div class="code-block">
+            <div class="code-header"><span>bash — multi-step session workflow</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code># 1. Create a task session matching required capabilities
+aether task create --cap code_execution --cap mcp_server --ttl 900 --idle 300
+
+# 2. Stream a local folder into /workspace as .tar.gz
+aether task upload task_abcd1234 ./repo .
+
+# 3. Execute commands inside the same workspace
+aether task exec task_abcd1234 --stream -- node --test
+
+# 4. Pull built artifacts back as .tar.gz
+aether task download task_abcd1234 dist ./dist.tar.gz --archive
+
+# 5. Discard container, namespace, previews, and workspace immediately
+aether task rm task_abcd1234</code></pre>
+          </div>
+        </section>
+
+        <!-- TEMPLATES & ISOLATION -->
+        <section id="templates" class="doc-section" data-keywords="templates capabilities minimal python node browser isolation oci gvisor runsc krun libkrun runtime install status auto_install_isolation">
+          <span class="section-eyebrow">Sandboxes &amp; Agents</span>
+          <h2>Named Templates, Capabilities &amp; Isolation Runtimes</h2>
+          <p>
+            Instead of forcing agents to guess container image tags, callers can specify a <strong>named template</strong> (<code>--template</code>), request <strong>capability tags</strong> (<code>--cap</code>, automatically choosing the lightest matching template), or pass an explicit OCI image (when allowed by policy). Custom templates can be added or overridden under <code>task_templates</code> in <code>aether.yml</code>.
+          </p>
+
+          <div tabindex="0" role="region" aria-labelledby="templates-table-caption" class="table-wrapper">
+            <table>
+              <caption id="templates-table-caption">Built-in sandbox templates</caption>
+              <thead>
+                <tr>
+                  <th>Template</th>
+                  <th>Default Image</th>
+                  <th>Capabilities</th>
+                  <th>Defaults</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr data-search="minimal alpine file_search shell readonly" data-search-cat="Template">
+                  <th><code>minimal</code></th>
+                  <td data-label="Default Image"><code>alpine:3.21</code></td>
+                  <td data-label="Capabilities"><code>file_search</code>, <code>shell</code></td>
+                  <td data-label="Defaults">0.5 CPU, 256m RAM, read-only rootfs</td>
+                </tr>
+                <tr data-search="python code_execution data analysis" data-search-cat="Template">
+                  <th><code>python</code></th>
+                  <td data-label="Default Image"><code>python:3.12-slim</code></td>
+                  <td data-label="Capabilities"><code>code_execution</code>, <code>file_search</code>, <code>shell</code></td>
+                  <td data-label="Defaults">1.0 CPU, 512m RAM</td>
+                </tr>
+                <tr data-search="node javascript typescript mcp_server" data-search-cat="Template">
+                  <th><code>node</code></th>
+                  <td data-label="Default Image"><code>node:22-alpine</code></td>
+                  <td data-label="Capabilities"><code>code_execution</code>, <code>file_search</code>, <code>mcp_server</code>, <code>shell</code></td>
+                  <td data-label="Defaults">1.0 CPU, 512m RAM</td>
+                </tr>
+                <tr data-search="browser playwright chromium url_context" data-search-cat="Template">
+                  <th><code>browser</code></th>
+                  <td data-label="Default Image"><code>mcr.microsoft.com/playwright:v1.50.0-noble</code></td>
+                  <td data-label="Capabilities"><code>browser</code>, <code>url_context</code>, <code>code_execution</code>, <code>file_search</code>, <code>shell</code></td>
+                  <td data-label="Defaults">2.0 CPU, 1536m RAM</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>MicroVM &amp; User-Space Kernel Isolation Options</h3>
+          <div tabindex="0" role="region" aria-labelledby="isolation-table-caption" class="table-wrapper">
+            <table>
+              <caption id="isolation-table-caption">Supported isolation runtimes (set per task or globally via <code>task_isolation</code> / <code>min_isolation</code>)</caption>
+              <thead>
+                <tr>
+                  <th>Mode</th>
+                  <th>OCI Runtime Flag</th>
+                  <th>Isolation Boundary</th>
+                  <th>Policy Rank</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr data-search="oci default podman runc crun" data-search-cat="Isolation">
+                  <th><code>oci</code></th>
+                  <td data-label="OCI Runtime Flag"><em>(default runtime)</em></td>
+                  <td data-label="Isolation Boundary">Linux namespaces, cgroups, <code>--cap-drop=ALL</code>, <code>no-new-privileges</code>, <code>--pids-limit</code></td>
+                  <td data-label="Policy Rank">0</td>
+                </tr>
+                <tr data-search="gvisor runsc user-space kernel" data-search-cat="Isolation">
+                  <th><code>gvisor</code></th>
+                  <td data-label="OCI Runtime Flag"><code>--runtime=runsc</code></td>
+                  <td data-label="Isolation Boundary">User-space kernel (Sentry) intercepting syscalls before host Linux</td>
+                  <td data-label="Policy Rank">1</td>
+                </tr>
+                <tr data-search="krun libkrun crun-krun microvm" data-search-cat="Isolation">
+                  <th><code>krun</code></th>
+                  <td data-label="OCI Runtime Flag"><code>--runtime=krun</code></td>
+                  <td data-label="Isolation Boundary">Lightweight KVM MicroVM per task via <code>libkrun</code></td>
+                  <td data-label="Policy Rank">2</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p>
+            Inspect and install optional isolation runtimes with <code>aether runtime status</code> and <code>aether runtime install &lt;gvisor|krun&gt;</code>. With <code>auto_install_isolation: true</code> in <code>aether.yml</code>, Aether automatically installs <code>gvisor</code> or <code>krun</code> on first use if not already present.
+          </p>
+          <div class="callout amber">
+            <strong>Ubuntu 26.04 note for <code>krun</code></strong>
+            Stock Ubuntu 26.04 does not ship apt packages for <code>crun-krun</code> or <code>libkrun</code>. Use <code>gvisor</code> on stock Ubuntu or non-KVM hosts, or install <code>crun-krun</code> / <code>libkrun</code> manually from a PPA/source build before running <code>sudo aether runtime install krun</code>.
+          </div>
+        </section>
+
+        <!-- STREAMING, SHELL, FORK & PREVIEW -->
+        <section id="streaming-fork-preview" class="doc-section" data-keywords="file upload download tar.gz archive streaming tty shell ssh fork snapshot preview url signed">
+          <span class="section-eyebrow">Sandboxes &amp; Agents</span>
+          <h2>File Streaming, Interactive Shell, Workspace Fork &amp; Preview URLs</h2>
+          <div class="card-grid">
+            <article class="card">
+              <h4>Binary &amp; Archive Streaming</h4>
+              <p>Upload/download raw binaries via <code>PUT/GET /api/tasks/:id/file?path=…</code> or full <code>.tar.gz</code> trees via <code>PUT/GET /api/tasks/:id/archive</code>. Path traversal and symlink escapes are blocked, and archive extraction caps entries (5,000), single files (64 MiB), and uncompressed total (256 MiB).</p>
+            </article>
+            <article class="card">
+              <h4>Interactive TTY Shell (No <code>sshd</code>)</h4>
+              <p><code>aether task shell &lt;id&gt;</code> (aliases: <code>ssh</code>, <code>sh</code>) attaches directly to the running sandbox via container runtime exec — zero SSH daemon, keys, or open ports inside the container.</p>
+            </article>
+            <article class="card">
+              <h4>Workspace Forking</h4>
+              <p><code>POST /api/tasks/:id/fork</code> safely clones a live session’s <code>/workspace</code> (skipping symlinks, enforcing <code>max_workspace_bytes</code>) into a brand-new sibling session with its own quota lease — ideal for parallel agent branching and speculative edits.</p>
+            </article>
+            <article class="card">
+              <h4>Ephemeral Signed Preview URLs</h4>
+              <p><code>POST /api/tasks/:id/preview</code> issues an HMAC-SHA256 signed <code>pv_&lt;hex&gt;</code> URL served at <code>/preview/:token/…</code> forwarding to an exposed loopback port (<code>-p 127.0.0.1::PORT</code>) or sandbox IP. Responses carry <code>X-Robots-Tag: noindex</code>, <code>X-Frame-Options: SAMEORIGIN</code>, and <code>Referrer-Policy: no-referrer</code>. Auto-revoked on destroy and TTL reap.</p>
+            </article>
+          </div>
+
+          <div class="code-block">
+            <div class="code-header"><span>bash — fork &amp; ephemeral preview</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code># Fork a live workspace for a parallel agent branch
+aether task fork task_abcd1234 --id task_branch_b --ttl 600
+
+# Expose port 3000 via a short-lived signed preview URL
+aether task preview task_branch_b --port 3000 --ttl 300
+
+# Revoke all preview links early
+aether task preview-stop task_branch_b</code></pre>
+          </div>
+        </section>
+
+        <!-- SECURITY & ZERO-SECRET PROXY -->
+        <section id="security" class="doc-section" data-keywords="security ssrf dns rebinding nftables egress zero secret proxy placeholder credential rbac argon2id csrf aes-256-gcm redaction">
+          <span class="section-eyebrow">Enterprise &amp; SaaS</span>
+          <h2>Security Hardening &amp; Zero-Secret Credential Proxy</h2>
+          <p>
+            Aether assumes scripts and AI agents executing inside sandboxes may be untrusted or prompt-injected. Defense-in-depth operates at the network, DNS, credential, filesystem, and API layers simultaneously.
+          </p>
+
+          <div class="card-grid two-col">
+            <article class="card">
+              <div class="card-icon pill emerald">DNS</div>
+              <h4>Hard SSRF &amp; DNS-Rebinding Defense</h4>
+              <p>Even when a domain is allowlisted, <code>aether-sandbox</code> strips and blocks DNS answers resolving to loopback (<code>127.0.0.0/8</code>, <code>::1</code>), RFC1918 (<code>10/8</code>, <code>172.16/12</code>, <code>192.168/16</code>), cloud metadata / link-local (<code>169.254.0.0/16</code>, <code>fe80::/10</code>), CGNAT (<code>100.64.0.0/10</code>), IPv6 ULA (<code>fc00::/7</code>), multicast, and IPv4-mapped IPv6 (<code>::ffff:169.254.169.254</code>) <em>before</em> updating <code>nftables</code>. Also enforced on webhook URLs and the credential proxy.</p>
+            </article>
+            <article class="card">
+              <div class="card-icon pill rose">0🔑</div>
+              <h4>Zero-Secret-in-Sandbox Proxy</h4>
+              <p>API keys passed via <code>secretInjections</code> <strong>never enter container env vars</strong>. A per-sandbox proxy binds on <code>10.200.&lt;sid&gt;.1:&lt;port&gt;</code>, injects opaque <code>aether_sec_&lt;hex&gt;</code> placeholders into the container, swaps the real key <em>only</em> on <code>allowedHosts</code>, returns <code>403</code> if a placeholder is sent to an unauthorized host, and scrubs echoed secrets from responses.</p>
+            </article>
+            <article class="card">
+              <div class="card-icon pill violet">NET</div>
+              <h4>Atomic <code>nftables</code> &amp; Offline Default</h4>
+              <p>Sandboxes default to <code>--network=none</code>. When <code>allowedDomains</code> or <code>allowedIPs</code> are configured, <code>aether-sandbox --net-only</code> creates a dedicated netns with single-transaction <code>nft -f -</code> rules, wildcard domain matching, port ranges, and live <code>egress.log</code> auditing.</p>
+            </article>
+            <article class="card">
+              <div class="card-icon pill blue">IAM</div>
+              <h4>Multi-Tenant RBAC &amp; Secrets at Rest</h4>
+              <p>Scoped API keys and roles (<code>readonly</code>, <code>metrics_viewer</code>, <code>edit</code>, <code>tenant_admin</code>, super-user), Argon2id password hashing, CSRF Origin checks on cookie mutations, rate-limited sign-in (10 failures / 60s), AES-256-GCM encrypted instance env files, and automatic stdout/stderr secret redaction.</p>
+            </article>
+          </div>
+
+          <div class="code-block">
+            <div class="code-header"><span>json — zero-secret credential injection on POST /api/tasks/run</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code>{
+  "template": "python",
+  "command": ["python3", "agent.py"],
+  "secretInjections": [
+    {
+      "envVar": "OPENAI_API_KEY",
+      "secretValue": "sk-live-never-enters-container",
+      "allowedHosts": ["api.openai.com"],
+      "headerName": "Authorization",
+      "headerPrefix": "Bearer ",
+      "baseUrlEnvVar": "OPENAI_BASE_URL"
+    }
+  ]
+}</code></pre>
+          </div>
+
+          <div class="callout emerald">
+            <strong>What the container sees</strong>
+            <code>OPENAI_API_KEY=aether_sec_9f3c…</code> and <code>OPENAI_BASE_URL=http://10.219.175.1:41234/https/api.openai.com</code>. Running <code>printenv</code> or attempting to forward the placeholder to <code>evil.example.com</code> returns <code>403 Forbidden</code> and never leaks the real credential.
+          </div>
+        </section>
+
+        <!-- POLICIES, QUOTAS & EXIT DIAGNOSIS -->
+        <section id="policies-quotas" class="doc-section" data-keywords="task_policy policy engine mount prefix require_template_only min_isolation default_user quota rate limit 429 exit diagnosis oom">
+          <span class="section-eyebrow">Enterprise &amp; SaaS</span>
+          <h2>Policy Engine, Tenant Quotas &amp; Exit Diagnosis</h2>
+          <p>
+            The <code>task_policy</code> block in <code>/etc/aether/aether.yml</code> ships with safe defaults (SSRF blocking ON, non-root host bind mounts OFF, generous resource ceilings, arbitrary images allowed until locked down) and supports per-tenant overrides under <code>tenant_overrides</code>.
+          </p>
+
+          <ul class="clean-list">
+            <li><strong>Bind-Mount Lockdown:</strong> Non-root callers receive <code>403 POLICY_DENIED</code> on <code>mounts</code> unless <code>allow_host_mounts_for_tenants: true</code> and every source path stays inside <code>allowed_mount_prefixes</code> without <code>..</code> traversal.</li>
+            <li><strong>Image &amp; Isolation Governance:</strong> Toggle <code>require_template_only: true</code>, restrict <code>allowed_image_prefixes</code>, enforce a minimum runtime floor via <code>min_isolation: gvisor | krun</code>, enable <code>auto_install_isolation: true</code> for first-use runtime provisioning, set <code>default_user: "1000:1000"</code>, and mandate <code>enforce_read_only_rootfs: true</code>.</li>
+            <li><strong>Kernel Resource &amp; Escape Hardening:</strong> Enforce writable-layer disk quotas (<code>container_storage_mb</code> via <code>--storage-opt</code>), <code>tmpfs_size_mb</code>, <code>shm_size_mb</code>, <code>ulimit_nofile</code>, <code>ulimit_fsize_mb</code>, block I/O limits (<code>io_weight</code>, <code>device_read_bps</code>, <code>device_write_bps</code>), user-namespace remapping (<code>userns_mode: auto | keep-id | nomap | private</code>), built-in strict seccomp syscall deny-list (<code>seccomp_profile: builtin-strict</code>), AppArmor profile (<code>apparmor_profile</code>), and kernel <code>tc</code> TBF bandwidth caps (<code>egress_bandwidth_kbps</code>, <code>ingress_bandwidth_kbps</code>).</li>
+            <li><strong>At-Rest Secret Encryption:</strong> Sensitive env vars, <code>secretInjections</code> values, and <code>webhook_secret</code> fields persisted in <code>jobs.json</code> and <code>schedules.json</code> are AES-256-GCM encrypted with the host-derived key (<code>aether:enc:v1:</code>).</li>
+            <li><strong>RAII Multi-Tenant Quotas:</strong> <code>TaskQuotaTracker</code> enforces global &amp; per-tenant concurrent runs (default 32 / 8), active sessions (8), aggregate CPU (16.0) &amp; RAM (16,384 MB), workspace disk size (1 GiB), and 60s sliding-window rate limits (120 runs/min), returning <code>429 QUOTA_EXCEEDED</code>. Leases automatically release on drop.</li>
+          </ul>
+
+          <h3>Structured Exit &amp; Crash Diagnostics</h3>
+          <div tabindex="0" role="region" aria-labelledby="diag-table-caption" class="table-wrapper">
+            <table>
+              <caption id="diag-table-caption">Exit status classifications returned by tasks, jobs, pods, and receipts</caption>
+              <thead>
+                <tr>
+                  <th>Status / Code</th>
+                  <th>Category</th>
+                  <th>Root-Cause Meaning</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr data-search="succeeded 0 clean exit" data-search-cat="Diagnosis">
+                  <th><code>succeeded</code> (<code>0</code>)</th>
+                  <td data-label="Category">Clean Exit</td>
+                  <td data-label="Root-Cause Meaning">Completed normally with exit code 0.</td>
+                </tr>
+                <tr data-search="oom_killed out of memory 137" data-search-cat="Diagnosis">
+                  <th><code>oom_killed</code></th>
+                  <td data-label="Category">Memory Limit</td>
+                  <td data-label="Root-Cause Meaning">Terminated by kernel OOM Killer after exceeding cgroup memory cap.</td>
+                </tr>
+                <tr data-search="killed_sigkill 137 sigkill" data-search-cat="Diagnosis">
+                  <th><code>killed_sigkill</code> (<code>137</code>)</th>
+                  <td data-label="Category">Signal 9</td>
+                  <td data-label="Root-Cause Meaning">Killed by <code>SIGKILL</code> (often OOM or forced termination).</td>
+                </tr>
+                <tr data-search="timed_out timeout" data-search-cat="Diagnosis">
+                  <th><code>timed_out</code></th>
+                  <td data-label="Category">Timeout</td>
+                  <td data-label="Root-Cause Meaning">Execution exceeded configured <code>timeoutSeconds</code> and container was removed.</td>
+                </tr>
+                <tr data-search="cancelled cancel" data-search-cat="Diagnosis">
+                  <th><code>cancelled</code></th>
+                  <td data-label="Category">Cancelled</td>
+                  <td data-label="Root-Cause Meaning">Stopped by caller cancellation or cron <code>cancel_previous</code> overlap policy.</td>
+                </tr>
+                <tr data-search="command_not_found 127" data-search-cat="Diagnosis">
+                  <th><code>command_not_found</code> (<code>127</code>)</th>
+                  <td data-label="Category">Exec Error</td>
+                  <td data-label="Root-Cause Meaning">Binary or executable not found in container <code>$PATH</code>.</td>
+                </tr>
+                <tr data-search="permission_denied 126" data-search-cat="Diagnosis">
+                  <th><code>permission_denied</code> (<code>126</code>)</th>
+                  <td data-label="Category">Exec Error</td>
+                  <td data-label="Root-Cause Meaning">Command found but not executable or denied permissions.</td>
+                </tr>
+                <tr data-search="134 sigabrt 139 sigsegv 143 sigterm" data-search-cat="Diagnosis">
+                  <th><code>134</code> / <code>139</code> / <code>143</code></th>
+                  <td data-label="Category">Signals</td>
+                  <td data-label="Root-Cause Meaning"><code>134</code> Abort (<code>SIGABRT</code>), <code>139</code> Segfault (<code>SIGSEGV</code>), <code>143</code> Graceful <code>SIGTERM</code> (pod diagnostics).</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- ASYNC JOBS & CRON SCHEDULER -->
+        <section id="jobs-schedules" class="doc-section" data-keywords="async jobs queue priority idempotency retries backoff webhook hmac-sha256 cron scheduler overlap skip queue cancel_previous">
+          <span class="section-eyebrow">Enterprise &amp; SaaS</span>
+          <h2>Async Job Queue &amp; Recurring Cron Scheduler</h2>
+          <div class="card-grid two-col">
+            <article class="card">
+              <h4>Async Background Jobs (<code>/api/jobs</code>)</h4>
+              <ul class="clean-list">
+                <li><strong>Idempotency Keys:</strong> Duplicate submissions per tenant return <code>200 OK</code> with the existing job record instead of double-running.</li>
+                <li><strong>Priority, Concurrency &amp; Retries:</strong> The async job worker pool executes up to <code>job_worker_concurrency</code> jobs concurrently (default <code>4</code>) with a 10-second graceful drain on shutdown. Higher-priority queued jobs run first. Failed attempts retry up to <code>maxRetries</code> (0–10) with exponential backoff (capped at 300s). Quota pressure requeues jobs cleanly without burning retries.</li>
+                <li><strong>Crash Recovery:</strong> Persists atomically to <code>jobs.json</code>; any <code>running</code> job interrupted by a daemon restart automatically retries or marks failed.</li>
+                <li><strong>HMAC-SHA256 Pinned-IP Webhooks:</strong> Completion callbacks validate target URLs against SSRF with a single DNS resolution, connect directly to the pinned IP (TLS SNI verified, zero redirects followed, CRLF/NUL/invalid headers rejected, body snippet capped at 4 KiB), retry up to 3×, and sign payloads with <code>X-Aether-Timestamp</code> + <code>X-Aether-Signature: sha256=&lt;hex&gt;</code>.</li>
+              </ul>
+            </article>
+            <article class="card">
+              <h4>Recurring Timezone-Aware Cron (<code>/api/schedules</code>)</h4>
+              <ul class="clean-list">
+                <li><strong>Pure-Rust 5-Field Cron with Timezones:</strong> Defaults to <strong>UTC</strong> and supports IANA TZif v1–v4 zones (with POSIX TZ footer rules for future years and DST spring-forward/fall-back handling) plus fixed offsets (<code>+HH:MM</code>, <code>-HHMM</code>, <code>UTC+H</code>) via <code>--timezone</code> / <code>--tz</code>. Supports <code>*</code>, <code>*/n</code>, ranges <code>a-b</code>, steps <code>a-b/n</code>, comma lists, and exact leap-year calendar math.</li>
+                <li><strong>Built-In Macros:</strong> <code>@hourly</code>, <code>@daily</code>, <code>@midnight</code>, <code>@weekly</code>, <code>@monthly</code>, <code>@every_1m</code>, <code>@every_5m</code>, <code>@every_15m</code>, <code>@every_30m</code>.</li>
+                <li><strong>Overlap Policies:</strong> Choose <code>skip</code> (default), <code>queue</code>, or <code>cancel_previous</code> when a prior run is still active.</li>
+                <li><strong>Operator Controls:</strong> Pause, resume, manually trigger immediately, and inspect run counts / last job IDs.</li>
+              </ul>
+            </article>
+          </div>
+
+          <div class="code-block">
+            <div class="code-header"><span>bash — async job &amp; cron schedule</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code># Submit an idempotent async job with retries and HMAC-signed webhook
+aether job submit --template python --retries 3 --priority 10 \
+  --idempotency-key invoice-2026-12 \
+  --webhook-url https://hooks.example.com/aether \
+  --webhook-secret whsec_prod_secret \
+  -- python3 generate_report.py
+
+# Schedule a nightly timezone-aware job (defaults to UTC)
+aether schedule create --name nightly-cleanup --cron "0 3 * * *" \
+  --timezone Europe/Prague \
+  --template minimal --overlap skip --retries 1 \
+  -- sh -c "echo cleanup complete"</code></pre>
+          </div>
+        </section>
+
+        <!-- METERING & OBSERVABILITY -->
+        <section id="metering" class="doc-section" data-keywords="metering usage billing chargeback receipts jsonl prometheus metrics sse events audit logs">
+          <span class="section-eyebrow">Enterprise &amp; SaaS</span>
+          <h2>SaaS Metering, Compliance Receipts &amp; Observability</h2>
+          <p>
+            Every <code>task_run</code>, <code>task_exec</code>, and <code>job</code> execution appends an immutable <code>ExecutionReceipt</code> NDJSON record to <code>usage_receipts.jsonl</code> (auto-rotating past 50 MiB), recording tenant, actor, template, image, isolation runtime, network mode, allowlisted domains, duration, CPU-ms billed, memory-MB-seconds billed, exit status, and reason.
+          </p>
+
+          <div class="card-grid">
+            <article class="card">
+              <h4>Tenant Usage Rollups</h4>
+              <p><code>GET /api/usage?tenant=…&amp;from=…&amp;to=…</code> returns run counts by outcome, billed CPU-ms, billed memory-MB-seconds, workspace bytes, and live <code>TaskQuotaTracker</code> utilization.</p>
+            </article>
+            <article class="card">
+              <h4>Compliance Receipts</h4>
+              <p><code>GET /api/receipts?tenant=…&amp;limit=100</code> exposes recent immutable execution receipts scoped strictly to the caller’s accessible tenants.</p>
+            </article>
+            <article class="card">
+              <h4>Prometheus, SSE &amp; Audit</h4>
+              <p><code>GET /metrics</code> (text or JSON via <code>/api/metrics</code>) exports tenant-scoped gauges and counters. Real-time events stream on <code>/api/events</code> and security actions log to <code>/api/audit/logs</code>.</p>
+            </article>
+          </div>
+
+          <div class="code-block">
+            <div class="code-header"><span>prometheus metrics excerpt</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code>aether_instance_up{id="api",tenant="acme",package="api-svc"} 1
+aether_tasks_active_sessions{tenant="acme"} 2
+aether_jobs_queued{tenant="acme"} 1
+aether_jobs_running{tenant="acme"} 1
+aether_tasks_runs_total{tenant="acme",outcome="succeeded"} 48
+aether_tasks_cpu_ms_total{tenant="acme"} 192400
+aether_tasks_memory_mb_seconds_total{tenant="acme"} 98500</code></pre>
+          </div>
+        </section>
+
+        <!-- REST API REFERENCE -->
+        <section id="api-reference" class="doc-section" data-keywords="rest api endpoints routes http get post put delete preview jobs schedules tasks usage receipts metrics">
+          <span class="section-eyebrow">Reference</span>
+          <h2>REST API Reference</h2>
+          <p class="muted">All <code>/api/*</code> endpoints (except <code>/api/session/sign-in</code>) require Bearer token or CSRF-protected session cookie auth. Preview links at <code>/preview/:token/…</code> authenticate via HMAC-signed short-lived token.</p>
+
+          <div class="filter-bar" role="group" aria-label="Filter API endpoints by category" data-filter-target="api-table">
+            <button class="filter-btn" type="button" data-filter="all" aria-pressed="true">All</button>
+            <button class="filter-btn" type="button" data-filter="hosting" aria-pressed="false">Hosting</button>
+            <button class="filter-btn" type="button" data-filter="sandboxes" aria-pressed="false">Sandboxes</button>
+            <button class="filter-btn" type="button" data-filter="jobs" aria-pressed="false">Jobs &amp; Cron</button>
+            <button class="filter-btn" type="button" data-filter="security" aria-pressed="false">Security &amp; IAM</button>
+            <button class="filter-btn" type="button" data-filter="metering" aria-pressed="false">Metering</button>
+          </div>
+
+          <div tabindex="0" role="region" aria-labelledby="api-table-caption" class="table-wrapper">
+            <table id="api-table">
+              <caption id="api-table-caption">Aether daemon HTTP endpoints (<code>127.0.0.1:8585</code>)</caption>
+              <thead>
+                <tr>
+                  <th>Endpoint</th>
+                  <th>Method</th>
+                  <th>Access</th>
+                  <th>Description</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr data-cat="hosting" data-search="create instance deploy static hybrid" data-search-cat="API">
+                  <th><code>/api/instance/create</code></th>
+                  <td data-label="Method"><span class="method post">POST</span></td>
+                  <td data-label="Access">Create pod</td>
+                  <td data-label="Description">Create and deploy a container, pure-static, or hybrid instance.</td>
+                </tr>
+                <tr data-cat="hosting" data-search="update rollout blue green preview" data-search-cat="API">
+                  <th><code>/api/instance/update</code></th>
+                  <td data-label="Method"><span class="method post">POST</span></td>
+                  <td data-label="Access">Update pod</td>
+                  <td data-label="Description">Zero-downtime blue-green update (also <code>/update/preview</code>, <code>/restart</code>).</td>
+                </tr>
+                <tr data-cat="hosting" data-search="instance scale replicas blue green" data-search-cat="API">
+                  <th><code>/api/instance/scale</code></th>
+                  <td data-label="Method"><span class="method post">POST</span></td>
+                  <td data-label="Access">Update pod</td>
+                  <td data-label="Description">Dynamically rescale instance replicas (<code>process</code> or <code>pod</code> mode) with blue-green cutover.</td>
+                </tr>
+                <tr data-cat="hosting" data-search="kill process terminate sigkill" data-search-cat="API">
+                  <th><code>/api/kill</code></th>
+                  <td data-label="Method"><span class="method post">POST</span></td>
+                  <td data-label="Access">Update pod</td>
+                  <td data-label="Description">Send termination signal to an Aether-managed process by PID.</td>
+                </tr>
+                <tr data-cat="hosting" data-search="runtime status gvisor krun oci" data-search-cat="API">
+                  <th><code>/api/runtime/status</code></th>
+                  <td data-label="Method"><span class="method get">GET</span></td>
+                  <td data-label="Access">Read state</td>
+                  <td data-label="Description">Inspect availability, binary paths, registration, and KVM status for <code>oci</code>, <code>gvisor</code>, and <code>krun</code>.</td>
+                </tr>
+                <tr data-cat="hosting" data-search="runtime install gvisor krun" data-search-cat="API">
+                  <th><code>/api/runtime/install</code></th>
+                  <td data-label="Method"><span class="method post">POST</span></td>
+                  <td data-label="Access">Global admin</td>
+                  <td data-label="Description">Install and register <code>gvisor</code> or <code>krun</code> isolation runtime (long-running; CLI uses 300s timeout).</td>
+                </tr>
+                <tr data-cat="hosting" data-search="doctor preflight diagnostics health check systemd" data-search-cat="API">
+                  <th><code>/api/doctor</code></th>
+                  <td data-label="Method"><span class="method get">GET</span></td>
+                  <td data-label="Access">Read state</td>
+                  <td data-label="Description">Run host/daemon preflight diagnostics (binaries, runtimes, KVM, systemd unit, permissions, disk headroom, stale artifacts).</td>
+                </tr>
+                <tr data-cat="hosting" data-search="gc garbage collection prune dryRun static temp netns nft job logs" data-search-cat="API">
+                  <th><code>/api/gc</code></th>
+                  <td data-label="Method"><span class="method post">POST</span></td>
+                  <td data-label="Access">Global admin</td>
+                  <td data-label="Description">Reclaim stale static temp dirs, containers, netns, nft tables, and orphaned job logs (supports <code>{"dryRun": true}</code>).</td>
+                </tr>
+                <tr data-cat="hosting" data-search="ingress status config routes certs redacted" data-search-cat="API">
+                  <th><code>/api/ingress/status</code></th>
+                  <td data-label="Method"><span class="method get">GET</span></td>
+                  <td data-label="Access">Global state read</td>
+                  <td data-label="Description">Return redacted ingress config (<code>acmeDnsApiToken</code> masked as <code>"***"</code>), resolved routes, and scanned X.509 certificate summaries.</td>
+                </tr>
+                <tr data-cat="hosting" data-search="ingress routes upsert add atlas tls passthrough" data-search-cat="API">
+                  <th><code>/api/ingress/routes</code></th>
+                  <td data-label="Method"><span class="method post">POST</span></td>
+                  <td data-label="Access">Global admin</td>
+                  <td data-label="Description">Validate and upsert an <code>IngressRoute</code> by normalized hostname (HTTP/HTTPS L7 or <code>tcp://</code> L4 SNI TLS passthrough), persisted to <code>aether.yml</code> and audited.</td>
+                </tr>
+                <tr data-cat="hosting" data-search="ingress routes delete remove host" data-search-cat="API">
+                  <th><code>/api/ingress/routes/:host</code></th>
+                  <td data-label="Method"><span class="method delete">DELETE</span></td>
+                  <td data-label="Access">Global admin</td>
+                  <td data-label="Description">Delete a configured ingress route by normalized hostname (<code>404</code> if not found), persisted to <code>aether.yml</code> and audited.</td>
+                </tr>
+                <tr data-cat="hosting" data-search="ingress ca root certificate pem self_ca" data-search-cat="API">
+                  <th><code>/api/ingress/ca</code></th>
+                  <td data-label="Method"><span class="method get">GET</span></td>
+                  <td data-label="Access">Global state read</td>
+                  <td data-label="Description">Download the built-in Root CA certificate (<code>&lt;cert_storage_dir&gt;/ca/root-ca.crt</code>) as <code>application/x-pem-file</code> (<code>404</code> if not yet generated).</td>
+                </tr>
+                <tr data-cat="hosting" data-search="start stop remove enable disable instance" data-search-cat="API">
+                  <th><code>/api/instance/{start,stop,remove}</code></th>
+                  <td data-label="Method"><span class="method post">POST</span></td>
+                  <td data-label="Access">Update/Delete</td>
+                  <td data-label="Description">Lifecycle management plus <code>/enable</code>, <code>/disable</code>, and <code>/generate-certs</code>.</td>
+                </tr>
+                <tr data-cat="hosting" data-search="systemd service start stop restart" data-search-cat="API">
+                  <th><code>/api/service/{start,stop,restart}</code></th>
+                  <td data-label="Method"><span class="method post">POST</span></td>
+                  <td data-label="Access">System admin</td>
+                  <td data-label="Description">Start, stop, or restart allowlisted host system services (e.g. Nginx).</td>
+                </tr>
+                <tr data-cat="hosting" data-search="npm registry organization scope view" data-search-cat="API">
+                  <th><code>/api/npm/{registry,organization,view}</code></th>
+                  <td data-label="Method"><span class="method post">POST</span></td>
+                  <td data-label="Access">Config / Read</td>
+                  <td data-label="Description">Manage NPM registries and scope mappings (plus <code>/registry/delete</code>, <code>/organization/delete</code>) and query package metadata.</td>
+                </tr>
+                <tr data-cat="hosting" data-search="config daemon raw instance env env-example" data-search-cat="API">
+                  <th><code>/api/config/*</code></th>
+                  <td data-label="Method"><span class="method get">GET</span> <span class="method post">POST</span></td>
+                  <td data-label="Access">Config admin</td>
+                  <td data-label="Description">Read/save daemon config (<code>/api/config</code>, <code>/api/config/daemon/raw</code>) and instance config/env (<code>/api/config/instance/:id/{raw,env,env-example}</code>).</td>
+                </tr>
+                <tr data-cat="hosting" data-search="logs stream backup restore backups prune" data-search-cat="API">
+                  <th><code>/api/instance/backup</code>, <code>/restore</code></th>
+                  <td data-label="Method"><span class="method post">POST</span></td>
+                  <td data-label="Access">Backup cap</td>
+                  <td data-label="Description">Local encrypted <code>.tar.gz</code> backup/restore; list via <code>GET /api/backups</code>.</td>
+                </tr>
+                <tr data-cat="sandboxes" data-search="task templates list capabilities" data-search-cat="API">
+                  <th><code>/api/tasks/templates</code></th>
+                  <td data-label="Method"><span class="method get">GET</span></td>
+                  <td data-label="Access">Read state</td>
+                  <td data-label="Description">List built-in and custom <code>task_templates</code> with capability tags and defaults.</td>
+                </tr>
+                <tr data-cat="sandboxes" data-search="task run one-shot stream ndjson secretInjections" data-search-cat="API">
+                  <th><code>/api/tasks/run[?stream=true]</code></th>
+                  <td data-label="Method"><span class="method post">POST</span></td>
+                  <td data-label="Access">Create pod</td>
+                  <td data-label="Description">Execute one-shot ephemeral sandbox with optional NDJSON streaming and secret proxy.</td>
+                </tr>
+                <tr data-cat="sandboxes" data-search="tasks list create session" data-search-cat="API">
+                  <th><code>/api/tasks</code></th>
+                  <td data-label="Method"><span class="method get">GET</span> <span class="method post">POST</span></td>
+                  <td data-label="Access">Read / Create</td>
+                  <td data-label="Description">List tenant-scoped active task sessions or create a new multi-step session.</td>
+                </tr>
+                <tr data-cat="sandboxes" data-search="task get destroy delete" data-search-cat="API">
+                  <th><code>/api/tasks/:id</code></th>
+                  <td data-label="Method"><span class="method get">GET</span> <span class="method delete">DELETE</span></td>
+                  <td data-label="Access">Read / Delete</td>
+                  <td data-label="Description">Inspect task status/metadata or immediately destroy session and revoke previews.</td>
+                </tr>
+                <tr data-cat="sandboxes" data-search="task exec command stream" data-search-cat="API">
+                  <th><code>/api/tasks/:id/exec[?stream=true]</code></th>
+                  <td data-label="Method"><span class="method post">POST</span></td>
+                  <td data-label="Access">Update pod</td>
+                  <td data-label="Description">Run a command inside an existing session (pipes <code>stdin</code>, collects artifacts).</td>
+                </tr>
+                <tr data-cat="sandboxes" data-search="task files json read write list" data-search-cat="API">
+                  <th><code>/api/tasks/:id/files</code></th>
+                  <td data-label="Method"><span class="method get">GET</span> <span class="method post">POST</span></td>
+                  <td data-label="Access">Read / Update</td>
+                  <td data-label="Description">List/read text files or batch-write UTF-8 files in <code>/workspace</code>.</td>
+                </tr>
+                <tr data-cat="sandboxes" data-search="task file binary upload download" data-search-cat="API">
+                  <th><code>/api/tasks/:id/file?path=…</code></th>
+                  <td data-label="Method"><span class="method get">GET</span> <span class="method put">PUT</span></td>
+                  <td data-label="Access">Read / Update</td>
+                  <td data-label="Description">Stream raw binary files to/from <code>/workspace</code> (quota enforced).</td>
+                </tr>
+                <tr data-cat="sandboxes" data-search="task archive tar.gz upload download" data-search-cat="API">
+                  <th><code>/api/tasks/:id/archive[?path=…]</code></th>
+                  <td data-label="Method"><span class="method get">GET</span> <span class="method put">PUT</span></td>
+                  <td data-label="Access">Read / Update</td>
+                  <td data-label="Description">Upload or download <code>.tar.gz</code> workspace archives with zip-slip/bomb limits.</td>
+                </tr>
+                <tr data-cat="sandboxes" data-search="task fork clone workspace" data-search-cat="API">
+                  <th><code>/api/tasks/:id/fork</code></th>
+                  <td data-label="Method"><span class="method post">POST</span></td>
+                  <td data-label="Access">Create pod</td>
+                  <td data-label="Description">Safely clone a live session’s <code>/workspace</code> into a sibling session.</td>
+                </tr>
+                <tr data-cat="sandboxes" data-search="task preview create revoke url" data-search-cat="API">
+                  <th><code>/api/tasks/:id/preview</code></th>
+                  <td data-label="Method"><span class="method post">POST</span> <span class="method delete">DELETE</span></td>
+                  <td data-label="Access">Update / Delete</td>
+                  <td data-label="Description">Issue or revoke HMAC-signed ephemeral preview URLs.</td>
+                </tr>
+                <tr data-cat="sandboxes" data-search="preview token reverse proxy public" data-search-cat="API">
+                  <th><code>/preview/:token/…</code></th>
+                  <td data-label="Method"><span class="method get">ALL</span></td>
+                  <td data-label="Access">Signed token</td>
+                  <td data-label="Description">Proxies HTTP requests to the task’s exposed port with security headers.</td>
+                </tr>
+                <tr data-cat="jobs" data-search="jobs submit list async queue" data-search-cat="API">
+                  <th><code>/api/jobs</code></th>
+                  <td data-label="Method"><span class="method get">GET</span> <span class="method post">POST</span></td>
+                  <td data-label="Access">Read / Create</td>
+                  <td data-label="Description">Submit async jobs (<code>202 Accepted</code> / <code>200</code> idempotency hit) or list by <code>?status=</code>.</td>
+                </tr>
+                <tr data-cat="jobs" data-search="job get delete logs stream cancel" data-search-cat="API">
+                  <th><code>/api/jobs/:id</code></th>
+                  <td data-label="Method"><span class="method get">GET</span> <span class="method delete">DELETE</span></td>
+                  <td data-label="Access">Read / Delete</td>
+                  <td data-label="Description">Inspect job result/exit reason, or delete terminal job.</td>
+                </tr>
+                <tr data-cat="jobs" data-search="job logs stream ndjson" data-search-cat="API">
+                  <th><code>/api/jobs/:id/logs[?stream=true]</code></th>
+                  <td data-label="Method"><span class="method get">GET</span></td>
+                  <td data-label="Access">Read state</td>
+                  <td data-label="Description">Fetch captured stdout/stderr or stream live NDJSON chunks.</td>
+                </tr>
+                <tr data-cat="jobs" data-search="job cancel stop" data-search-cat="API">
+                  <th><code>/api/jobs/:id/cancel</code></th>
+                  <td data-label="Method"><span class="method post">POST</span></td>
+                  <td data-label="Access">Update pod</td>
+                  <td data-label="Description">Cancel queued, retrying, or running job (kills active container).</td>
+                </tr>
+                <tr data-cat="jobs" data-search="schedules cron create list timezone" data-search-cat="API">
+                  <th><code>/api/schedules</code></th>
+                  <td data-label="Method"><span class="method get">GET</span> <span class="method post">POST</span></td>
+                  <td data-label="Access">Read / Create</td>
+                  <td data-label="Description">Create or list timezone-aware 5-field cron schedules (<code>timezone</code> defaults to <code>UTC</code>).</td>
+                </tr>
+                <tr data-cat="jobs" data-search="schedule pause resume trigger delete" data-search-cat="API">
+                  <th><code>/api/schedules/:id/{pause,resume,trigger}</code></th>
+                  <td data-label="Method"><span class="method post">POST</span></td>
+                  <td data-label="Access">Update pod</td>
+                  <td data-label="Description">Pause, resume, or immediately trigger a scheduled job (<code>DELETE /api/schedules/:id</code> removes).</td>
+                </tr>
+                <tr data-cat="security" data-search="allowlist egress stream firewall" data-search-cat="API">
+                  <th><code>/api/instance/:id/allowlist</code>, <code>/egress</code></th>
+                  <td data-label="Method"><span class="method get">GET</span> <span class="method post">POST</span></td>
+                  <td data-label="Access">State / Logs</td>
+                  <td data-label="Description">Hot-reload DNS/IP allowlists and stream live <code>egress.log</code> decisions.</td>
+                </tr>
+                <tr data-cat="security" data-search="users apikeys rbac sign-in sign-out" data-search-cat="API">
+                  <th><code>/api/users</code>, <code>/api/apikeys</code></th>
+                  <td data-label="Method"><span class="method get">GET</span> <span class="method post">POST</span></td>
+                  <td data-label="Access">User admin</td>
+                  <td data-label="Description">Create/manage RBAC users, tenant-scoped API keys, and revocation.</td>
+                </tr>
+                <tr data-cat="security" data-search="audit logs events sse" data-search-cat="API">
+                  <th><code>/api/audit/logs</code></th>
+                  <td data-label="Method"><span class="method get">GET</span></td>
+                  <td data-label="Access">LogsRead</td>
+                  <td data-label="Description">Structured audit trail for logins, deploys, tasks, jobs, and schedules.</td>
+                </tr>
+                <tr data-cat="metering" data-search="usage summary quota billing" data-search-cat="API">
+                  <th><code>/api/usage[?tenant=&amp;from=&amp;to=]</code></th>
+                  <td data-label="Method"><span class="method get">GET</span></td>
+                  <td data-label="Access">Read / Metrics</td>
+                  <td data-label="Description">Tenant usage rollups (CPU-ms, memory-MB-s, runs) and live quota snapshot.</td>
+                </tr>
+                <tr data-cat="metering" data-search="receipts compliance ledger" data-search-cat="API">
+                  <th><code>/api/receipts[?tenant=&amp;limit=]</code></th>
+                  <td data-label="Method"><span class="method get">GET</span></td>
+                  <td data-label="Access">Read state</td>
+                  <td data-label="Description">Recent immutable <code>ExecutionReceipt</code> compliance records.</td>
+                </tr>
+                <tr data-cat="metering" data-search="metrics prometheus events sse" data-search-cat="API">
+                  <th><code>/metrics</code>, <code>/api/metrics</code>, <code>/api/events</code></th>
+                  <td data-label="Method"><span class="method get">GET</span></td>
+                  <td data-label="Access">Metrics / Logs</td>
+                  <td data-label="Description">Prometheus text exposition, JSON metrics, and live SSE daemon event bus.</td>
+                </tr>
+                <tr data-cat="metering" data-search="daemon logs stream sse" data-search-cat="API">
+                  <th><code>/api/daemon/logs/stream</code></th>
+                  <td data-label="Method"><span class="method get">GET</span></td>
+                  <td data-label="Access">LogsRead</td>
+                  <td data-label="Description">Stream live <code>aether-daemon</code> journal/log output over SSE.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- CLI & TUI -->
+        <section id="cli-tui" class="doc-section" data-keywords="cli commands tui terminal termios keyboard shortcuts ctrl+p logs grep scale replicas runtime status install">
+          <span class="section-eyebrow">Reference</span>
+          <h2>CLI &amp; Interactive 60fps TUI</h2>
+          <p>
+            Run <code>aether</code> with no arguments to launch the POSIX <code>termios</code> 60fps terminal UI (fuzzy command palette <code>Ctrl+P</code> / <code>:</code>, help modal <code>?</code>, process tree <code>t</code>, live regex log filter <code>/</code>, and the <code>7:Platform</code> view with <code>Runtimes | Tasks | Jobs | Schedules | Usage</code> sub-tabs via keys <code>1</code>–<code>5</code> or <code>[</code>/<code>]</code>). Every capability is also scriptable via CLI, REST API, and MCP:
+          </p>
+
+          <div tabindex="0" role="region" aria-labelledby="cli-table-caption" class="table-wrapper">
+            <table>
+              <caption id="cli-table-caption">Primary <code>aether</code> CLI commands</caption>
+              <thead>
+                <tr>
+                  <th>Command</th>
+                  <th>Actions / Flags</th>
+                  <th>Description</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr data-search="aether ps start stop restart remove enable disable" data-search-cat="CLI">
+                  <th><code>aether ps | start | stop | restart | remove</code></th>
+                  <td data-label="Actions / Flags"><code>&lt;id_or_name&gt;</code></td>
+                  <td data-label="Description">Manage hosted instances with health status and exit diagnostics.</td>
+                </tr>
+                <tr data-search="aether scale replicas logs grep" data-search-cat="CLI">
+                  <th><code>aether scale | replicas | logs</code></th>
+                  <td data-label="Actions / Flags"><code>--mode pod</code>, <code>--grep &lt;regex&gt;</code></td>
+                  <td data-label="Description">Blue-green replica scaling, endpoint inspection, and filtered log streaming.</td>
+                </tr>
+                <tr data-search="aether run one-shot sandbox" data-search-cat="CLI">
+                  <th><code>aether run</code></th>
+                  <td data-label="Actions / Flags"><code>--template</code>, <code>--cap</code>, <code>--isolation</code>, <code>--allow</code>, <code>--stdin</code></td>
+                  <td data-label="Description">Run a one-shot ephemeral sandbox and discard it immediately.</td>
+                </tr>
+                <tr data-search="aether task create exec shell upload download fork preview preview-stop templates ls rm" data-search-cat="CLI">
+                  <th><code>aether task &lt;action&gt;</code></th>
+                  <td data-label="Actions / Flags"><code>create | exec | templates | ls | rm | shell | upload | download | fork | preview | preview-stop</code></td>
+                  <td data-label="Description">Full lifecycle control over multi-step task-bound sandbox sessions.</td>
+                </tr>
+                <tr data-search="aether job submit list get logs cancel delete" data-search-cat="CLI">
+                  <th><code>aether job &lt;action&gt;</code></th>
+                  <td data-label="Actions / Flags"><code>submit | list | get | logs | cancel | delete</code></td>
+                  <td data-label="Description">Submit and monitor async jobs with retries, priority, idempotency, and webhooks.</td>
+                </tr>
+                <tr data-search="aether schedule create list get pause resume trigger delete timezone tz" data-search-cat="CLI">
+                  <th><code>aether schedule &lt;action&gt;</code></th>
+                  <td data-label="Actions / Flags"><code>create | list | get | pause | resume | trigger | delete</code>, <code>--timezone &lt;tz&gt;</code> (<code>--tz</code>)</td>
+                  <td data-label="Description">Manage timezone-aware 5-field cron schedules (IANA TZif/POSIX + fixed offsets) and overlap policies.</td>
+                </tr>
+                <tr data-search="aether usage receipts" data-search-cat="CLI">
+                  <th><code>aether usage | receipts</code></th>
+                  <td data-label="Actions / Flags"><code>--tenant &lt;id&gt;</code>, <code>--limit &lt;n&gt;</code></td>
+                  <td data-label="Description">Inspect tenant usage metering, quota headroom, and compliance receipts.</td>
+                </tr>
+                <tr data-search="aether runtime status install gvisor krun" data-search-cat="CLI">
+                  <th><code>aether runtime &lt;status|install&gt;</code></th>
+                  <td data-label="Actions / Flags"><code>gvisor | krun</code></td>
+                  <td data-label="Description">Inspect installed isolation runtimes or install <code>gvisor</code> / <code>krun</code> (also auto-installed on first use when <code>auto_install_isolation: true</code>).</td>
+                </tr>
+                <tr data-search="aether doctor preflight local json diagnostics" data-search-cat="CLI">
+                  <th><code>aether doctor</code></th>
+                  <td data-label="Actions / Flags"><code>--local</code>, <code>--json</code></td>
+                  <td data-label="Description">Run host/daemon preflight checks (falls back to local checks if daemon is unreachable; exits non-zero on <code>overall == "fail"</code>).</td>
+                </tr>
+                <tr data-search="aether gc garbage collection dry-run json" data-search-cat="CLI">
+                  <th><code>aether gc</code></th>
+                  <td data-label="Actions / Flags"><code>--dry-run</code>, <code>--json</code></td>
+                  <td data-label="Description">Reclaim stale static temp dirs, containers, netns, nft tables, and orphaned job logs via <code>POST /api/gc</code>.</td>
+                </tr>
+                <tr data-search="aether ingress status route add remove ca-cert tls-passthrough cert-mode static-root insecure-upstream no-websocket atlas" data-search-cat="CLI">
+                  <th><code>aether ingress &lt;status|route|ca-cert&gt;</code></th>
+                  <td data-label="Actions / Flags"><code>route add &lt;host&gt; &lt;upstream&gt;</code>, <code>--tls-passthrough</code>, <code>--cert-mode</code>, <code>--static-root</code>, <code>--insecure-upstream</code>, <code>--no-websocket</code>, <code>route remove &lt;host&gt;</code>, <code>--json</code></td>
+                  <td data-label="Description">Inspect native TLS ingress status/certs, manage L7 HTTP/HTTPS or L4 SNI passthrough routes (e.g. Atlas on <code>127.0.0.1:7443</code>), and fetch the built-in Root CA PEM.</td>
+                </tr>
+                <tr data-search="aether mcp stdio server" data-search-cat="CLI">
+                  <th><code>aether mcp</code></th>
+                  <td data-label="Actions / Flags"><code>--url &lt;base_url&gt;</code>, <code>-t &lt;token&gt;</code></td>
+                  <td data-label="Description">Start the stdio Model Context Protocol (MCP) JSON-RPC server.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- MCP SERVER -->
+        <section id="mcp-reference" class="doc-section" data-keywords="mcp model context protocol json-rpc tools sandbox_run sandbox_create sandbox_exec sandbox_fork sandbox_preview job_submit schedule_create usage_summary">
+          <span class="section-eyebrow">Reference</span>
+          <h2>MCP Server Reference (<code>aether mcp</code>)</h2>
+          <p>
+            <code>aether mcp</code> exposes <strong>17 tools</strong> over stdio JSON-RPC 2.0 on top of the daemon HTTP API, inheriting the token’s RBAC role, tenant isolation, policies, and quotas.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header"><span>json — MCP client config</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code>{
+  "mcpServers": {
+    "aether": {
+      "command": "aether",
+      "args": ["mcp", "--url", "http://127.0.0.1:8585"],
+      "env": {
+        "AETHER_API_TOKEN": "ak_your_scoped_token"
+      }
+    }
+  }
+}</code></pre>
+          </div>
+
+          <div class="filter-bar" role="group" aria-label="Filter MCP tools by category" data-filter-target="mcp-table">
+            <button class="filter-btn" type="button" data-filter="all" aria-pressed="true">All (17)</button>
+            <button class="filter-btn" type="button" data-filter="sandboxes" aria-pressed="false">Sandboxes (11)</button>
+            <button class="filter-btn" type="button" data-filter="jobs" aria-pressed="false">Jobs &amp; Cron (5)</button>
+            <button class="filter-btn" type="button" data-filter="metering" aria-pressed="false">Metering (1)</button>
+          </div>
+
+          <div tabindex="0" role="region" aria-labelledby="mcp-table-caption" class="table-wrapper">
+            <table id="mcp-table">
+              <caption id="mcp-table-caption">All 17 tools exposed by <code>aether mcp</code></caption>
+              <thead>
+                <tr>
+                  <th>Tool Name</th>
+                  <th>Category</th>
+                  <th>Description</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr data-cat="sandboxes" data-search="sandbox_templates" data-search-cat="MCP"><th><code>sandbox_templates</code></th><td data-label="Category">Sandboxes</td><td data-label="Description">List named sandbox templates, images, defaults, and capabilities.</td></tr>
+                <tr data-cat="sandboxes" data-search="sandbox_run" data-search-cat="MCP"><th><code>sandbox_run</code></th><td data-label="Category">Sandboxes</td><td data-label="Description">Run a one-shot ephemeral command and immediately discard the sandbox.</td></tr>
+                <tr data-cat="sandboxes" data-search="sandbox_create" data-search-cat="MCP"><th><code>sandbox_create</code></th><td data-label="Category">Sandboxes</td><td data-label="Description">Create a task-bound multi-step session with persistent <code>/workspace</code>.</td></tr>
+                <tr data-cat="sandboxes" data-search="sandbox_exec" data-search-cat="MCP"><th><code>sandbox_exec</code></th><td data-label="Category">Sandboxes</td><td data-label="Description">Execute a command inside an active session with optional files &amp; stdin.</td></tr>
+                <tr data-cat="sandboxes" data-search="sandbox_write_files" data-search-cat="MCP"><th><code>sandbox_write_files</code></th><td data-label="Category">Sandboxes</td><td data-label="Description">Write UTF-8 files into a session’s <code>/workspace</code>.</td></tr>
+                <tr data-cat="sandboxes" data-search="sandbox_read_file" data-search-cat="MCP"><th><code>sandbox_read_file</code></th><td data-label="Category">Sandboxes</td><td data-label="Description">Read a text file from a session’s <code>/workspace</code>.</td></tr>
+                <tr data-cat="sandboxes" data-search="sandbox_list_files" data-search-cat="MCP"><th><code>sandbox_list_files</code></th><td data-label="Category">Sandboxes</td><td data-label="Description">List relative paths inside a session’s <code>/workspace</code>.</td></tr>
+                <tr data-cat="sandboxes" data-search="sandbox_list" data-search-cat="MCP"><th><code>sandbox_list</code></th><td data-label="Category">Sandboxes</td><td data-label="Description">List active task-bound ephemeral sandbox sessions.</td></tr>
+                <tr data-cat="sandboxes" data-search="sandbox_destroy" data-search-cat="MCP"><th><code>sandbox_destroy</code></th><td data-label="Category">Sandboxes</td><td data-label="Description">Destroy a session, its netns, previews, and <code>/workspace</code>.</td></tr>
+                <tr data-cat="sandboxes" data-search="sandbox_fork" data-search-cat="MCP"><th><code>sandbox_fork</code></th><td data-label="Category">Sandboxes</td><td data-label="Description">Fork an active session’s <code>/workspace</code> into a sibling session.</td></tr>
+                <tr data-cat="sandboxes" data-search="sandbox_preview" data-search-cat="MCP"><th><code>sandbox_preview</code></th><td data-label="Category">Sandboxes</td><td data-label="Description">Create an ephemeral signed preview URL for a port inside a session.</td></tr>
+                <tr data-cat="jobs" data-search="job_submit" data-search-cat="MCP"><th><code>job_submit</code></th><td data-label="Category">Jobs &amp; Cron</td><td data-label="Description">Submit an async background sandbox job with retries/idempotency/webhooks.</td></tr>
+                <tr data-cat="jobs" data-search="job_status" data-search-cat="MCP"><th><code>job_status</code></th><td data-label="Category">Jobs &amp; Cron</td><td data-label="Description">Check status, exit diagnosis, attempts, and output of a job.</td></tr>
+                <tr data-cat="jobs" data-search="job_cancel" data-search-cat="MCP"><th><code>job_cancel</code></th><td data-label="Category">Jobs &amp; Cron</td><td data-label="Description">Cancel a queued, retrying, or running async job.</td></tr>
+                <tr data-cat="jobs" data-search="schedule_create" data-search-cat="MCP"><th><code>schedule_create</code></th><td data-label="Category">Jobs &amp; Cron</td><td data-label="Description">Create a recurring UTC cron schedule with overlap policy.</td></tr>
+                <tr data-cat="jobs" data-search="schedule_list" data-search-cat="MCP"><th><code>schedule_list</code></th><td data-label="Category">Jobs &amp; Cron</td><td data-label="Description">List recurring cron schedules visible to the caller.</td></tr>
+                <tr data-cat="metering" data-search="usage_summary" data-search-cat="MCP"><th><code>usage_summary</code></th><td data-label="Category">Metering</td><td data-label="Description">Retrieve tenant usage metering totals and live quota headroom.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- CONFIGURATION -->
+        <section id="configuration" class="doc-section" data-keywords="aether.yml configuration task_policy strict saas lockdown task_templates pure static hosting docs">
+          <span class="section-eyebrow">Reference</span>
+          <h2>Configuration (<code>/etc/aether/aether.yml</code>) &amp; Hosting These Docs</h2>
+          <p>
+            Aether reads its daemon configuration from <code>/etc/aether/aether.yml</code> (override with <code>AETHER_CONFIG</code>). Atomic saves enforce <code>0o600</code> permissions so API tokens and registry credentials are never world-readable. <strong>Schema convention:</strong> configuration files use <code>snake_case</code> YAML, while the REST JSON API uses <code>camelCase</code>. TLS terminates exclusively at Nginx (Certbot); the daemon binds <code>http://127.0.0.1:8585</code>.
+          </p>
+          <p>
+            <strong>Canonical install layout:</strong> binaries in <code>/usr/local/lib/aether/{aether-daemon,aether-sandbox,aether-cli,aether-bundler,aether-ingress}</code>, CLI symlink at <code>/usr/local/bin/aether</code>, <code>aether-daemon.service</code> configured with <code>KillMode=process</code>, and optional independent <code>aether-ingress.service</code> for native <code>:80</code>/<code>:443</code> TLS termination.
+          </p>
+
+          <div class="accordion">
+            <details open>
+              <summary>Safe-defaults enterprise config (default posture)</summary>
+              <div class="details-body">
+                <div class="code-block">
+                  <div class="code-header"><span>/etc/aether/aether.yml</span><button class="copy-btn" type="button">Copy</button></div>
+                  <pre><code>runtime: podman
+api_bind: "127.0.0.1:8585"
+instances_path: "/var/lib/aether/instances"
+cpu_limit: 1.0
+memory_limit: "512m"
+task_isolation: oci
+
+task_policy:
+  auto_install_isolation: true
+  job_worker_concurrency: 4
+  allow_host_mounts_for_tenants: false
+  allowed_mount_prefixes: []
+  require_template_only: false
+  allowed_image_prefixes: []
+  block_private_egress: true
+  enforce_read_only_rootfs: false
+  redact_sensitive_env_in_output: true
+  max_cpu: 8.0
+  max_memory_mb: 8192
+  max_pids: 1024
+  max_timeout_seconds: 3600
+  max_ttl_seconds: 86400
+  max_workspace_bytes: 1073741824
+  max_global_concurrent_tasks: 32
+  max_tenant_concurrent_tasks: 8
+  max_tenant_sessions: 8
+  max_tenant_cpu: 16.0
+  max_tenant_memory_mb: 16384
+  tenant_runs_per_minute: 120</code></pre>
+                </div>
+              </div>
+            </details>
+
+            <details>
+              <summary>Strict multi-tenant SaaS lockdown preset</summary>
+              <div class="details-body">
+                <div class="code-block">
+                  <div class="code-header"><span>/etc/aether/aether.yml (strict preset)</span><button class="copy-btn" type="button">Copy</button></div>
+                  <pre><code>task_isolation: gvisor
+
+task_policy:
+  allow_host_mounts_for_tenants: false
+  require_template_only: true
+  allowed_image_prefixes: ["ghcr.io/your-org/"]
+  min_isolation: gvisor
+  default_user: "1000:1000"
+  enforce_read_only_rootfs: true
+  block_private_egress: true
+  redact_sensitive_env_in_output: true
+  userns_mode: auto
+  seccomp_profile: builtin-strict
+  container_storage_mb: 2048
+  tmpfs_size_mb: 128
+  shm_size_mb: 64
+  ulimit_nofile: 1024
+  ulimit_fsize_mb: 256
+  io_weight: 200
+  egress_bandwidth_kbps: 20000
+  ingress_bandwidth_kbps: 50000
+  max_cpu: 2.0
+  max_memory_mb: 2048
+  max_timeout_seconds: 300
+  max_ttl_seconds: 3600
+  max_tenant_concurrent_tasks: 4
+  max_tenant_sessions: 4
+  tenant_runs_per_minute: 60
+  tenant_overrides:
+    enterprise-vip:
+      max_concurrent_tasks: 16
+      max_cpu: 4.0
+      max_memory_mb: 4096</code></pre>
+                </div>
+              </div>
+            </details>
+
+            <details>
+              <summary>Serve this documentation site via Aether Pure Static Mode</summary>
+              <div class="details-body">
+                <p>Because <code>aether/docs/</code> is 100% pure HTML, CSS, and vanilla JS with zero external dependencies, it deploys straight to host-served storage with zero containers:</p>
+                <div class="code-block">
+                  <div class="code-header"><span>bash</span><button class="copy-btn" type="button">Copy</button></div>
+                  <pre><code>mkdir -p /var/lib/aether/instances/aether-docs/static-releases/0.2.0
+cp aether/docs/* /var/lib/aether/instances/aether-docs/static-releases/0.2.0/
+ln -sfn static-releases/0.2.0 /var/lib/aether/instances/aether-docs/static</code></pre>
+                </div>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <footer class="site-footer">
+          <span><strong>Aether</strong> — Zero-dependency Rust container micro-PaaS &amp; enterprise sandbox engine.</span>
+          <span>Pure HTML/CSS/JS documentation · No trackers · No external CDNs</span>
+        </footer>
+
+      </div>
+    </main>
+  </div>
+
+  <!-- Native Modal Quick Search (<dialog>) -->
+  <dialog id="search-dialog" closedby="any" aria-labelledby="search-title">
+    <h1 id="search-title" class="sr-only">Search Aether documentation</h1>
+    <div class="search-head">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <circle cx="11" cy="11" r="7"/>
+        <path d="m20 20-3.5-3.5" stroke-linecap="round"/>
+      </svg>
+      <input id="search-input" type="search" placeholder="Search capabilities, endpoints, CLI, MCP tools, config…" aria-label="Search query" autofocus autocomplete="off">
+      <form method="dialog">
+        <button class="icon-btn" type="submit" value="close" aria-label="Close search">Esc</button>
+      </form>
+    </div>
+    <ul id="search-results" class="search-results" aria-label="Search results"></ul>
+  </dialog>
+
+  <!-- Native Mobile Navigation Drawer (<dialog>) -->
+  <dialog id="nav-drawer" closedby="any" aria-labelledby="drawer-title">
+    <div class="drawer-head">
+      <h1 id="drawer-title" class="brand" style="margin:0;">
+        <span class="brand-mark" aria-hidden="true">Æ</span>
+        <span>Aether Docs</span>
+      </h1>
+      <form method="dialog">
+        <button class="icon-btn" type="submit" value="close" aria-label="Close navigation">✕</button>
+      </form>
+    </div>
+    <div class="drawer-body">
+      <nav class="sidebar-nav" aria-label="Mobile documentation sections">
+        <div>
+          <p class="nav-group-label">Foundation</p>
+          <ul class="nav-list">
+            <li><a href="#overview">Overview</a></li>
+            <li><a href="#architecture">Architecture &amp; Crates</a></li>
+            <li><a href="#hosting">Hosting, Static &amp; Hybrid</a></li>
+            <li><a href="#ingress">Native TLS Ingress</a></li>
+          </ul>
+        </div>
+        <div>
+          <p class="nav-group-label">Sandboxes &amp; Agents</p>
+          <ul class="nav-list">
+            <li><a href="#sandboxes">Ephemeral Sandboxes</a></li>
+            <li><a href="#templates">Templates &amp; Isolation</a></li>
+            <li><a href="#streaming-fork-preview">Files, Shell, Fork &amp; Preview</a></li>
+          </ul>
+        </div>
+        <div>
+          <p class="nav-group-label">Enterprise &amp; SaaS</p>
+          <ul class="nav-list">
+            <li><a href="#security">Security &amp; Zero-Secret Proxy</a></li>
+            <li><a href="#policies-quotas">Policies, Quotas &amp; Diagnosis</a></li>
+            <li><a href="#jobs-schedules">Async Jobs &amp; Cron</a></li>
+            <li><a href="#metering">Metering &amp; Observability</a></li>
+          </ul>
+        </div>
+        <div>
+          <p class="nav-group-label">Reference</p>
+          <ul class="nav-list">
+            <li><a href="#api-reference">REST API Reference</a></li>
+            <li><a href="#cli-tui">CLI &amp; 60fps TUI</a></li>
+            <li><a href="#mcp-reference">MCP Server (17 Tools)</a></li>
+            <li><a href="#configuration">Configuration &amp; Self-Hosting</a></li>
+          </ul>
+        </div>
+      </nav>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

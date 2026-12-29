@@ -1,12 +1,12 @@
-use crate::auth::{Caller, forbidden};
+use crate::auth::{Caller, authorize_pid_for_caller, forbidden};
 use crate::procfs::{collect_managed_pids, is_aether_managed_pid};
 use crate::routes::system::{
     GetRawConfigResponse, SaveRawConfigPayload, create_log_stream_filtered,
     read_last_lines_filtered,
 };
 use crate::state::{
-    ActionResponse, DaemonEvent, DaemonState, StartInstanceResponse, broadcast_event,
-    mark_instance_updating, read_state, sync_instance_state, unmark_instance_updating, write_state,
+    ActionResponse, DaemonEvent, DaemonState, StartInstanceResponse, broadcast_event, read_state,
+    sync_instance_state, try_mark_instance_updating, unmark_instance_updating, write_state,
 };
 use crate::web::{IntoResponse, Json, Path as AxumPath, Query, Response, State, StatusCode};
 use aether_common::system;
@@ -252,6 +252,7 @@ pub async fn handle_start(
 
 pub async fn handle_stop(
     State(state): State<Arc<RwLock<DaemonState>>>,
+    caller: Caller,
     Json(payload): Json<PidPayload>,
 ) -> Response {
     let raw_id = payload
@@ -286,40 +287,83 @@ pub async fn handle_stop(
         }
     };
 
+    if !instance_id.is_empty()
+        && !caller.can_access_tenant(&system::get_instance_tenant(&instance_id))
+    {
+        return forbidden();
+    }
+
+    let (task_sessions, reg_lock) = {
+        let s = read_state(&state);
+        (s.task_sessions.clone(), s.registry_lock.clone())
+    };
+
     if payload.pid != 0 {
         let check_pid = payload.pid;
-        let is_managed = spawn_blocking(move || {
+        let expected_opt = if instance_id.is_empty() {
+            None
+        } else {
+            Some(instance_id.clone())
+        };
+        let caller_check = caller.clone();
+        let sessions_check = task_sessions.clone();
+        let check_res = spawn_blocking(move || {
             let managed_pids = collect_managed_pids();
-            is_aether_managed_pid(check_pid, &managed_pids)
+            if !is_aether_managed_pid(check_pid, &managed_pids) {
+                return Err(format!(
+                    "PID {} does not belong to an Aether-managed sandbox or container instance",
+                    check_pid
+                ));
+            }
+            if !authorize_pid_for_caller(
+                &caller_check,
+                check_pid,
+                expected_opt.as_deref(),
+                &sessions_check,
+            ) {
+                return Err(format!(
+                    "Forbidden: PID {} is not owned by caller tenant",
+                    check_pid
+                ));
+            }
+            Ok(())
         })
-        .await
-        .unwrap_or(false);
+        .await;
 
-        if !is_managed {
-            let err_msg = format!(
-                "PID {} does not belong to an Aether-managed sandbox or container instance",
-                payload.pid
-            );
-            system::log_audit(
-                "INSTANCE_STOP",
-                "client",
-                if instance_id.is_empty() {
-                    None
-                } else {
-                    Some(&instance_id)
-                },
-                "FAILURE",
-                Some(&err_msg),
-                Some(json!({ "pid": payload.pid })),
-            );
-            return (
-                StatusCode::FORBIDDEN,
-                Json(ActionResponse {
-                    success: false,
-                    error: Some(err_msg),
-                }),
-            )
-                .into_response();
+        match check_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err_msg)) => {
+                system::log_audit(
+                    "INSTANCE_STOP",
+                    "client",
+                    if instance_id.is_empty() {
+                        None
+                    } else {
+                        Some(&instance_id)
+                    },
+                    "FAILURE",
+                    Some(&err_msg),
+                    Some(json!({ "pid": payload.pid })),
+                );
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(ActionResponse {
+                        success: false,
+                        error: Some(err_msg),
+                    }),
+                )
+                    .into_response();
+            }
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ActionResponse {
+                        success: false,
+                        error: Some(format!("Join error: {}", e)),
+                    }),
+                )
+                    .into_response();
+            }
         }
     }
 
@@ -351,17 +395,34 @@ pub async fn handle_stop(
             None => {
                 if !instance_id.is_empty() {
                     let inst_id_task = instance_id.clone();
+                    let reg_lock_task = reg_lock.clone();
                     let reg_count = spawn_blocking(move || {
-                        let mut reg = system::load_instance_registry();
-                        if let Some(entry) = reg.get_mut(&inst_id_task) {
-                            entry.enabled = false;
-                            entry.events.stopped = Some(system::utils::get_current_iso_time());
-                            entry.events.started = None;
-                            entry.health_status = None;
-                            entry.replica_health = None;
-                            system::save_instance_registry(&reg);
+                        let (is_pure_static, count) = {
+                            let _g = reg_lock_task.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut reg = system::load_instance_registry();
+                            let is_pure_static = reg
+                                .get(&inst_id_task)
+                                .and_then(|e| e.sandbox.as_ref())
+                                .map(|s| s.is_pure_static())
+                                .unwrap_or(false);
+                            if let Some(entry) = reg.get_mut(&inst_id_task) {
+                                entry.enabled = false;
+                                entry.events.stopped = Some(system::utils::get_current_iso_time());
+                                entry.events.started = None;
+                                entry.health_status = None;
+                                entry.replica_health = None;
+                                system::save_instance_registry(&reg);
+                            }
+                            (is_pure_static, reg.len())
+                        };
+                        if is_pure_static {
+                            let _ = system::remove_nginx_proxy(&inst_id_task);
+                            system::log_aether_event(
+                                &inst_id_task,
+                                "Pure static site stopped (Nginx config removed).",
+                            );
                         }
-                        reg.len()
+                        count
                     })
                     .await
                     .unwrap_or(0);
@@ -394,7 +455,9 @@ pub async fn handle_stop(
 
     if !instance_id.is_empty() {
         let inst_id_task = instance_id.clone();
+        let reg_lock_task = reg_lock.clone();
         let _ = spawn_blocking(move || {
+            let _g = reg_lock_task.lock().unwrap_or_else(|e| e.into_inner());
             let mut reg = system::load_instance_registry();
             if let Some(entry) = reg.get_mut(&inst_id_task) {
                 entry.enabled = false;
@@ -468,7 +531,8 @@ pub async fn handle_stop(
 }
 
 pub async fn handle_kill(
-    State(_state): State<Arc<RwLock<DaemonState>>>,
+    State(state): State<Arc<RwLock<DaemonState>>>,
+    caller: Caller,
     Json(payload): Json<PidPayload>,
 ) -> Response {
     if payload.pid == 0 {
@@ -482,13 +546,54 @@ pub async fn handle_kill(
             .into_response();
     }
 
+    let expected_raw = payload
+        .instance_id
+        .as_deref()
+        .or(payload.id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let expected_resolved = match expected_raw {
+        Some(raw) => match resolve_valid_instance_id(raw) {
+            Ok(id) => {
+                if !caller.can_access_tenant(&system::get_instance_tenant(&id)) {
+                    return forbidden();
+                }
+                Some(id)
+            }
+            Err((status, err)) => {
+                return (
+                    status,
+                    Json(ActionResponse {
+                        success: false,
+                        error: Some(err),
+                    }),
+                )
+                    .into_response();
+            }
+        },
+        None => None,
+    };
+
+    let task_sessions = read_state(&state).task_sessions.clone();
     let pid = payload.pid;
-    let instance_id_audit = payload.instance_id.clone();
+    let instance_id_audit = expected_resolved.clone().or_else(|| payload.instance_id.clone());
+    let caller_check = caller.clone();
     let check_and_kill = spawn_blocking(move || {
         let managed_pids = collect_managed_pids();
         if !is_aether_managed_pid(pid, &managed_pids) {
             return Err(format!(
                 "PID {} does not belong to an Aether-managed sandbox or container instance",
+                pid
+            ));
+        }
+        if !authorize_pid_for_caller(
+            &caller_check,
+            pid,
+            expected_resolved.as_deref(),
+            &task_sessions,
+        ) {
+            return Err(format!(
+                "Forbidden: PID {} is not owned by caller tenant",
                 pid
             ));
         }
@@ -597,6 +702,7 @@ pub async fn handle_get_instance_config_raw(AxumPath(id): AxumPath<String>) -> R
 }
 
 pub async fn handle_post_instance_config_raw(
+    caller: Caller,
     AxumPath(id): AxumPath<String>,
     Json(payload): Json<SaveRawConfigPayload>,
 ) -> Response {
@@ -614,6 +720,11 @@ pub async fn handle_post_instance_config_raw(
         }
     };
 
+    let inst_tenant = system::get_instance_tenant(&id);
+    if !caller.can_access_tenant(&inst_tenant) {
+        return forbidden();
+    }
+
     let mut parsed_val = match json_engine::from_str::<ConfigValue>(&payload.content) {
         Ok(val) => val,
         Err(e) => {
@@ -629,8 +740,118 @@ pub async fn handle_post_instance_config_raw(
     };
 
     // R6: Never write plaintext variables into config.json
+    let is_root = matches!(caller, Caller::Root);
+    let policy = system::load_daemon_config().task_policy;
+    let eff = policy.effective_for_tenant(&inst_tenant);
+
     if let ConfigValue::Object(ref mut obj) = parsed_val {
         obj.remove("variables");
+
+        let requested_iso = match obj.get("isolation").and_then(|v| v.as_str()) {
+            Some(iso_str) if !iso_str.trim().is_empty() => {
+                match system::parse_task_isolation(iso_str) {
+                    Ok(iso) => Some(iso),
+                    Err(e) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(ActionResponse {
+                                success: false,
+                                error: Some(e),
+                            }),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+            _ => None,
+        };
+
+        if let Some(ref min_raw) = eff.min_isolation
+            && !min_raw.trim().is_empty()
+        {
+            let min_iso = match system::parse_task_isolation(min_raw) {
+                Ok(i) => i,
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(ActionResponse {
+                            success: false,
+                            error: Some(format!("Invalid policy min_isolation: {}", e)),
+                        }),
+                    )
+                        .into_response();
+                }
+            };
+            if !is_root {
+                let effective_iso = requested_iso.unwrap_or(system::TaskIsolation::Oci);
+                if system::isolation_rank(effective_iso) < system::isolation_rank(min_iso) {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(ActionResponse {
+                            success: false,
+                            error: Some(format!(
+                                "Isolation '{}' is weaker than required minimum '{}'",
+                                effective_iso.as_str(),
+                                min_iso.as_str()
+                            )),
+                        }),
+                    )
+                        .into_response();
+                }
+            }
+        }
+
+        // Validate allowedIPs / vpn.interface / ports / ingress BEFORE writing config.json
+        if let Some(ips_val) = obj.get("allowedIPs").or_else(|| obj.get("ips")) {
+            let Some(ips_arr) = ips_val.as_array() else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ActionResponse {
+                        success: false,
+                        error: Some("allowedIPs must be an array of IP/CIDR strings".to_string()),
+                    }),
+                )
+                    .into_response();
+            };
+            let mut ips = Vec::with_capacity(ips_arr.len());
+            for item in ips_arr {
+                let Some(s) = item.as_str() else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(ActionResponse {
+                            success: false,
+                            error: Some("allowedIPs entries must be strings".to_string()),
+                        }),
+                    )
+                        .into_response();
+                };
+                ips.push(s.to_string());
+            }
+            if let Err(e) = system::generate_nftables_rules(&id, 1, 1053, &ips, None, &[]) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ActionResponse {
+                        success: false,
+                        error: Some(format!("Invalid allowedIPs configuration: {}", e)),
+                    }),
+                )
+                    .into_response();
+            }
+        }
+
+        if let Some(vpn_val) = obj.get("vpn")
+            && let Some(iface) = vpn_val.get("interface").and_then(|v| v.as_str())
+            && let Err(e) = system::validate_network_interface(iface)
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ActionResponse {
+                    success: false,
+                    error: Some(format!("Invalid VPN interface: {}", e)),
+                }),
+            )
+                .into_response();
+        }
     }
 
     let sanitized_content = json_engine::to_string_pretty(&parsed_val);
@@ -647,7 +868,8 @@ pub async fn handle_post_instance_config_raw(
                 },
             );
         }
-        match std::fs::write(&path, &sanitized_content) {
+        let previous = std::fs::read_to_string(&path).ok();
+        match system::write_file_atomic_with_mode(&path, &sanitized_content, 0o600) {
             Ok(_) => match system::resolve_instance_sandbox_config(&id) {
                 Ok(_) => (
                     StatusCode::OK,
@@ -656,13 +878,18 @@ pub async fn handle_post_instance_config_raw(
                         error: None,
                     },
                 ),
-                Err(e) => (
-                    StatusCode::BAD_REQUEST,
-                    ActionResponse {
-                        success: false,
-                        error: Some(e),
-                    },
-                ),
+                Err(e) => {
+                    if let Some(prev) = previous {
+                        let _ = system::write_file_atomic_with_mode(&path, &prev, 0o600);
+                    }
+                    (
+                        StatusCode::BAD_REQUEST,
+                        ActionResponse {
+                            success: false,
+                            error: Some(e),
+                        },
+                    )
+                }
             },
             Err(e) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -864,6 +1091,7 @@ pub struct CreateInstancePayload {
     pub allowed_domains: Vec<String>,
     pub allowed_ips: Vec<String>,
     pub limits: Option<system::PodLimits>,
+    pub isolation: Option<String>,
 }
 
 impl FromJson for CreateInstancePayload {
@@ -891,6 +1119,7 @@ impl FromJson for CreateInstancePayload {
             ),
             allowed_ips: val.get_as_or("allowedIPs", val.get_as_or("allowed_ips", Vec::new())),
             limits: val.get_as_opt("limits")?,
+            isolation: val.get_as_opt("isolation")?,
         })
     }
 }
@@ -985,6 +1214,21 @@ pub async fn handle_create_instance(
     let domains_for_task = payload.allowed_domains.clone();
     let ips_for_task = payload.allowed_ips.clone();
     let limits_for_task = payload.limits.clone();
+    let isolation_for_task = payload.isolation.clone();
+    if let Some(ref raw_iso) = isolation_for_task
+        && !raw_iso.trim().is_empty()
+        && let Err(e) = system::parse_task_isolation(raw_iso)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(CreateInstanceResponse {
+                success: false,
+                id: None,
+                error: Some(e),
+            }),
+        )
+            .into_response();
+    }
     let res = spawn_blocking(move || -> Result<String, String> {
         let created_id = if let Some(img) = image_for_task {
             system::create_custom_instance(system::CustomInstanceSpec {
@@ -997,6 +1241,7 @@ pub async fn handle_create_instance(
                 allowed_domains: domains_for_task,
                 allowed_ips: ips_for_task,
                 limits: limits_for_task,
+                isolation: isolation_for_task,
                 start,
             })?
         } else {
@@ -1354,6 +1599,18 @@ pub async fn handle_update_instance(
         }
     };
 
+    // Per-instance atomic update lock (R20)
+    if !try_mark_instance_updating(&state, &id) {
+        return (
+            StatusCode::CONFLICT,
+            Json(ActionResponse {
+                success: false,
+                error: Some(format!("Instance '{}' is already being updated", id)),
+            }),
+        )
+            .into_response();
+    }
+
     let variables = payload.variables.clone();
     let ports = payload.ports.clone();
 
@@ -1376,9 +1633,6 @@ pub async fn handle_update_instance(
             percent: Some(10),
         },
     );
-
-    // Per-instance update lock (R20)
-    mark_instance_updating(&state, &id);
 
     let event_tx = {
         let guard = read_state(&state);
@@ -1772,7 +2026,9 @@ async fn set_instance_enabled(
     };
 
     let id_for_task = id.clone();
+    let reg_lock = read_state(&state).registry_lock.clone();
     let res = spawn_blocking(move || {
+        let _g = reg_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut registry = system::load_instance_registry();
         if let Some(entry) = registry.get_mut(&id_for_task) {
             entry.enabled = enabled;
@@ -2232,6 +2488,14 @@ pub async fn handle_restart_instance(
 
         let id_for_task = id.clone();
         let res = spawn_blocking(move || {
+            let is_pure_static = system::load_instance_registry()
+                .get(&id_for_task)
+                .and_then(|e| e.sandbox.as_ref())
+                .map(|s| s.is_pure_static())
+                .unwrap_or(false);
+            if is_pure_static {
+                return system::start_pod(&id_for_task, "", &[]);
+            }
             let fast_procs = system::metrics::find_instance_processes_fast();
             let mut matching_procs: Vec<_> = fast_procs
                 .iter()
@@ -2411,78 +2675,64 @@ pub async fn handle_scale_instance(
         }
     };
 
-    let mut registry = system::load_instance_registry();
-    let entry = match registry.get_mut(&id) {
-        Some(e) => e,
-        None => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(ActionResponse {
-                    success: false,
-                    error: Some(format!("Instance '{}' not found in registry", id)),
-                }),
-            )
-                .into_response();
-        }
-    };
-
-    let sb = match entry.sandbox.as_mut() {
-        Some(s) => s,
-        None => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ActionResponse {
-                    success: false,
-                    error: Some(format!("Instance '{}' has no sandbox configuration", id)),
-                }),
-            )
-                .into_response();
-        }
-    };
-
-    let mode = match payload.mode.as_deref() {
-        Some(m) => {
-            let lower = m.to_lowercase();
-            if lower != "process" && lower != "pod" {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(ActionResponse {
-                        success: false,
-                        error: Some(format!(
-                            "Invalid mode '{}'. Expected 'process' or 'pod'.",
-                            m
-                        )),
-                    }),
-                )
-                    .into_response();
+    let reg_lock = read_state(&state).registry_lock.clone();
+    let id_for_scale = id.clone();
+    let mode_req = payload.mode.clone();
+    let count_for_scale = payload.count;
+    let scale_prep = spawn_blocking(move || {
+        let _g = reg_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut registry = system::load_instance_registry();
+        let entry = match registry.get_mut(&id_for_scale) {
+            Some(e) => e,
+            None => {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    format!("Instance '{}' not found in registry", id_for_scale),
+                ));
             }
-            lower
-        }
-        None => sb
-            .replicas
-            .as_ref()
-            .map(|r| r.mode.clone())
-            .unwrap_or_else(|| "process".to_string()),
-    };
+        };
 
-    let port_step = sb.replicas.as_ref().map(|r| r.port_step).unwrap_or(1);
-    let hash = sb.replicas.as_ref().and_then(|r| r.hash.clone());
+        let sb = match entry.sandbox.as_mut() {
+            Some(s) => s,
+            None => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("Instance '{}' has no sandbox configuration", id_for_scale),
+                ));
+            }
+        };
 
-    sb.replicas = Some(system::ReplicasConfig {
-        count: payload.count,
-        mode: mode.clone(),
-        port_step,
-        hash,
-    });
+        let mode = match mode_req.as_deref() {
+            Some(m) => {
+                let lower = m.to_lowercase();
+                if lower != "process" && lower != "pod" {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!("Invalid mode '{}'. Expected 'process' or 'pod'.", m),
+                    ));
+                }
+                lower
+            }
+            None => sb
+                .replicas
+                .as_ref()
+                .map(|r| r.mode.clone())
+                .unwrap_or_else(|| "process".to_string()),
+        };
 
-    let image = entry.resolved_image();
+        let port_step = sb.replicas.as_ref().map(|r| r.port_step).unwrap_or(1);
+        let hash = sb.replicas.as_ref().and_then(|r| r.hash.clone());
 
-    let id_for_cfg = id.clone();
-    let mode_for_cfg = mode.clone();
-    let count_for_cfg = payload.count;
-    let _ = spawn_blocking(move || {
+        sb.replicas = Some(system::ReplicasConfig {
+            count: count_for_scale,
+            mode: mode.clone(),
+            port_step,
+            hash,
+        });
+
+        let image = entry.resolved_image();
         let instances_path = system::get_instances_path();
-        let config_path = instances_path.join(&id_for_cfg).join("config.json");
+        let config_path = instances_path.join(&id_for_scale).join("config.json");
         if config_path.exists()
             && let Ok(content) = std::fs::read_to_string(&config_path)
             && let Ok(mut config_val) = json_engine::from_str::<ConfigValue>(&content)
@@ -2492,16 +2742,41 @@ pub async fn handle_scale_instance(
             obj.insert(
                 "replicas".to_string(),
                 json!({
-                    "count": count_for_cfg,
-                    "mode": mode_for_cfg,
+                    "count": count_for_scale,
+                    "mode": mode,
                     "portStep": port_step,
                 }),
             );
             let _ = std::fs::write(&config_path, json_engine::to_string_pretty(&config_val));
         }
         system::save_instance_registry(&registry);
+        Ok((mode, image))
     })
     .await;
+
+    let (mode, image) = match scale_prep {
+        Ok(Ok(pair)) => pair,
+        Ok(Err((status, err))) => {
+            return (
+                status,
+                Json(ActionResponse {
+                    success: false,
+                    error: Some(err),
+                }),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ActionResponse {
+                    success: false,
+                    error: Some(format!("Join error: {}", e)),
+                }),
+            )
+                .into_response();
+        }
+    };
 
     let fast_procs = system::metrics::find_instance_processes_fast();
     let is_running = fast_procs
@@ -3118,6 +3393,7 @@ pub async fn handle_instance_backup(Json(payload): Json<BackupPayload>) -> Respo
 pub struct RestorePayload {
     pub backup_path: String,
     pub passphrase: Option<String>,
+    pub target_instance_id: Option<String>,
 }
 
 impl FromJson for RestorePayload {
@@ -3129,8 +3405,26 @@ impl FromJson for RestorePayload {
                 .and_then(|v| v.as_str().map(|s| s.to_string()))
                 .unwrap_or_default(),
             passphrase: val.get_as_opt("passphrase")?,
+            target_instance_id: val
+                .get_flexible("instanceId")
+                .or_else(|| val.get_flexible("instance_id"))
+                .or_else(|| val.get_flexible("id"))
+                .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty()),
         })
     }
+}
+
+fn read_backup_archive_meta(archive_path: &Path) -> Result<system::BackupMetadata, String> {
+    let file = std::fs::File::open(archive_path)
+        .map_err(|e| format!("Failed to open backup archive {:?}: {}", archive_path, e))?;
+    let reader = std::io::BufReader::new(file);
+    let gz = webergency_stack_core::storage::GzipDecoder::new(reader);
+    let meta_bytes = webergency_stack_core::storage::archive::read_tar_file(gz, "meta.json")
+        .map_err(|e| format!("Failed to read backup archive metadata: {}", e))?
+        .ok_or_else(|| "Backup archive missing meta.json".to_string())?;
+    json_engine::from_slice::<system::BackupMetadata>(&meta_bytes)
+        .map_err(|e| format!("Invalid meta.json in backup archive: {}", e))
 }
 
 #[derive(Debug, Clone)]
@@ -3154,7 +3448,10 @@ impl ToJson for RestoreResponse {
     }
 }
 
-pub async fn handle_instance_restore(Json(payload): Json<RestorePayload>) -> Response {
+pub async fn handle_instance_restore(
+    caller: Caller,
+    Json(payload): Json<RestorePayload>,
+) -> Response {
     if payload.backup_path.trim().is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -3167,21 +3464,97 @@ pub async fn handle_instance_restore(Json(payload): Json<RestorePayload>) -> Res
             .into_response();
     }
 
-    if let Err(err) = system::resolve_managed_backup_path(Path::new(&payload.backup_path)) {
+    let resolved_backup = match system::resolve_managed_backup_path(Path::new(&payload.backup_path))
+    {
+        Ok(p) => p,
+        Err(err) => {
+            system::log_audit(
+                "BACKUP_RESTORE",
+                "client",
+                None,
+                "FAILURE",
+                Some(&err),
+                Some(json!({ "backupPath": payload.backup_path })),
+            );
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(RestoreResponse {
+                    success: false,
+                    instance_id: None,
+                    error: Some(err),
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    if let Some(ref target_id) = payload.target_instance_id {
+        let resolved_target =
+            system::resolve_instance_id(target_id).unwrap_or_else(|_| target_id.clone());
+        if !caller.can_access_tenant(&system::get_instance_tenant(&resolved_target)) {
+            return forbidden();
+        }
+    }
+
+    let meta_check_path = resolved_backup.clone();
+    let meta = match spawn_blocking(move || read_backup_archive_meta(&meta_check_path)).await {
+        Ok(Ok(m)) => m,
+        Ok(Err(e)) => {
+            system::log_audit(
+                "BACKUP_RESTORE",
+                "client",
+                None,
+                "FAILURE",
+                Some(&e),
+                Some(json!({ "backupPath": payload.backup_path })),
+            );
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(RestoreResponse {
+                    success: false,
+                    instance_id: None,
+                    error: Some(e),
+                }),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(RestoreResponse {
+                    success: false,
+                    instance_id: None,
+                    error: Some(format!("Join error: {}", e)),
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    if !caller.can_access_tenant(&system::get_instance_tenant(&meta.instance_id)) {
         system::log_audit(
             "BACKUP_RESTORE",
             "client",
-            None,
+            Some(&meta.instance_id),
             "FAILURE",
-            Some(&err),
+            Some("Forbidden: caller does not own backup instance"),
             Some(json!({ "backupPath": payload.backup_path })),
         );
+        return forbidden();
+    }
+
+    if let Some(ref target_id) = payload.target_instance_id
+        && target_id != &meta.instance_id
+    {
         return (
             StatusCode::BAD_REQUEST,
             Json(RestoreResponse {
                 success: false,
                 instance_id: None,
-                error: Some(err),
+                error: Some(format!(
+                    "Target instance '{}' does not match backup archive instance '{}'",
+                    target_id, meta.instance_id
+                )),
             }),
         )
             .into_response();
@@ -3189,9 +3562,8 @@ pub async fn handle_instance_restore(Json(payload): Json<RestorePayload>) -> Res
 
     let b_path = payload.backup_path.clone();
     let pass_opt = payload.passphrase.clone();
-    let b_path_for_task = b_path.clone();
     let res = spawn_blocking(move || {
-        system::restore_instance_backup(std::path::Path::new(&b_path_for_task), pass_opt.as_deref())
+        system::restore_instance_backup(&resolved_backup, pass_opt.as_deref())
     })
     .await;
 
@@ -3262,16 +3634,37 @@ impl ToJson for ListBackupsResponse {
     }
 }
 
-pub async fn handle_list_backups() -> Response {
+pub async fn handle_list_backups(caller: Caller) -> Response {
     let res = spawn_blocking(system::list_managed_backups).await;
 
     match res {
-        Ok(Ok(backups)) => Json(ListBackupsResponse {
-            success: true,
-            backups,
-            error: None,
-        })
-        .into_response(),
+        Ok(Ok(backups)) => {
+            let filtered = if caller.is_global_scope() {
+                backups
+            } else {
+                let tenant_map = system::load_instance_tenants();
+                backups
+                    .into_iter()
+                    .filter(|b| {
+                        let Some(ref inst_id) = b.instance_id else {
+                            return false;
+                        };
+                        let tenant = tenant_map
+                            .get(inst_id)
+                            .cloned()
+                            .filter(|t| !t.trim().is_empty())
+                            .unwrap_or_else(|| "default".to_string());
+                        caller.can_access_tenant(&tenant)
+                    })
+                    .collect()
+            };
+            Json(ListBackupsResponse {
+                success: true,
+                backups: filtered,
+                error: None,
+            })
+            .into_response()
+        }
         Ok(Err(e)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ListBackupsResponse {

@@ -24,6 +24,210 @@ use webergency_stack_core::storage::archive::{
 use webergency_stack_core::storage::s3::{S3Client, S3Config};
 
 const REMOTE_ARCHIVE_MAX_BYTES: usize = 512 * 1024 * 1024;
+const STATIC_BUILDER_TIMEOUT: Duration = Duration::from_secs(300);
+
+static BUNDLER_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_bundler_tmp_seq() -> u64 {
+    BUNDLER_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn write_file_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed creating parent directory {:?}: {}", parent, e))?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("registry.json");
+    let tmp_path = parent.join(format!(
+        ".{}.tmp.{}.{}",
+        file_name,
+        std::process::id(),
+        next_bundler_tmp_seq()
+    ));
+
+    let write_res = (|| -> Result<(), String> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("Failed creating temp file {:?}: {}", tmp_path, e))?;
+        file.write_all(content)
+            .map_err(|e| format!("Failed writing temp file {:?}: {}", tmp_path, e))?;
+        file.sync_all()
+            .map_err(|e| format!("Failed syncing temp file {:?}: {}", tmp_path, e))?;
+        drop(file);
+
+        fs::rename(&tmp_path, path)
+            .map_err(|e| format!("Failed renaming {:?} to {:?}: {}", tmp_path, path, e))?;
+
+        #[cfg(unix)]
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn npmrc_auth_key_prefix(registry_url: &str) -> Option<String> {
+    let trimmed = registry_url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let normalized = without_scheme.trim_end_matches('/');
+    if normalized.is_empty() || normalized.bytes().any(|b| b == b'\n' || b == b'\r') {
+        return None;
+    }
+    Some(format!("//{}/", normalized))
+}
+
+fn sanitize_npmrc_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn build_npmrc_content(
+    npm_cfg: &aether_common::system::NpmConfig,
+    env_token: Option<&str>,
+) -> Option<String> {
+    let mut lines = Vec::new();
+    let default_registry = npm_cfg
+        .registry
+        .as_deref()
+        .and_then(sanitize_npmrc_value)
+        .unwrap_or_else(|| "https://registry.npmjs.org/".to_string());
+
+    if npm_cfg.registry.is_some() {
+        lines.push(format!("registry={}", default_registry));
+    }
+
+    if let Some(tok) = npm_cfg
+        .token
+        .as_deref()
+        .or(env_token)
+        .and_then(sanitize_npmrc_value)
+        && let Some(prefix) = npmrc_auth_key_prefix(&default_registry)
+    {
+        lines.push(format!("{}:_authToken={}", prefix, tok));
+    }
+
+    for (scope, reg_url) in &npm_cfg.scoped_registries {
+        if let (Some(s), Some(url)) = (sanitize_npmrc_value(scope), sanitize_npmrc_value(reg_url)) {
+            let scope_key = if s.starts_with('@') {
+                s
+            } else {
+                format!("@{}", s)
+            };
+            lines.push(format!("{}:registry={}", scope_key, url));
+            if let Some(tok) = npm_cfg
+                .scoped_tokens
+                .get(scope)
+                .map(|t| t.as_str())
+                .and_then(sanitize_npmrc_value)
+                && let Some(prefix) = npmrc_auth_key_prefix(&url)
+            {
+                lines.push(format!("{}:_authToken={}", prefix, tok));
+            }
+        }
+    }
+
+    for reg in npm_cfg.registries.values() {
+        if let Some(url) = sanitize_npmrc_value(&reg.url)
+            && let Some(tok) = reg.token.as_deref().and_then(sanitize_npmrc_value)
+            && let Some(prefix) = npmrc_auth_key_prefix(&url)
+        {
+            let line = format!("{}:_authToken={}", prefix, tok);
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
+        }
+    }
+
+    for (org, reg_name) in &npm_cfg.organizations {
+        if let (Some(s), Some(reg)) = (
+            sanitize_npmrc_value(org),
+            npm_cfg.registries.get(reg_name),
+        ) && let Some(url) = sanitize_npmrc_value(&reg.url)
+        {
+            let scope_key = if s.starts_with('@') {
+                s
+            } else {
+                format!("@{}", s)
+            };
+            let line = format!("{}:registry={}", scope_key, url);
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
+        }
+    }
+
+    if lines.is_empty() {
+        None
+    } else {
+        Some(format!("{}\n", lines.join("\n")))
+    }
+}
+
+fn build_static_builder_args(
+    container_name: &str,
+    target_dir: &Path,
+    builder_image: &str,
+    build_script: &str,
+    npmrc_host_path: Option<&Path>,
+) -> Vec<String> {
+    let mut args = vec![
+        "run".to_string(),
+        "--rm".to_string(),
+        "--name".to_string(),
+        container_name.to_string(),
+        "--cpus=2".to_string(),
+        "-m".to_string(),
+        "2g".to_string(),
+        "--pids-limit=512".to_string(),
+        "-v".to_string(),
+        format!("{}:/app", target_dir.display()),
+        "-w".to_string(),
+        "/app".to_string(),
+    ];
+    if let Some(npmrc) = npmrc_host_path {
+        args.push("-v".to_string());
+        args.push(format!("{}:/tmp/.aether-npmrc:ro", npmrc.display()));
+        args.push("-e".to_string());
+        args.push("NPM_CONFIG_USERCONFIG=/tmp/.aether-npmrc".to_string());
+    }
+    args.push(builder_image.to_string());
+    args.push("sh".to_string());
+    args.push("-c".to_string());
+    args.push(build_script.to_string());
+    args
+}
 
 #[derive(Debug, Clone, Default)]
 struct PackageJson {
@@ -318,6 +522,55 @@ fn show_help() {
 }
 
 /// Prefer package-authored `aether.docker`, then `Dockerfile`.
+fn version_from_source_spec(source: &str) -> Option<String> {
+    let trimmed = source.trim();
+    if trimmed.starts_with('/')
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed == "."
+        || trimmed.contains("://")
+        || trimmed.ends_with(".git")
+    {
+        return None;
+    }
+    let ver = if let Some(rest) = trimmed.strip_prefix('@') {
+        rest.split_once('@').map(|(_, v)| v)
+    } else {
+        trimmed.split_once('@').map(|(_, v)| v)
+    }?;
+    let clean = ver.trim().strip_prefix('v').unwrap_or(ver.trim());
+    if clean.is_empty()
+        || clean == "latest"
+        || aether_common::system::validate_safe_identifier(clean).is_err()
+    {
+        None
+    } else {
+        Some(clean.to_string())
+    }
+}
+
+fn detect_container_build_tool() -> String {
+    if Command::new("podman")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok()
+    {
+        "podman".to_string()
+    } else if Command::new("docker")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok()
+    {
+        "docker".to_string()
+    } else {
+        String::new()
+    }
+}
+
 fn resolve_dockerfile_path(dir: &Path) -> PathBuf {
     let aether_docker = dir.join("aether.docker");
     if aether_docker.exists() {
@@ -673,6 +926,20 @@ fn upload_bundle_s3(
         .map_err(|e| format!("S3 upload failed: {}", e))
 }
 
+fn merge_sandbox_entry(entry: &mut ConfigValue, updates: ConfigValue) {
+    if let Some(obj) = entry.as_object_mut() {
+        if let Some(existing_sb) = obj.get_mut("sandbox").and_then(|sb| sb.as_object_mut())
+            && let Some(update_obj) = updates.as_object()
+        {
+            for (k, v) in update_obj {
+                existing_sb.insert(k.clone(), v.clone());
+            }
+        } else {
+            obj.insert("sandbox".to_string(), updates);
+        }
+    }
+}
+
 fn run_bundler(args: &[String], temp_dir_to_clean: &mut Option<PathBuf>) -> Result<(), String> {
     run_bundler_with_options(args, temp_dir_to_clean, &BundlerRuntimeOptions::standard())
 }
@@ -851,7 +1118,7 @@ fn run_bundler_with_options(
     let yaml_yml = target_dir.join("aether.yml");
     let pkg_path = target_dir.join("package.json");
 
-    let (project_name, project_version, container_cfg, pkg_opt) =
+    let (project_name, project_version, container_cfg, pkg_opt, static_config, manifest_isolation) =
         if yaml_yaml.exists() || yaml_yml.exists() {
             let ypath = if yaml_yaml.exists() {
                 yaml_yaml.clone()
@@ -889,6 +1156,13 @@ fn run_bundler_with_options(
                 .to_string();
 
             let cfg = parse_container_config_from_manifest(&parsed, &ypath.display().to_string())?;
+            let container_val = aether_common::system::manifest::container_section(&parsed);
+            let sc = aether_common::system::manifest::extract_static_config(&container_val);
+            let iso = container_val
+                .get("isolation")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
 
             let pkg = if pkg_path.exists() {
                 fs::read_to_string(&pkg_path).ok().and_then(|c| {
@@ -898,7 +1172,7 @@ fn run_bundler_with_options(
                 None
             };
 
-            (name, version, Some(cfg), pkg)
+            (name, version, Some(cfg), pkg, sc, iso)
         } else if pkg_path.exists() {
             println!(
                 "\x1b[34mReading configuration from: {}...\x1b[0m",
@@ -906,6 +1180,17 @@ fn run_bundler_with_options(
             );
             let content = fs::read_to_string(&pkg_path)
                 .map_err(|e| format!("Error reading package.json: {}", e))?;
+            let pkg_val: ConfigValue = webergency_stack_core::codec::json::from_str(&content)
+                .map_err(|e| format!("Error parsing package.json: {}", e))?;
+            let sc = pkg_val
+                .get("container")
+                .and_then(aether_common::system::manifest::extract_static_config);
+            let iso = pkg_val
+                .get("container")
+                .and_then(|c| c.get("isolation"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
             let pkg: PackageJson = webergency_stack_core::codec::json::from_str(&content)
                 .map_err(|e| format!("Error parsing package.json: {}", e))?;
             let dir_name = target_dir
@@ -915,7 +1200,7 @@ fn run_bundler_with_options(
             let name = pkg.name.clone().unwrap_or(dir_name);
             let version = pkg.version.clone().unwrap_or_else(|| "1.0.0".to_string());
             let container = pkg.container.clone();
-            (name, version, container, Some(pkg))
+            (name, version, container, Some(pkg), sc, iso)
         } else {
             return Err(format!(
                 "Neither aether.yaml nor package.json found in \"{}\"",
@@ -962,6 +1247,21 @@ fn run_bundler_with_options(
         .and_then(|p| p.scripts.as_ref())
         .map(|s| s.contains_key("build"))
         .unwrap_or(false);
+
+    let is_pure_static = static_config
+        .as_ref()
+        .map(|s| s.mode == "static")
+        .unwrap_or(false);
+    let static_release_version = version_from_source_spec(source)
+        .or_else(|| {
+            let v = project_version.trim().strip_prefix('v').unwrap_or(project_version.trim());
+            if !v.is_empty() && aether_common::system::validate_safe_identifier(v).is_ok() {
+                Some(v.to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| "1.0.0".to_string());
 
     let (default_command, dockerfile_content) = build_dockerfile_and_default_command(
         &runtime_str,
@@ -1120,7 +1420,7 @@ fn run_bundler_with_options(
         .map(|n| n == "aether.docker")
         .unwrap_or(false);
 
-    if !no_build {
+    if !no_build && !is_pure_static {
         if using_aether_docker {
             println!("\x1b[90mUsing package aether.docker (custom image definition).\x1b[0m");
         } else if dockerfile_path.exists() && !overwrite {
@@ -1175,17 +1475,17 @@ fn run_bundler_with_options(
         "allowedIPs": allowed_ips,
         "ports": ports,
         "vpn": vpn,
+        "staticConfig": static_config,
+        "isolation": manifest_isolation,
     });
 
     if let Some(entry) = registry.get_mut(&instance_id) {
-        if let Some(obj) = entry.as_object_mut() {
-            obj.insert("sandbox".to_string(), sandbox_json);
-        }
+        merge_sandbox_entry(entry, sandbox_json);
     } else {
         let new_entry = webergency_stack_core::json!({
             "name": instance_name,
             "package": project_name,
-            "version": "latest",
+            "version": static_release_version,
             "enabled": true,
             "events": {
                 "created": webergency_stack_core::rt::time::UtcDateTime::now().to_rfc3339(),
@@ -1200,118 +1500,287 @@ fn run_bundler_with_options(
     }
 
     let registry_content = webergency_stack_core::codec::json::to_string_pretty(&registry);
-    let _ = fs::write(&registry_path, registry_content);
-
-    println!("\x1b[34mBuilding container image: {}...\x1b[0m", image);
+    write_file_atomic(&registry_path, registry_content.as_bytes()).map_err(|e| {
+        format!(
+            "Failed to atomically write instance registry {:?}: {}",
+            registry_path, e
+        )
+    })?;
 
     let mut build_tool = String::new();
 
-    if !no_build {
-        if Command::new("podman")
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .is_ok()
-        {
-            build_tool = "podman".to_string();
-        } else if Command::new("docker")
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .is_ok()
-        {
-            build_tool = "docker".to_string();
-        }
-    }
+    if is_pure_static {
+        let sc = static_config.as_ref().unwrap();
+        let any_missing = sc.routes.iter().any(|r| !target_dir.join(&r.dir).is_dir());
 
-    if build_tool.is_empty() {
-        if no_build {
-            println!(
-                "\x1b[33mBypassing local container image compilation (--no-build active).\x1b[0m"
+        if any_missing && has_build_script && !no_build {
+            build_tool = detect_container_build_tool();
+            if build_tool.is_empty() {
+                return Err(
+                    "Static build output directory is missing and neither podman nor docker is available to run the build script."
+                        .to_string(),
+                );
+            }
+            let builder_image = if is_bun {
+                "oven/bun:alpine"
+            } else {
+                "node:alpine"
+            };
+            let build_script = if is_bun {
+                "bun install && bun run build"
+            } else {
+                "npm install && npm run build"
+            };
+            let builder_name = format!(
+                "aether-static-builder-{}-{}",
+                std::process::id(),
+                next_bundler_tmp_seq()
             );
+            let default_npm = aether_common::system::NpmConfig::default();
+            let npm_cfg = aether_config
+                .as_ref()
+                .map(|c| &c.npm)
+                .unwrap_or(&default_npm);
+            let env_npm_token = if rt_opts.use_env_npm_token {
+                env::var("NPM_TOKEN").ok()
+            } else {
+                None
+            };
+            let _npmrc_guard = if let Some(npmrc_content) =
+                build_npmrc_content(npm_cfg, env_npm_token.as_deref())
+            {
+                let tmp_npmrc = std::env::temp_dir().join(format!(
+                    ".aether-npmrc-{}-{}",
+                    std::process::id(),
+                    next_bundler_tmp_seq()
+                ));
+                let mut opts = fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                let mut f = opts
+                    .open(&tmp_npmrc)
+                    .map_err(|e| format!("Failed creating temp npmrc {:?}: {}", tmp_npmrc, e))?;
+                use std::io::Write;
+                f.write_all(npmrc_content.as_bytes())
+                    .map_err(|e| format!("Failed writing temp npmrc {:?}: {}", tmp_npmrc, e))?;
+                f.sync_all()
+                    .map_err(|e| format!("Failed syncing temp npmrc {:?}: {}", tmp_npmrc, e))?;
+                drop(f);
+                Some(TempFileGuard(tmp_npmrc))
+            } else {
+                None
+            };
+            let npmrc_host_path = _npmrc_guard.as_ref().map(|g| g.0.as_path());
+            let builder_args = build_static_builder_args(
+                &builder_name,
+                &target_dir,
+                builder_image,
+                build_script,
+                npmrc_host_path,
+            );
+            println!(
+                "\x1b[34mBuilding static assets in throwaway {} container...\x1b[0m",
+                builder_image
+            );
+            let mut build_cmd = Command::new(&build_tool);
+            build_cmd.args(&builder_args);
+            let tool_for_kill = build_tool.clone();
+            let name_for_kill = builder_name.clone();
+            let (exit_code, timed_out, _dur, stdout, stderr, _trunc) =
+                aether_common::system::tasks::run_command_with_timeout_and_capture(
+                    build_cmd,
+                    STATIC_BUILDER_TIMEOUT,
+                    256 * 1024,
+                    None,
+                    None,
+                    move || {
+                        let _ = Command::new(&tool_for_kill)
+                            .args(["rm", "-f", &name_for_kill])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    },
+                )
+                .map_err(|e| format!("Failed to run static builder container: {}", e))?;
+            print!("{}", stdout);
+            eprint!("{}", stderr);
+            if timed_out {
+                return Err(format!(
+                    "Static asset build timed out after {}s inside builder container",
+                    STATIC_BUILDER_TIMEOUT.as_secs()
+                ));
+            }
+            if exit_code != 0 {
+                return Err("Static asset build failed inside builder container".to_string());
+            }
+        }
+
+        let staged_path = aether_common::system::static_assets::stage_static_release_from_dir_in_dir(
+            &instances_dir,
+            &static_release_version,
+            &sc.routes,
+            &target_dir,
+        )?;
+        println!(
+            "\x1b[32mStaged pure static release v{} at {}\x1b[0m",
+            static_release_version,
+            staged_path.display()
+        );
+        if !aether_common::system::static_assets::static_link_path_in_dir(&instances_dir).exists() {
+            aether_common::system::static_assets::activate_static_release_in_dir(
+                &instances_dir,
+                &static_release_version,
+            )?;
+            println!(
+                "\x1b[32;1mActivated static release v{} (no container image built).\x1b[0m",
+                static_release_version
+            );
+        }
+    } else {
+        println!("\x1b[34mBuilding container image: {}...\x1b[0m", image);
+
+        if !no_build {
+            build_tool = detect_container_build_tool();
+        }
+
+        if build_tool.is_empty() {
+            if no_build {
+                println!(
+                    "\x1b[33mBypassing local container image compilation (--no-build active).\x1b[0m"
+                );
+            } else {
+                println!(
+                    "\x1b[33mWarning: Neither podman nor docker commands could be located on host machine.\x1b[0m"
+                );
+                println!("Please build the container manually using:");
+                println!(
+                    "  podman build -f {} -t {} {}",
+                    dockerfile_path.display(),
+                    image,
+                    target_dir.display()
+                );
+            }
         } else {
+            let mut build_cmd = Command::new(&build_tool);
+            build_cmd.arg("build");
+
+            if build_tool == "podman" {
+                build_cmd.arg("--pull=newer");
+            } else if build_tool == "docker" {
+                build_cmd.arg("--pull");
+            }
+
+            build_cmd
+                .arg("-f")
+                .arg(&dockerfile_path)
+                .arg("-t")
+                .arg(&image)
+                .arg(".")
+                .current_dir(&target_dir);
+
+            let pull_flag = if build_tool == "podman" {
+                "--pull=newer "
+            } else {
+                "--pull "
+            };
             println!(
-                "\x1b[33mWarning: Neither podman nor docker commands could be located on host machine.\x1b[0m"
-            );
-            println!("Please build the container manually using:");
-            println!(
-                "  podman build -f {} -t {} {}",
+                "Executing: \x1b[90m{} build {}-f \"{}\" -t {} .\x1b[0m in {}",
+                build_tool,
+                pull_flag,
                 dockerfile_path.display(),
                 image,
                 target_dir.display()
             );
-        }
-    } else {
-        let mut build_cmd = Command::new(&build_tool);
-        build_cmd.arg("build");
 
-        if build_tool == "podman" {
-            build_cmd.arg("--pull=newer");
-        } else if build_tool == "docker" {
-            build_cmd.arg("--pull");
-        }
+            build_cmd.stdout(Stdio::piped());
+            build_cmd.stderr(Stdio::piped());
 
-        build_cmd
-            .arg("-f")
-            .arg(&dockerfile_path)
-            .arg("-t")
-            .arg(&image)
-            .arg(".")
-            .current_dir(&target_dir);
+            let output = build_cmd.output();
+            let log_path = target_dir.join("build.log");
 
-        let pull_flag = if build_tool == "podman" {
-            "--pull=newer "
-        } else {
-            "--pull "
-        };
-        println!(
-            "Executing: \x1b[90m{} build {}-f \"{}\" -t {} .\x1b[0m in {}",
-            build_tool,
-            pull_flag,
-            dockerfile_path.display(),
-            image,
-            target_dir.display()
-        );
+            match output {
+                Ok(out) => {
+                    let stdout_str = String::from_utf8_lossy(&out.stdout).to_string();
+                    let stderr_str = String::from_utf8_lossy(&out.stderr).to_string();
 
-        build_cmd.stdout(Stdio::piped());
-        build_cmd.stderr(Stdio::piped());
+                    let combined = format!(
+                        "=== STDOUT ===\n{}\n=== STDERR ===\n{}\n",
+                        stdout_str, stderr_str
+                    );
+                    let _ = fs::write(&log_path, combined);
 
-        let output = build_cmd.output();
-        let log_path = target_dir.join("build.log");
+                    print!("{}", stdout_str);
+                    eprint!("{}", stderr_str);
 
-        match output {
-            Ok(out) => {
-                let stdout_str = String::from_utf8_lossy(&out.stdout).to_string();
-                let stderr_str = String::from_utf8_lossy(&out.stderr).to_string();
-
-                let combined = format!(
-                    "=== STDOUT ===\n{}\n=== STDERR ===\n{}\n",
-                    stdout_str, stderr_str
-                );
-                let _ = fs::write(&log_path, combined);
-
-                print!("{}", stdout_str);
-                eprint!("{}", stderr_str);
-
-                if !out.status.success() {
-                    return Err("Error building container image".to_string());
+                    if !out.status.success() {
+                        return Err("Error building container image".to_string());
+                    }
+                }
+                Err(err) => {
+                    let _ = fs::write(
+                        &log_path,
+                        format!("Failed to execute build command: {}", err),
+                    );
+                    return Err(format!("Failed to execute build command: {}", err));
                 }
             }
-            Err(err) => {
-                let _ = fs::write(
-                    &log_path,
-                    format!("Failed to execute build command: {}", err),
-                );
-                return Err(format!("Failed to execute build command: {}", err));
-            }
+
+            println!("\x1b[32;1mSuccessfully bundled Aether pod container image!\x1b[0m");
+            println!(
+                "To run the pod using the daemon sandbox, register and execute via the state panel."
+            );
         }
 
-        println!("\x1b[32;1mSuccessfully bundled Aether pod container image!\x1b[0m");
-        println!(
-            "To run the pod using the daemon sandbox, register and execute via the state panel."
-        );
+        // Hybrid mode: stage static routes from project dir (if present) or extract from built image
+        if let Some(ref sc) = static_config
+            && !sc.routes.is_empty()
+        {
+            let all_present_locally = sc.routes.iter().all(|r| target_dir.join(&r.dir).is_dir());
+            let staged_res = if all_present_locally {
+                Some(
+                    aether_common::system::static_assets::stage_static_release_from_dir_in_dir(
+                        &instances_dir,
+                        &static_release_version,
+                        &sc.routes,
+                        &target_dir,
+                    ),
+                )
+            } else if !no_build && !build_tool.is_empty() {
+                Some(
+                    aether_common::system::static_assets::stage_static_release_from_image_in_dir(
+                        &instances_dir,
+                        &static_release_version,
+                        &sc.routes,
+                        &build_tool,
+                        &image,
+                        "/app",
+                    ),
+                )
+            } else {
+                None
+            };
+
+            if let Some(res) = staged_res {
+                let staged_path = res?;
+                println!(
+                    "\x1b[32mStaged hybrid static assets v{} at {}\x1b[0m",
+                    static_release_version,
+                    staged_path.display()
+                );
+                if !aether_common::system::static_assets::static_link_path_in_dir(&instances_dir)
+                    .exists()
+                {
+                    aether_common::system::static_assets::activate_static_release_in_dir(
+                        &instances_dir,
+                        &static_release_version,
+                    )?;
+                }
+            }
+        }
     }
 
     if let Some((target_name, target)) = resolved_upload_target {
@@ -1495,45 +1964,11 @@ fn build_dockerfile_and_default_command(
     let dockerfile_content;
 
     if runtime_str == "web" || runtime_str == "static" {
-        default_command = vec![
-            "busybox".to_string(),
-            "httpd".to_string(),
-            "-f".to_string(),
-            "-p".to_string(),
-            "80".to_string(),
-            "-h".to_string(),
-            "/app".to_string(),
-        ];
-
-        if has_build_script {
-            if is_bun {
-                dockerfile_content = format!(
-                    "FROM oven/bun:alpine AS builder\n\
-                    WORKDIR /app\n\
-                    COPY package*.json bun.lockb* ./\n\
-                    RUN bun install\n\
-                    COPY . .\n\
-                    RUN bun run build\n\n\
-                    FROM flashspys/nginx-static\n\
-                    COPY --from=builder /app/{} /static\n",
-                    build_dir
-                );
-            } else {
-                dockerfile_content = format!(
-                    "FROM node:alpine AS builder\n\
-                    WORKDIR /app\n\
-                    COPY package*.json ./\n\
-                    RUN npm install\n\
-                    COPY . .\n\
-                    RUN npm run build\n\n\
-                    FROM flashspys/nginx-static\n\
-                    COPY --from=builder /app/{} /static\n",
-                    build_dir
-                );
-            }
-        } else {
-            dockerfile_content = "FROM flashspys/nginx-static\nCOPY . /static\n".to_string();
-        }
+        // Pure static sites are served directly from host disk via Nginx; no container image is built.
+        let _ = has_build_script;
+        let _ = is_bun;
+        default_command = Vec::new();
+        dockerfile_content = String::new();
     } else if runtime_str == "bun" {
         default_command = vec!["bun".to_string(), "run".to_string(), main_file.to_string()];
         let cmd_json = webergency_stack_core::codec::json::to_string(&default_command);
@@ -1778,6 +2213,76 @@ container:
             json_value_as_string(&webergency_stack_core::json!("8080")),
             Some("8080".to_string())
         );
+    }
+
+    #[test]
+    fn test_pure_static_bundle_stages_without_dockerfile_or_nginx_static() {
+        let root =
+            std::env::temp_dir().join(format!("aether-bundler-static-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let proj = root.join("site");
+        let instances_root = root.join("instances");
+        fs::create_dir_all(proj.join("dist/assets")).unwrap();
+        fs::create_dir_all(&instances_root).unwrap();
+        fs::write(
+            proj.join("aether.yaml"),
+            "name: my-site\nversion: 2.1.0\ndomain: http://site.example.com\nstatic: ./dist\nspa: true\n",
+        )
+        .unwrap();
+        fs::write(proj.join("dist/index.html"), "<h1>Hello Static</h1>").unwrap();
+        fs::write(proj.join("dist/assets/app.css"), "body{}").unwrap();
+
+        let args = vec![
+            "aether-bundler".to_string(),
+            proj.to_string_lossy().to_string(),
+            "--name".to_string(),
+            "my-site".to_string(),
+            "--id".to_string(),
+            "site-static-1".to_string(),
+            "--instances-path".to_string(),
+            instances_root.to_string_lossy().to_string(),
+        ];
+        let mut tmp_clean = None;
+        run_bundler_with_options(&args, &mut tmp_clean, &BundlerRuntimeOptions::default())
+            .expect("pure static bundle should succeed without podman/docker");
+
+        assert!(
+            !proj.join("Dockerfile").exists(),
+            "pure static bundle must not generate a Dockerfile"
+        );
+        let inst_dir = instances_root.join("site-static-1");
+        let link = inst_dir.join("static");
+        let target = fs::read_link(&link).unwrap();
+        let target_str = target.to_string_lossy();
+        assert!(
+            target_str.starts_with("static-releases/2.1.0-"),
+            "Expected immutable release symlink, got {:?}",
+            target
+        );
+        assert_eq!(
+            fs::read_to_string(link.join("index.html")).unwrap(),
+            "<h1>Hello Static</h1>"
+        );
+        assert_eq!(
+            fs::read_to_string(link.join("assets/app.css")).unwrap(),
+            "body{}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_version_from_source_spec_parsing() {
+        assert_eq!(
+            version_from_source_spec("@scope/pkg@1.2.3").as_deref(),
+            Some("1.2.3")
+        );
+        assert_eq!(
+            version_from_source_spec("my-app@v2.0.0").as_deref(),
+            Some("2.0.0")
+        );
+        assert_eq!(version_from_source_spec("my-app@latest"), None);
+        assert_eq!(version_from_source_spec("./local"), None);
     }
 
     #[test]
@@ -2362,5 +2867,141 @@ container:
         assert!(sftp_err2.contains("\"http\""));
 
         let _ = fs::remove_dir_all(&test_root);
+    }
+
+    #[test]
+    fn test_merge_sandbox_entry_preserves_existing_fields() {
+        let mut entry = webergency_stack_core::json!({
+            "name": "svc",
+            "sandbox": {
+                "id": 7,
+                "image": "ghcr.io/org/app:1.0",
+                "mounts": ["/host:/container:ro"],
+                "workdir": "/app",
+                "replicaSandboxes": [7, 8],
+                "command": ["old-cmd"],
+                "ports": {"3000": "old.example.com"}
+            }
+        });
+        let updates = webergency_stack_core::json!({
+            "id": 7,
+            "command": ["new-cmd"],
+            "allowedDomains": ["api.example.com"],
+            "allowedIPs": [],
+            "ports": {"3000": "new.example.com"},
+            "vpn": null,
+            "staticConfig": null,
+            "isolation": "gvisor"
+        });
+
+        merge_sandbox_entry(&mut entry, updates);
+
+        let sb = entry.get("sandbox").unwrap();
+        assert_eq!(sb.get("id").and_then(|v| v.as_u64()), Some(7));
+        assert_eq!(
+            sb.get("image").and_then(|v| v.as_str()),
+            Some("ghcr.io/org/app:1.0")
+        );
+        assert_eq!(
+            sb.get("workdir").and_then(|v| v.as_str()),
+            Some("/app")
+        );
+        assert_eq!(
+            sb.get("mounts")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(1)
+        );
+        assert_eq!(
+            sb.get("replicaSandboxes")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_u64()).collect::<Vec<_>>()),
+            Some(vec![7, 8])
+        );
+        assert_eq!(
+            sb.get("command")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str()),
+            Some("new-cmd")
+        );
+        assert_eq!(
+            sb.get("ports")
+                .and_then(|v| v.get("3000"))
+                .and_then(|v| v.as_str()),
+            Some("new.example.com")
+        );
+        assert_eq!(
+            sb.get("isolation").and_then(|v| v.as_str()),
+            Some("gvisor")
+        );
+    }
+
+    #[test]
+    fn test_write_file_atomic_and_static_builder_hardening() {
+        let dir = std::env::temp_dir().join(format!(
+            "aether_bundler_atomic_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let reg_path = dir.join("instances.json");
+        write_file_atomic(&reg_path, br#"{"ok":true}"#).unwrap();
+        assert_eq!(fs::read_to_string(&reg_path).unwrap(), r#"{"ok":true}"#);
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        // Passing a directory as target must return Err (no silent discard)
+        let dir_target = dir.join("is_a_dir");
+        fs::create_dir_all(&dir_target).unwrap();
+        assert!(write_file_atomic(&dir_target, b"x").is_err());
+
+        // npmrc generation includes scoped registry & auth token
+        let mut npm_cfg = aether_common::system::NpmConfig::default();
+        npm_cfg.registry = Some("https://registry.npmjs.org/".to_string());
+        npm_cfg.token = Some("default-tok".to_string());
+        npm_cfg
+            .scoped_registries
+            .insert("@corp".to_string(), "https://npm.corp.internal/".to_string());
+        npm_cfg
+            .scoped_tokens
+            .insert("@corp".to_string(), "corp-tok".to_string());
+        let npmrc = build_npmrc_content(&npm_cfg, None).unwrap();
+        assert!(npmrc.contains("registry=https://registry.npmjs.org/"));
+        assert!(npmrc.contains("//registry.npmjs.org/:_authToken=default-tok"));
+        assert!(npmrc.contains("@corp:registry=https://npm.corp.internal/"));
+        assert!(npmrc.contains("//npm.corp.internal/:_authToken=corp-tok"));
+
+        // Static builder args include CPU, memory, PID caps, container name, and read-only npmrc mount
+        let npmrc_path = dir.join(".npmrc");
+        let args = build_static_builder_args(
+            "aether-static-builder-1-0",
+            &dir,
+            "node:alpine",
+            "npm install && npm run build",
+            Some(&npmrc_path),
+        );
+        for required in [
+            "--name",
+            "aether-static-builder-1-0",
+            "--cpus=2",
+            "-m",
+            "2g",
+            "--pids-limit=512",
+            "NPM_CONFIG_USERCONFIG=/tmp/.aether-npmrc",
+        ] {
+            assert!(args.iter().any(|a| a == required), "Missing arg: {}", required);
+        }
+        assert!(
+            args.iter()
+                .any(|a| a == &format!("{}:/tmp/.aether-npmrc:ro", npmrc_path.display()))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

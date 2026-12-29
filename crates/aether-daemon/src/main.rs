@@ -1,7 +1,7 @@
 #![allow(unused_parens)]
 
-use crate::web::routing::{get, post};
-use crate::web::{Any, CorsLayer, Router, ServeDir, middleware};
+use crate::web::routing::{delete, get, post};
+use crate::web::{Any, CorsLayer, Router, middleware};
 use aether_common::system::System;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -36,18 +36,37 @@ use crate::routes::network::{
     handle_update_allowlist,
 };
 use crate::routes::system::{
-    handle_audit_logs, handle_configure_runtime, handle_daemon_logs_stream, handle_dashboard_index,
-    handle_delete_organization, handle_delete_registry, handle_events_sse,
-    handle_get_daemon_config_raw, handle_install_container_tool, handle_metrics, handle_npm_view,
-    handle_post_daemon_config_raw, handle_save_config, handle_save_organization,
-    handle_save_registry, handle_service_restart, handle_service_start, handle_service_stop,
-    handle_state, handle_system_prune,
+    handle_audit_logs, handle_configure_runtime, handle_daemon_logs_stream,
+    handle_delete_organization, handle_delete_registry, handle_doctor, handle_events_sse,
+    handle_gc, handle_get_daemon_config_raw, handle_ingress_ca, handle_ingress_route_delete,
+    handle_ingress_route_upsert, handle_ingress_status, handle_install_container_tool,
+    handle_metrics, handle_npm_view, handle_post_daemon_config_raw, handle_runtime_install,
+    handle_runtime_status, handle_save_config, handle_save_organization, handle_save_registry,
+    handle_service_restart, handle_service_start, handle_service_stop, handle_state,
+    handle_system_prune,
 };
+use crate::routes::jobs::{
+    handle_job_cancel, handle_job_delete, handle_job_get, handle_job_list, handle_job_logs,
+    handle_job_submit, spawn_job_worker_loop,
+};
+use crate::routes::schedules::{
+    handle_schedule_create, handle_schedule_delete, handle_schedule_get, handle_schedule_list,
+    handle_schedule_pause, handle_schedule_resume, handle_schedule_trigger,
+    spawn_schedule_ticker_loop,
+};
+use crate::routes::tasks::{
+    handle_task_create, handle_task_destroy, handle_task_download_archive,
+    handle_task_download_file, handle_task_exec, handle_task_fork, handle_task_get,
+    handle_task_list, handle_task_preview_create, handle_task_preview_delete,
+    handle_task_read_files, handle_task_run, handle_task_templates, handle_task_upload_archive,
+    handle_task_upload_file, handle_task_write_files, preview_dispatch_middleware,
+};
+use crate::routes::usage::{handle_usage_receipts, handle_usage_summary};
 use crate::routes::users::{
     handle_create_api_key, handle_create_user, handle_list_api_keys, handle_list_users,
     handle_remove_user, handle_revoke_api_key, handle_set_role, handle_sign_in, handle_sign_out,
 };
-use crate::state::{DaemonState, SignInRateLimiter};
+use crate::state::{DaemonState, SignInRateLimiter, read_state};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|a| a == "-v" || a == "--version" || a == "version") {
@@ -156,7 +175,7 @@ pub fn load_daemon_tls_acceptor(
     let cert_chain_der: Vec<Vec<u8>> = certs.into_iter().map(|c| c.raw_der).collect();
     let keypair = parse_pkcs8_p384_pem(&key_pem).map_err(|e| {
         format!(
-            "Failed to parse PKCS#8 P-384 private key {:?}: {}",
+            "Failed to parse PKCS#8 P-384 private key {:?}: {} (Note: direct daemon TLS in core currently supports PKCS#8 P-384 keys only, not RSA/P-256; terminate TLS with Certbot/Nginx in front of aether-daemon on loopback.)",
             key_path, e
         )
     })?;
@@ -328,6 +347,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 .as_secs(),
         ),
         updating_instances: Arc::new(Mutex::new(HashSet::new())),
+        registry_lock: Arc::new(Mutex::new(())),
         client_wants_services: std::sync::atomic::AtomicBool::new(false),
         client_wants_processes: std::sync::atomic::AtomicBool::new(false),
         last_crash_restart: HashMap::new(),
@@ -338,6 +358,13 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         sign_in_limiter: Arc::new(SignInRateLimiter::new()),
         argon2_semaphore: Arc::new(webergency_stack_core::rt::sync::Semaphore::new(4)),
         cancel_token: cancel_token.clone(),
+        task_sessions: Arc::new(Mutex::new(HashMap::new())),
+        task_quota: Arc::new(system::TaskQuotaTracker::new()),
+        job_store: Arc::new(system::JobStore::open(system::JobStore::default_path())),
+        schedule_store: Arc::new(system::ScheduleStore::open(system::ScheduleStore::default_path())),
+        metering: Arc::new(system::MeteringStore::open(system::MeteringStore::default_path())),
+        task_previews: Arc::new(system::TaskPreviewStore::new()),
+        job_log_channels: Arc::new(Mutex::new(HashMap::new())),
     }));
 
     match system::crypto::ensure_encryption_initialized() {
@@ -370,8 +397,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         has_docker,
         cancel_token.clone(),
     );
+    let job_worker_handle = spawn_job_worker_loop(state.clone());
+    let schedule_ticker_handle = spawn_schedule_ticker_loop(state.clone());
 
-    let app = build_app(state);
+    let app = build_app(state.clone());
 
     let daemon_config = system::load_daemon_config();
     let tls_acceptor = load_daemon_tls_acceptor(&daemon_config)?;
@@ -397,9 +426,32 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = event_monitor_handle.await;
     let _ = kmsg_monitor_handle.await;
     let _ = bg_monitor_handle.await;
+    let _ = job_worker_handle.await;
+    let _ = schedule_ticker_handle.await;
+
+    // Tear down any remaining ephemeral agentic task sessions on graceful shutdown
+    let leftover_tasks: Vec<Arc<system::TaskSessionHandle>> = {
+        let sessions_arc = {
+            let s = read_state(&state);
+            s.task_sessions.clone()
+        };
+        let mut guard = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
+        guard.drain().map(|(_, h)| h).collect()
+    };
+    for h in leftover_tasks {
+        let _ = webergency_stack_core::rt::task::spawn_blocking(move || h.teardown()).await;
+    }
 
     serve_result?;
     Ok(())
+}
+
+pub async fn handle_daemon_root() -> crate::web::Json<webergency_stack_core::codec::ConfigValue> {
+    crate::web::Json(webergency_stack_core::json!({
+        "name": "aether-daemon",
+        "version": env!("CARGO_PKG_VERSION"),
+        "status": "ok"
+    }))
 }
 
 pub fn build_app(state: Arc<RwLock<DaemonState>>) -> Router {
@@ -418,7 +470,6 @@ pub fn build_app(state: Arc<RwLock<DaemonState>>) -> Router {
         .filter(|d| !d.is_empty())
     {
         allowed_origins.push(crate::web::HeaderValue::from(format!("https://{}", domain)));
-        allowed_origins.push(crate::web::HeaderValue::from(format!("http://{}", domain)));
     }
 
     let cors = CorsLayer::new()
@@ -435,6 +486,17 @@ pub fn build_app(state: Arc<RwLock<DaemonState>>) -> Router {
             post(handle_install_container_tool),
         )
         .route("/api/configure-runtime", post(handle_configure_runtime))
+        .route("/api/runtime/status", get(handle_runtime_status))
+        .route("/api/runtime/install", post(handle_runtime_install))
+        .route("/api/doctor", get(handle_doctor))
+        .route("/api/gc", post(handle_gc))
+        .route("/api/ingress/status", get(handle_ingress_status))
+        .route("/api/ingress/routes", post(handle_ingress_route_upsert))
+        .route(
+            "/api/ingress/routes/:host",
+            delete(handle_ingress_route_delete),
+        )
+        .route("/api/ingress/ca", get(handle_ingress_ca))
         .route("/api/config", post(handle_save_config))
         .route(
             "/api/config/daemon/raw",
@@ -522,6 +584,57 @@ pub fn build_app(state: Arc<RwLock<DaemonState>>) -> Router {
             get(handle_list_api_keys).post(handle_create_api_key),
         )
         .route("/api/apikeys/revoke", post(handle_revoke_api_key))
+        .route("/api/tasks/run", post(handle_task_run))
+        .route("/api/tasks/templates", get(handle_task_templates))
+        .route(
+            "/api/tasks",
+            get(handle_task_list).post(handle_task_create),
+        )
+        .route(
+            "/api/tasks/:id",
+            get(handle_task_get).delete(handle_task_destroy),
+        )
+        .route("/api/tasks/:id/exec", post(handle_task_exec))
+        .route(
+            "/api/tasks/:id/files",
+            get(handle_task_read_files).post(handle_task_write_files),
+        )
+        .route(
+            "/api/tasks/:id/file",
+            get(handle_task_download_file).put(handle_task_upload_file),
+        )
+        .route(
+            "/api/tasks/:id/archive",
+            get(handle_task_download_archive).put(handle_task_upload_archive),
+        )
+        .route("/api/tasks/:id/fork", post(handle_task_fork))
+        .route(
+            "/api/tasks/:id/preview",
+            post(handle_task_preview_create).delete(handle_task_preview_delete),
+        )
+        .route(
+            "/api/jobs",
+            get(handle_job_list).post(handle_job_submit),
+        )
+        .route(
+            "/api/jobs/:id",
+            get(handle_job_get).delete(handle_job_delete),
+        )
+        .route("/api/jobs/:id/logs", get(handle_job_logs))
+        .route("/api/jobs/:id/cancel", post(handle_job_cancel))
+        .route(
+            "/api/schedules",
+            get(handle_schedule_list).post(handle_schedule_create),
+        )
+        .route(
+            "/api/schedules/:id",
+            get(handle_schedule_get).delete(handle_schedule_delete),
+        )
+        .route("/api/schedules/:id/pause", post(handle_schedule_pause))
+        .route("/api/schedules/:id/resume", post(handle_schedule_resume))
+        .route("/api/schedules/:id/trigger", post(handle_schedule_trigger))
+        .route("/api/usage", get(handle_usage_summary))
+        .route("/api/receipts", get(handle_usage_receipts))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -530,15 +643,11 @@ pub fn build_app(state: Arc<RwLock<DaemonState>>) -> Router {
     Router::new()
         .merge(protected_routes)
         .route("/api/session/sign-in", post(handle_sign_in))
-        .route("/", get(handle_dashboard_index))
-        .nest_service(
-            "/assets",
-            ServeDir::new(
-                std::env::var("AETHER_DASHBOARD_DIST")
-                    .unwrap_or_else(|_| "aether-dashboard/dist".to_string())
-                    + "/assets",
-            ),
-        )
+        .route("/", get(handle_daemon_root))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            preview_dispatch_middleware,
+        ))
         .layer(cors)
         .with_state(state)
 }
@@ -667,16 +776,24 @@ mod tests {
             cached_snapshot: Arc::new(snapshot),
             last_client_active: std::sync::atomic::AtomicU64::new(0),
             updating_instances: Arc::new(Mutex::new(HashSet::new())),
+            registry_lock: Arc::new(Mutex::new(())),
             client_wants_services: std::sync::atomic::AtomicBool::new(false),
             client_wants_processes: std::sync::atomic::AtomicBool::new(false),
             last_crash_restart: HashMap::new(),
             restarting_instances: HashSet::new(),
             event_tx,
-            identity: Arc::new(system::IdentityStore::open(dir)),
+            identity: Arc::new(system::IdentityStore::open(&dir)),
             machine_token: token.map(|t| t.to_string()),
             sign_in_limiter: Arc::new(SignInRateLimiter::new()),
             argon2_semaphore: Arc::new(webergency_stack_core::rt::sync::Semaphore::new(4)),
             cancel_token: crate::web::CancellationToken::new(),
+            task_sessions: Arc::new(Mutex::new(HashMap::new())),
+            task_quota: Arc::new(system::TaskQuotaTracker::new()),
+            job_store: Arc::new(system::JobStore::open(dir.join("jobs.json"))),
+            schedule_store: Arc::new(system::ScheduleStore::open(dir.join("schedules.json"))),
+            metering: Arc::new(system::MeteringStore::open(dir.join("usage_receipts.jsonl"))),
+            task_previews: Arc::new(system::TaskPreviewStore::new()),
+            job_log_channels: Arc::new(Mutex::new(HashMap::new())),
         }))
     }
 
@@ -725,6 +842,622 @@ mod tests {
     }
 
     #[test]
+    fn task_routes_enforce_rbac_and_tenant_isolation() {
+        webergency_stack_core::rt::block_on(async {
+            let state = access_state(None);
+            {
+                let id_store = state.read().unwrap().identity.clone();
+                id_store
+                    .create_user("reader", "correct-horse", system::Role::Readonly)
+                    .unwrap();
+                id_store
+                    .create_user_scoped(
+                        "tenant-a-op",
+                        "correct-horse",
+                        system::Role::Edit,
+                        "tenant-a",
+                        Vec::new(),
+                    )
+                    .unwrap();
+                id_store
+                    .create_user_scoped(
+                        "tenant-b-op",
+                        "correct-horse",
+                        system::Role::Edit,
+                        "tenant-b",
+                        Vec::new(),
+                    )
+                    .unwrap();
+            }
+
+            // Seed a synthetic task session owned by tenant-a (no real container)
+            let tmp_ws = std::env::temp_dir()
+                .join(format!("aether-daemon-task-rbac-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp_ws);
+            std::fs::create_dir_all(&tmp_ws).unwrap();
+            let now = system::unix_now();
+            let handle = Arc::new(system::TaskSessionHandle {
+                id: "task_tenanta".to_string(),
+                tenant_id: "tenant-a".to_string(),
+                image: "alpine:latest".to_string(),
+                container_name: "aether-task-task_tenanta".to_string(),
+                template: None,
+                capabilities: Vec::new(),
+                isolation: "oci".to_string(),
+                network_mode: "none".to_string(),
+                allowed_domains: Vec::new(),
+                allowed_ips: Vec::new(),
+                workdir: "/workspace".to_string(),
+                workspace_dir: tmp_ws.clone(),
+                created_at_secs: now,
+                last_activity_secs: std::sync::atomic::AtomicU64::new(now),
+                ttl_seconds: 600,
+                idle_timeout_seconds: 300,
+                exec_count: std::sync::atomic::AtomicU64::new(0),
+                cpu_limit: 1.0,
+                memory_mb_limit: 512,
+                user: None,
+                expose_ports: Vec::new(),
+                sensitive_values: Vec::new(),
+                resources: Mutex::new(None),
+            });
+            state
+                .read()
+                .unwrap()
+                .task_sessions
+                .lock()
+                .unwrap()
+                .insert("task_tenanta".to_string(), handle);
+
+            // Sign in reader
+            let r_res = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/session/sign-in",
+                None,
+                true,
+                None,
+                Some(r#"{"name":"reader","password":"correct-horse"}"#),
+            )
+            .await;
+            let r_cookie = cookie_of(&r_res);
+
+            // Readonly can list tasks and templates, cannot run/create/exec/destroy
+            let list_r = call(
+                build_app(state.clone()),
+                "GET",
+                "/api/tasks",
+                Some(&r_cookie),
+                false,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(list_r.status(), crate::web::StatusCode::OK);
+            let tmpl_r = call(
+                build_app(state.clone()),
+                "GET",
+                "/api/tasks/templates",
+                Some(&r_cookie),
+                false,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(tmpl_r.status(), crate::web::StatusCode::OK);
+            let tmpl_bytes = crate::web::body::to_bytes(tmpl_r.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let tmpl_text = String::from_utf8(tmpl_bytes.to_vec()).unwrap();
+            for expected in ["\"minimal\"", "\"python\"", "\"node\"", "\"browser\""] {
+                assert!(tmpl_text.contains(expected), "missing template {}", expected);
+            }
+            let run_r = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/tasks/run",
+                Some(&r_cookie),
+                true,
+                None,
+                Some(r#"{"image":"alpine","command":["echo","hi"]}"#),
+            )
+            .await;
+            assert_eq!(run_r.status(), crate::web::StatusCode::FORBIDDEN);
+            let del_r = call(
+                build_app(state.clone()),
+                "DELETE",
+                "/api/tasks/task_tenanta",
+                Some(&r_cookie),
+                true,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(del_r.status(), crate::web::StatusCode::FORBIDDEN);
+
+            // Sign in tenant-b operator -> must be blocked from tenant-a task
+            let b_res = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/session/sign-in",
+                None,
+                true,
+                None,
+                Some(r#"{"name":"tenant-b-op","password":"correct-horse"}"#),
+            )
+            .await;
+            let b_cookie = cookie_of(&b_res);
+            let get_b = call(
+                build_app(state.clone()),
+                "GET",
+                "/api/tasks/task_tenanta",
+                Some(&b_cookie),
+                false,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(get_b.status(), crate::web::StatusCode::FORBIDDEN);
+            let exec_b = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/tasks/task_tenanta/exec",
+                Some(&b_cookie),
+                true,
+                None,
+                Some(r#"{"command":["echo","x"]}"#),
+            )
+            .await;
+            assert_eq!(exec_b.status(), crate::web::StatusCode::FORBIDDEN);
+            let del_b = call(
+                build_app(state.clone()),
+                "DELETE",
+                "/api/tasks/task_tenanta",
+                Some(&b_cookie),
+                true,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(del_b.status(), crate::web::StatusCode::FORBIDDEN);
+
+            // Sign in tenant-a operator -> can get and delete its own task
+            let a_res = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/session/sign-in",
+                None,
+                true,
+                None,
+                Some(r#"{"name":"tenant-a-op","password":"correct-horse"}"#),
+            )
+            .await;
+            let a_cookie = cookie_of(&a_res);
+            let get_a = call(
+                build_app(state.clone()),
+                "GET",
+                "/api/tasks/task_tenanta",
+                Some(&a_cookie),
+                false,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(get_a.status(), crate::web::StatusCode::OK);
+
+            // Binary file upload/download + archive upload/download round-trip & RBAC
+            let put_file_ro = call(
+                build_app(state.clone()),
+                "PUT",
+                "/api/tasks/task_tenanta/file?path=sub%2Fbin.dat",
+                Some(&r_cookie),
+                true,
+                None,
+                Some("data"),
+            )
+            .await;
+            assert_eq!(put_file_ro.status(), crate::web::StatusCode::FORBIDDEN);
+
+            let put_file_b = call(
+                build_app(state.clone()),
+                "PUT",
+                "/api/tasks/task_tenanta/file?path=sub%2Fbin.dat",
+                Some(&b_cookie),
+                true,
+                None,
+                Some("evil"),
+            )
+            .await;
+            assert_eq!(put_file_b.status(), crate::web::StatusCode::FORBIDDEN);
+
+            let put_file_a = call(
+                build_app(state.clone()),
+                "PUT",
+                "/api/tasks/task_tenanta/file?path=sub%2Fbin.dat",
+                Some(&a_cookie),
+                true,
+                None,
+                Some("hello-binary"),
+            )
+            .await;
+            assert_eq!(put_file_a.status(), crate::web::StatusCode::OK);
+
+            let get_file_a = call(
+                build_app(state.clone()),
+                "GET",
+                "/api/tasks/task_tenanta/file?path=sub%2Fbin.dat",
+                Some(&a_cookie),
+                false,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(get_file_a.status(), crate::web::StatusCode::OK);
+            let fbytes = crate::web::body::to_bytes(get_file_a.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            assert_eq!(&fbytes[..], b"hello-binary");
+
+            let get_arch_a = call(
+                build_app(state.clone()),
+                "GET",
+                "/api/tasks/task_tenanta/archive",
+                Some(&a_cookie),
+                false,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(get_arch_a.status(), crate::web::StatusCode::OK);
+            let arch_bytes = crate::web::body::to_bytes(get_arch_a.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            assert!(arch_bytes.len() > 2 && arch_bytes[0] == 0x1f && arch_bytes[1] == 0x8b);
+
+            let del_a = call(
+                build_app(state.clone()),
+                "DELETE",
+                "/api/tasks/task_tenanta",
+                Some(&a_cookie),
+                true,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(del_a.status(), crate::web::StatusCode::OK);
+            assert!(state.read().unwrap().task_sessions.lock().unwrap().is_empty());
+
+            let _ = std::fs::remove_dir_all(&tmp_ws);
+        });
+    }
+
+    #[test]
+    fn enterprise_routes_enforce_policy_rbac_jobs_schedules_usage_and_preview() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        webergency_stack_core::rt::block_on(async {
+            let state = access_state(Some("root-tok"));
+            {
+                let id_store = state.read().unwrap().identity.clone();
+                id_store
+                    .create_user_scoped(
+                        "acme-op",
+                        "correct-horse",
+                        system::Role::Edit,
+                        "acme",
+                        Vec::new(),
+                    )
+                    .unwrap();
+                id_store
+                    .create_user_scoped(
+                        "globex-op",
+                        "correct-horse",
+                        system::Role::Edit,
+                        "globex",
+                        Vec::new(),
+                    )
+                    .unwrap();
+            }
+
+            let acme_res = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/session/sign-in",
+                None,
+                true,
+                None,
+                Some(r#"{"name":"acme-op","password":"correct-horse"}"#),
+            )
+            .await;
+            let acme_cookie = cookie_of(&acme_res);
+            let globex_res = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/session/sign-in",
+                None,
+                true,
+                None,
+                Some(r#"{"name":"globex-op","password":"correct-horse"}"#),
+            )
+            .await;
+            let globex_cookie = cookie_of(&globex_res);
+
+            // 1. Non-root tenant cannot mount host /etc
+            let bad_mount = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/tasks/run",
+                Some(&acme_cookie),
+                true,
+                None,
+                Some(r#"{"template":"minimal","command":["ls"],"mounts":["/etc:/host-etc:ro"]}"#),
+            )
+            .await;
+            assert_eq!(bad_mount.status(), crate::web::StatusCode::FORBIDDEN);
+
+            // 2. Non-root tenant cannot exceed memory ceiling
+            let bad_mem = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/jobs",
+                Some(&acme_cookie),
+                true,
+                None,
+                Some(r#"{"template":"minimal","command":["echo","hi"],"limits":{"memory":"64g"}}"#),
+            )
+            .await;
+            assert_eq!(bad_mem.status(), crate::web::StatusCode::BAD_REQUEST);
+
+            // 3. Submit job with SSRF webhook URL rejected
+            let ssrf_wh = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/jobs",
+                Some(&acme_cookie),
+                true,
+                None,
+                Some(r#"{"template":"minimal","command":["echo","hi"],"webhookUrl":"http://169.254.169.254/latest/meta-data"}"#),
+            )
+            .await;
+            assert_eq!(ssrf_wh.status(), crate::web::StatusCode::BAD_REQUEST);
+
+            // 4. Submit valid async job + idempotency + tenant isolation
+            let j_sub = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/jobs",
+                Some(&acme_cookie),
+                true,
+                None,
+                Some(r#"{"template":"minimal","command":["echo","hi"],"idempotencyKey":"k-1","maxRetries":2}"#),
+            )
+            .await;
+            assert_eq!(j_sub.status(), crate::web::StatusCode::ACCEPTED);
+            let j_val: webergency_stack_core::codec::ConfigValue =
+                webergency_stack_core::codec::json::from_slice(&j_sub.into_body().into_bytes().await.unwrap()).unwrap();
+            let job_id = j_val["job"]["id"].as_str().unwrap().to_string();
+
+            // Duplicate idempotency key returns 200 OK with same ID
+            let j_dup = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/jobs",
+                Some(&acme_cookie),
+                true,
+                None,
+                Some(r#"{"template":"minimal","command":["echo","hi"],"idempotencyKey":"k-1"}"#),
+            )
+            .await;
+            assert_eq!(j_dup.status(), crate::web::StatusCode::OK);
+
+            // Cross-tenant GET/CANCEL denied
+            let j_cross = call(
+                build_app(state.clone()),
+                "GET",
+                &format!("/api/jobs/{}", job_id),
+                Some(&globex_cookie),
+                true,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(j_cross.status(), crate::web::StatusCode::FORBIDDEN);
+
+            // Cancel + delete own job
+            let j_cancel = call(
+                build_app(state.clone()),
+                "POST",
+                &format!("/api/jobs/{}/cancel", job_id),
+                Some(&acme_cookie),
+                true,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(j_cancel.status(), crate::web::StatusCode::OK);
+
+            // 5. Cron schedule create/list/pause/resume/trigger/delete
+            let s_create = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/schedules",
+                Some(&acme_cookie),
+                true,
+                None,
+                Some(r#"{"name":"hourly-check","cron":"@hourly","template":"minimal","command":["echo","tick"]}"#),
+            )
+            .await;
+            assert_eq!(s_create.status(), crate::web::StatusCode::CREATED);
+            let s_val: webergency_stack_core::codec::ConfigValue =
+                webergency_stack_core::codec::json::from_slice(&s_create.into_body().into_bytes().await.unwrap()).unwrap();
+            let sched_id = s_val["schedule"]["id"].as_str().unwrap().to_string();
+
+            let s_pause = call(
+                build_app(state.clone()),
+                "POST",
+                &format!("/api/schedules/{}/pause", sched_id),
+                Some(&acme_cookie),
+                true,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(s_pause.status(), crate::web::StatusCode::OK);
+
+            let s_cross = call(
+                build_app(state.clone()),
+                "DELETE",
+                &format!("/api/schedules/{}", sched_id),
+                Some(&globex_cookie),
+                true,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(s_cross.status(), crate::web::StatusCode::FORBIDDEN);
+
+            // 6. Usage & receipts tenant isolation
+            let u_cross = call(
+                build_app(state.clone()),
+                "GET",
+                "/api/usage?tenant=acme",
+                Some(&globex_cookie),
+                false,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(u_cross.status(), crate::web::StatusCode::FORBIDDEN);
+
+            let u_own = call(
+                build_app(state.clone()),
+                "GET",
+                "/api/usage",
+                Some(&acme_cookie),
+                false,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(u_own.status(), crate::web::StatusCode::OK);
+
+            // 7. Ephemeral preview URL reverse proxy + security headers + revoke/404
+            let mock = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mock_port = mock.local_addr().unwrap().port();
+            let mock_thread = std::thread::spawn(move || {
+                if let Ok((mut s, _)) = mock.accept() {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf);
+                    let body = "hello-from-sandbox-preview";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            });
+
+            let now = system::unix_now();
+            let ws_tmp = std::env::temp_dir().join(format!("aether-pv-test-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&ws_tmp);
+            let pv_handle = Arc::new(system::TaskSessionHandle {
+                id: "task_pv".to_string(),
+                tenant_id: "acme".to_string(),
+                image: "node:22-alpine".to_string(),
+                container_name: "aether-task-task_pv".to_string(),
+                template: Some("node".to_string()),
+                capabilities: Vec::new(),
+                isolation: "oci".to_string(),
+                network_mode: "none".to_string(),
+                allowed_domains: Vec::new(),
+                allowed_ips: Vec::new(),
+                workdir: "/workspace".to_string(),
+                workspace_dir: ws_tmp.clone(),
+                created_at_secs: now,
+                last_activity_secs: std::sync::atomic::AtomicU64::new(now),
+                ttl_seconds: 600,
+                idle_timeout_seconds: 300,
+                exec_count: std::sync::atomic::AtomicU64::new(0),
+                cpu_limit: 1.0,
+                memory_mb_limit: 512,
+                user: None,
+                expose_ports: vec![3000],
+                sensitive_values: Vec::new(),
+                resources: Mutex::new(None),
+            });
+            state
+                .read()
+                .unwrap()
+                .task_sessions
+                .lock()
+                .unwrap()
+                .insert("task_pv".to_string(), pv_handle);
+
+            let pv_create = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/tasks/task_pv/preview",
+                None,
+                false,
+                Some("root-tok"),
+                Some(&format!(r#"{{"port":3000,"ttlSeconds":300,"upstreamOverride":"127.0.0.1:{}"}}"#, mock_port)),
+            )
+            .await;
+            assert_eq!(pv_create.status(), crate::web::StatusCode::CREATED);
+            let pv_val: webergency_stack_core::codec::ConfigValue =
+                webergency_stack_core::codec::json::from_slice(&pv_create.into_body().into_bytes().await.unwrap()).unwrap();
+            let pv_url = pv_val["preview"]["url"].as_str().unwrap().to_string();
+
+            // Public unauthenticated preview fetch succeeds with security headers
+            let pv_fetch = call(
+                build_app(state.clone()),
+                "GET",
+                &format!("{}index.html", pv_url),
+                None,
+                false,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(pv_fetch.status(), crate::web::StatusCode::OK);
+            assert!(pv_fetch.headers().get("x-robots-tag").is_some());
+            assert_eq!(
+                String::from_utf8_lossy(&pv_fetch.into_body().into_bytes().await.unwrap()),
+                "hello-from-sandbox-preview"
+            );
+
+            // Revoke -> 404
+            let pv_del = call(
+                build_app(state.clone()),
+                "DELETE",
+                "/api/tasks/task_pv/preview",
+                Some(&acme_cookie),
+                true,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(pv_del.status(), crate::web::StatusCode::OK);
+            let pv_gone = call(
+                build_app(state.clone()),
+                "GET",
+                &pv_url,
+                None,
+                false,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(pv_gone.status(), crate::web::StatusCode::NOT_FOUND);
+
+            let _ = mock_thread.join();
+            let _ = std::fs::remove_dir_all(&ws_tmp);
+        });
+    }
+
+    #[test]
     fn no_identity_refuses_status_and_start() {
         webergency_stack_core::rt::block_on(async {
             let app = build_app(access_state(None));
@@ -734,17 +1467,16 @@ mod tests {
             let start = call(app, "POST", "/api/start", None, false, None, Some("{}")).await;
             assert_eq!(start.status(), crate::web::StatusCode::UNAUTHORIZED);
             let app = build_app(access_state(None));
-            let page = call(app, "GET", "/", None, false, None, None).await;
-            assert_eq!(page.status(), crate::web::StatusCode::OK);
-            let page_body = crate::web::body::to_bytes(page.into_body(), 1024 * 1024)
+            let root = call(app, "GET", "/", None, false, None, None).await;
+            assert_eq!(root.status(), crate::web::StatusCode::OK);
+            let root_body = crate::web::body::to_bytes(root.into_body(), 1024 * 1024)
                 .await
                 .unwrap();
-            let page_text = String::from_utf8(page_body.to_vec()).unwrap();
-            assert!(
-                page_text.to_lowercase().contains("sign in")
-                    || page_text.contains("id=\"app\"")
-                    || page_text.contains("Aether")
-            );
+            let root_json: webergency_stack_core::codec::ConfigValue =
+                webergency_stack_core::codec::json::from_slice(&root_body).unwrap();
+            assert_eq!(root_json["name"].as_str(), Some("aether-daemon"));
+            assert_eq!(root_json["version"].as_str(), Some(env!("CARGO_PKG_VERSION")));
+            assert_eq!(root_json["status"].as_str(), Some("ok"));
         });
     }
 
@@ -1964,5 +2696,965 @@ mod tests {
         cancel_token.cancel();
         srv_thread.join().unwrap();
         let _ = std::fs::remove_dir_all(&cert_dir);
+    }
+
+    #[test]
+    fn runtime_routes_enforce_auth_rbac_and_validate_isolation() {
+        webergency_stack_core::rt::block_on(async {
+            let state = access_state(Some("root-runtime-tok"));
+            {
+                let id_store = state.read().unwrap().identity.clone();
+                id_store
+                    .create_user("metrics-only", "correct-horse", system::Role::MetricsViewer)
+                    .unwrap();
+                id_store
+                    .create_user_scoped(
+                        "tenant-a-admin",
+                        "correct-horse",
+                        system::Role::TenantAdmin,
+                        "tenant-a",
+                        Vec::new(),
+                    )
+                    .unwrap();
+                id_store
+                    .create_user("super-reader", "correct-horse", system::Role::SuperReader)
+                    .unwrap();
+                id_store
+                    .create_user("super-admin", "correct-horse", system::Role::SuperAdmin)
+                    .unwrap();
+            }
+
+            // Unauthenticated -> 401
+            let res = call(build_app(state.clone()), "GET", "/api/runtime/status", None, false, None, None).await;
+            assert_eq!(res.status(), crate::web::StatusCode::UNAUTHORIZED);
+            let res = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/runtime/install",
+                None,
+                false,
+                None,
+                Some(r#"{"isolation":"gvisor"}"#),
+            )
+            .await;
+            assert_eq!(res.status(), crate::web::StatusCode::UNAUTHORIZED);
+
+            // Sign in test users
+            let sign_in = |u: &str| {
+                let state_c = state.clone();
+                let body = format!(r#"{{"username":"{}","password":"correct-horse"}}"#, u);
+                async move {
+                    let r = call(
+                        build_app(state_c),
+                        "POST",
+                        "/api/session/sign-in",
+                        None,
+                        true,
+                        None,
+                        Some(&body),
+                    )
+                    .await;
+                    assert_eq!(r.status(), crate::web::StatusCode::OK);
+                    cookie_of(&r)
+                }
+            };
+            let metrics_cookie = sign_in("metrics-only").await;
+            let tenant_admin_cookie = sign_in("tenant-a-admin").await;
+            let super_reader_cookie = sign_in("super-reader").await;
+            let super_admin_cookie = sign_in("super-admin").await;
+
+            // Missing StateRead -> 403
+            let res = call(
+                build_app(state.clone()),
+                "GET",
+                "/api/runtime/status",
+                Some(&metrics_cookie),
+                true,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(res.status(), crate::web::StatusCode::FORBIDDEN);
+
+            // Tenant-scoped TenantAdmin (non-global) -> 403 on both
+            let res = call(
+                build_app(state.clone()),
+                "GET",
+                "/api/runtime/status",
+                Some(&tenant_admin_cookie),
+                true,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(res.status(), crate::web::StatusCode::FORBIDDEN);
+            let res = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/runtime/install",
+                Some(&tenant_admin_cookie),
+                true,
+                None,
+                Some(r#"{"isolation":"gvisor"}"#),
+            )
+            .await;
+            assert_eq!(res.status(), crate::web::StatusCode::FORBIDDEN);
+
+            // Global SuperReader -> 200 on status, 403 on install
+            let res = call(
+                build_app(state.clone()),
+                "GET",
+                "/api/runtime/status",
+                Some(&super_reader_cookie),
+                true,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(res.status(), crate::web::StatusCode::OK);
+            let res = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/runtime/install",
+                Some(&super_reader_cookie),
+                true,
+                None,
+                Some(r#"{"isolation":"gvisor"}"#),
+            )
+            .await;
+            assert_eq!(res.status(), crate::web::StatusCode::FORBIDDEN);
+
+            // Root bearer -> 200 on status with camelCase keys & 3 runtimes (oci, gvisor, krun)
+            let res = call(
+                build_app(state.clone()),
+                "GET",
+                "/api/runtime/status",
+                None,
+                false,
+                Some("root-runtime-tok"),
+                None,
+            )
+            .await;
+            assert_eq!(res.status(), crate::web::StatusCode::OK);
+            let body_bytes = res.into_body().into_bytes().await.unwrap();
+            let body: webergency_stack_core::codec::ConfigValue =
+                webergency_stack_core::codec::json::from_slice(&body_bytes).unwrap();
+            assert!(body.get("autoInstallIsolation").and_then(|v| v.as_bool()).is_some());
+            let runtimes = body.get("runtimes").and_then(|v| v.as_array()).unwrap();
+            let names: Vec<&str> = runtimes
+                .iter()
+                .filter_map(|r| r.get("isolation").and_then(|v| v.as_str()))
+                .collect();
+            assert_eq!(names, vec!["oci", "gvisor", "krun"]);
+
+            // Invalid isolations rejected with 400 for global admin / root
+            for (bad, label) in [
+                (r#"{"isolation":"oci"}"#, "oci"),
+                (r#"{"isolation":"kata"}"#, "kata"),
+                (r#"{"isolation":"unknown"}"#, "unknown"),
+            ] {
+                let r = call(
+                    build_app(state.clone()),
+                    "POST",
+                    "/api/runtime/install",
+                    Some(&super_admin_cookie),
+                    true,
+                    None,
+                    Some(bad),
+                )
+                .await;
+                assert_eq!(
+                    r.status(),
+                    crate::web::StatusCode::BAD_REQUEST,
+                    "expected 400 for {}",
+                    label
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn conflicting_target_instance_ids_return_400() {
+        webergency_stack_core::rt::block_on(async {
+            let state = access_state(Some("root-conflict-tok"));
+            state
+                .read()
+                .unwrap()
+                .identity
+                .create_user_scoped(
+                    "acme-op",
+                    "correct-horse",
+                    system::Role::Edit,
+                    "acme",
+                    Vec::new(),
+                )
+                .unwrap();
+
+            let signed = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/session/sign-in",
+                None,
+                true,
+                None,
+                Some(r#"{"name":"acme-op","password":"correct-horse"}"#),
+            )
+            .await;
+            let cookie = cookie_of(&signed);
+
+            // Body conflict: instanceId vs id -> 400 BEFORE tenant auth
+            let res = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/start",
+                Some(&cookie),
+                true,
+                None,
+                Some(r#"{"instanceId":"acme-pod","id":"globex-pod"}"#),
+            )
+            .await;
+            assert_eq!(res.status(), crate::web::StatusCode::BAD_REQUEST);
+
+            // Body conflict with root bearer -> 400 as well
+            let res_root = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/instance/update",
+                None,
+                false,
+                Some("root-conflict-tok"),
+                Some(r#"{"instance_id":"acme-pod","id":"globex-pod","version":"1.0.0"}"#),
+            )
+            .await;
+            assert_eq!(res_root.status(), crate::web::StatusCode::BAD_REQUEST);
+        });
+    }
+
+    #[test]
+    fn kill_denies_cross_tenant_or_unowned_pid_for_scoped_caller() {
+        webergency_stack_core::rt::block_on(async {
+            let state = access_state(Some("root-kill-tok"));
+            state
+                .read()
+                .unwrap()
+                .identity
+                .create_user_scoped(
+                    "acme-op",
+                    "correct-horse",
+                    system::Role::Edit,
+                    "acme",
+                    Vec::new(),
+                )
+                .unwrap();
+
+            let signed = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/session/sign-in",
+                None,
+                true,
+                None,
+                Some(r#"{"name":"acme-op","password":"correct-horse"}"#),
+            )
+            .await;
+            let cookie = cookie_of(&signed);
+
+            // Scoped caller supplying an arbitrary PID without an owned instance -> 403
+            let res = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/kill",
+                Some(&cookie),
+                true,
+                None,
+                Some(r#"{"pid":999999}"#),
+            )
+            .await;
+            assert_eq!(res.status(), crate::web::StatusCode::FORBIDDEN);
+        });
+    }
+
+    #[test]
+    fn list_backups_filters_by_tenant_and_requires_caller() {
+        webergency_stack_core::rt::block_on(async {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "aether-backup-filter-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+
+            let state = access_state(Some("root-bk-tok"));
+            {
+                let id_store = state.read().unwrap().identity.clone();
+                id_store
+                    .create_user_scoped(
+                        "acme-reader",
+                        "correct-horse",
+                        system::Role::Readonly,
+                        "acme",
+                        Vec::new(),
+                    )
+                    .unwrap();
+            }
+
+            // Unauthenticated -> 401
+            let unauth = call(
+                build_app(state.clone()),
+                "GET",
+                "/api/backups",
+                None,
+                false,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(unauth.status(), crate::web::StatusCode::UNAUTHORIZED);
+
+            // Direct handler call without Caller extension -> 401
+            let mut req = crate::web::Request::new(crate::web::Method::get(), "/api/backups".into());
+            let caller_res =
+                <crate::auth::Caller as crate::web::FromRequest<()>>::from_request(&mut req, &())
+                    .await;
+            assert_eq!(
+                caller_res.unwrap_err().status(),
+                crate::web::StatusCode::UNAUTHORIZED
+            );
+
+            // Create fake managed backup archives in a test dir
+            let acme_meta = system::BackupMetadata {
+                instance_id: "acme-app-test-bk".to_string(),
+                created_at: "2026-12-29T00:00:00Z".to_string(),
+                aether_version: "0.1.0".to_string(),
+                instance_info: None,
+                has_portable_secrets: false,
+            };
+            let globex_meta = system::BackupMetadata {
+                instance_id: "globex-app-test-bk".to_string(),
+                created_at: "2026-12-29T00:00:00Z".to_string(),
+                aether_version: "0.1.0".to_string(),
+                instance_info: None,
+                has_portable_secrets: false,
+            };
+            for (name, meta) in [
+                ("acme-app-test-bk_backup_1.tar.gz", &acme_meta),
+                ("globex-app-test-bk_backup_1.tar.gz", &globex_meta),
+            ] {
+                let mut f = std::fs::File::create(tmp_dir.join(name)).unwrap();
+                let gz = webergency_stack_core::storage::GzipEncoder::new(&mut f).unwrap();
+                let mut tar = webergency_stack_core::storage::archive::TarStreamWriter::new(gz);
+                let json = webergency_stack_core::codec::json::to_vec_pretty(meta);
+                tar.append_file("meta.json", &json, 0o644).unwrap();
+                let gz = tar.finish().unwrap();
+                let _ = gz.finish().unwrap();
+            }
+
+            let signed = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/session/sign-in",
+                None,
+                true,
+                None,
+                Some(r#"{"name":"acme-reader","password":"correct-horse"}"#),
+            )
+            .await;
+            let acme_cookie = cookie_of(&signed);
+
+            let res_acme = call(
+                build_app(state.clone()),
+                "GET",
+                "/api/backups",
+                Some(&acme_cookie),
+                false,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(res_acme.status(), crate::web::StatusCode::OK);
+            let body_bytes = res_acme.into_body().into_bytes().await.unwrap();
+            let text = String::from_utf8_lossy(&body_bytes);
+            assert!(text.contains("\"success\":true"));
+            assert!(!text.contains("globex-app-test-bk"));
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        });
+    }
+
+    #[test]
+    fn is_tls_request_never_trusts_origin_referer_and_requires_loopback_peer() {
+        use crate::auth::{extract_client_ip_with_peer, is_tls_request, is_tls_request_with_peer};
+        use crate::web::{HeaderMap, HeaderValue, header};
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ORIGIN, HeaderValue::from("https://evil.example"));
+        headers.insert(header::REFERER, HeaderValue::from("https://evil.example/page"));
+        let loopback_v4: std::net::SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let loopback_v6: std::net::SocketAddr = "[::1]:40000".parse().unwrap();
+        let remote: std::net::SocketAddr = "203.0.113.10:40000".parse().unwrap();
+
+        // Origin / Referer alone must NEVER enable Secure cookie flag
+        assert!(!is_tls_request(&headers));
+        assert!(!is_tls_request_with_peer(&headers, Some(loopback_v4)));
+        assert!(!is_tls_request_with_peer(&headers, Some(loopback_v6)));
+        assert!(!is_tls_request_with_peer(&headers, Some(remote)));
+
+        // X-Forwarded-Proto: https trusted ONLY from explicit loopback peer
+        headers.insert("x-forwarded-proto", HeaderValue::from("https"));
+        assert!(!is_tls_request(&headers));
+        assert!(!is_tls_request_with_peer(&headers, None));
+        assert!(!is_tls_request_with_peer(&headers, Some(remote)));
+        assert!(is_tls_request_with_peer(&headers, Some(loopback_v4)));
+        assert!(is_tls_request_with_peer(&headers, Some(loopback_v6)));
+
+        // X-Forwarded-For / X-Real-IP trusted ONLY from explicit loopback peer
+        let mut ip_headers = HeaderMap::new();
+        ip_headers.insert("x-forwarded-for", HeaderValue::from("198.51.100.7"));
+        ip_headers.insert("x-real-ip", HeaderValue::from("198.51.100.8"));
+        assert_eq!(extract_client_ip_with_peer(&ip_headers, None), "local");
+        assert_eq!(
+            extract_client_ip_with_peer(&ip_headers, Some(remote)),
+            "203.0.113.10"
+        );
+        assert_eq!(
+            extract_client_ip_with_peer(&ip_headers, Some(loopback_v4)),
+            "198.51.100.7"
+        );
+        assert_eq!(
+            extract_client_ip_with_peer(&ip_headers, Some(loopback_v6)),
+            "198.51.100.7"
+        );
+    }
+
+    #[test]
+    fn try_mark_instance_updating_is_atomic() {
+        let state = access_state(None);
+        assert!(crate::state::try_mark_instance_updating(&state, "app-atomic"));
+        assert!(!crate::state::try_mark_instance_updating(&state, "app-atomic"));
+        unmark_instance_updating(&state, "app-atomic");
+        assert!(crate::state::try_mark_instance_updating(&state, "app-atomic"));
+    }
+
+    #[test]
+    fn prom_label_escaping_handles_quotes_backslashes_and_newlines() {
+        let escaped = crate::routes::system::escape_prom_label("a\\b\"c\nd");
+        assert_eq!(escaped, "a\\\\b\\\"c\\nd");
+    }
+
+    #[test]
+    fn sign_in_rate_limiter_evicts_oldest_not_arbitrary() {
+        let limiter = SignInRateLimiter::new();
+        let base = 1_000_000u64;
+        // Fill 1024 active keys within the window; key-0 is oldest
+        for i in 0..1024 {
+            limiter.record_failure(&format!("ip-{}", i), base + (i / 100));
+        }
+        // Recording a 1025th key must evict an oldest-timestamp key (timestamp == base)
+        limiter.record_failure("ip-new", base + 20);
+        // Key ip-1023 (newest timestamp base + 10) must still be tracked
+        for _ in 0..9 {
+            assert!(limiter.record_failure("ip-1023", base + 20));
+        }
+        assert!(!limiter.record_failure("ip-1023", base + 20));
+    }
+
+    #[test]
+    fn doctor_and_gc_enforce_auth_rbac_and_return_camel_case_reports() {
+        webergency_stack_core::rt::block_on(async {
+            let state = access_state(Some("root-doc-tok"));
+            {
+                let id_store = state.read().unwrap().identity.clone();
+                id_store
+                    .create_user_scoped(
+                        "acme-admin",
+                        "correct-horse",
+                        system::Role::TenantAdmin,
+                        "acme",
+                        Vec::new(),
+                    )
+                    .unwrap();
+                id_store
+                    .create_user(
+                        "super-reader",
+                        "correct-horse",
+                        system::Role::SuperReader,
+                    )
+                    .unwrap();
+                id_store
+                    .create_user(
+                        "metrics-only",
+                        "correct-horse",
+                        system::Role::MetricsViewer,
+                    )
+                    .unwrap();
+            }
+
+            // Unauthenticated -> 401
+            let unauth_doc = call(
+                build_app(state.clone()),
+                "GET",
+                "/api/doctor",
+                None,
+                false,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(unauth_doc.status(), crate::web::StatusCode::UNAUTHORIZED);
+
+            let unauth_gc = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/gc",
+                None,
+                false,
+                None,
+                Some(r#"{"dryRun":true}"#),
+            )
+            .await;
+            assert_eq!(unauth_gc.status(), crate::web::StatusCode::UNAUTHORIZED);
+
+            let acme_login = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/session/sign-in",
+                None,
+                true,
+                None,
+                Some(r#"{"name":"acme-admin","password":"correct-horse"}"#),
+            )
+            .await;
+            let acme_cookie = cookie_of(&acme_login);
+
+            let reader_login = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/session/sign-in",
+                None,
+                true,
+                None,
+                Some(r#"{"name":"super-reader","password":"correct-horse"}"#),
+            )
+            .await;
+            let reader_cookie = cookie_of(&reader_login);
+
+            let metrics_login = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/session/sign-in",
+                None,
+                true,
+                None,
+                Some(r#"{"name":"metrics-only","password":"correct-horse"}"#),
+            )
+            .await;
+            let metrics_cookie = cookie_of(&metrics_login);
+
+            // Global user missing StateRead -> 403 on /api/doctor
+            let metrics_doc = call(
+                build_app(state.clone()),
+                "GET",
+                "/api/doctor",
+                Some(&metrics_cookie),
+                false,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(metrics_doc.status(), crate::web::StatusCode::FORBIDDEN);
+
+            // Non-global tenant admin -> 403 on both /api/doctor and /api/gc
+            let acme_doc = call(
+                build_app(state.clone()),
+                "GET",
+                "/api/doctor",
+                Some(&acme_cookie),
+                false,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(acme_doc.status(), crate::web::StatusCode::FORBIDDEN);
+
+            let acme_gc = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/gc",
+                Some(&acme_cookie),
+                true,
+                None,
+                Some(r#"{"dryRun":true}"#),
+            )
+            .await;
+            assert_eq!(acme_gc.status(), crate::web::StatusCode::FORBIDDEN);
+
+            // Global non-admin -> 200 on /api/doctor, 403 on /api/gc
+            let edit_doc = call(
+                build_app(state.clone()),
+                "GET",
+                "/api/doctor",
+                Some(&reader_cookie),
+                false,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(edit_doc.status(), crate::web::StatusCode::OK);
+            let doc_bytes = edit_doc.into_body().into_bytes().await.unwrap();
+            let doc_text = String::from_utf8_lossy(&doc_bytes);
+            assert!(doc_text.contains("\"overall\""), "doctor response: {}", doc_text);
+            assert!(doc_text.contains("\"checks\""), "doctor response: {}", doc_text);
+
+            let edit_gc = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/gc",
+                Some(&reader_cookie),
+                true,
+                None,
+                Some(r#"{"dryRun":true}"#),
+            )
+            .await;
+            assert_eq!(edit_gc.status(), crate::web::StatusCode::FORBIDDEN);
+
+            // Root bearer -> 200 on POST /api/gc with dryRun:true returns camelCase GcReport
+            let gc_res = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/gc",
+                None,
+                false,
+                Some("root-doc-tok"),
+                Some(r#"{"dryRun":true}"#),
+            )
+            .await;
+            assert_eq!(gc_res.status(), crate::web::StatusCode::OK);
+            let gc_bytes = gc_res.into_body().into_bytes().await.unwrap();
+            let gc_text = String::from_utf8_lossy(&gc_bytes);
+            assert!(gc_text.contains("\"dryRun\":true"), "gc response: {}", gc_text);
+            assert!(gc_text.contains("\"removedStaticTempDirs\""), "gc response: {}", gc_text);
+            assert!(gc_text.contains("\"removedContainers\""), "gc response: {}", gc_text);
+            assert!(gc_text.contains("\"removedNetns\""), "gc response: {}", gc_text);
+            assert!(gc_text.contains("\"removedNftTables\""), "gc response: {}", gc_text);
+            assert!(gc_text.contains("\"removedJobLogFiles\""), "gc response: {}", gc_text);
+            assert!(gc_text.contains("\"freedBytes\""), "gc response: {}", gc_text);
+            assert!(gc_text.contains("\"errors\""), "gc response: {}", gc_text);
+        });
+    }
+
+    #[test]
+    fn ingress_routes_enforce_rbac_redact_secrets_and_crud() {
+        static CFG_ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _env_guard = CFG_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+
+        struct EnvRestore {
+            prev: Option<std::ffi::OsString>,
+            temp_dir: std::path::PathBuf,
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.prev {
+                        Some(v) => std::env::set_var("AETHER_CONFIG", v),
+                        None => std::env::remove_var("AETHER_CONFIG"),
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&self.temp_dir);
+            }
+        }
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "aether-ingress-api-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cert_dir = temp_dir.join("certs");
+        std::fs::create_dir_all(&cert_dir).unwrap();
+        let cfg_path = temp_dir.join("aether.yml");
+
+        let _restore = EnvRestore {
+            prev: std::env::var_os("AETHER_CONFIG"),
+            temp_dir: temp_dir.clone(),
+        };
+        unsafe {
+            std::env::set_var("AETHER_CONFIG", &cfg_path);
+        }
+
+        let mut cfg = system::AetherConfig::default();
+        cfg.ingress.enabled = true;
+        cfg.ingress.cert_storage_dir = cert_dir.display().to_string();
+        cfg.ingress.acme_challenge = "dns-01".to_string();
+        cfg.ingress.acme_dns_provider = Some("cloudflare".to_string());
+        cfg.ingress.acme_dns_api_token = Some("super-secret-cf-token-xyz".to_string());
+        assert!(system::save_daemon_config(&cfg));
+
+        webergency_stack_core::rt::block_on(async {
+            let state = access_state(Some("root-ing-tok"));
+            {
+                let id_store = state.read().unwrap().identity.clone();
+                id_store
+                    .create_user_scoped(
+                        "acme-admin",
+                        "correct-horse",
+                        system::Role::TenantAdmin,
+                        "acme",
+                        Vec::new(),
+                    )
+                    .unwrap();
+                id_store
+                    .create_user("super-reader", "correct-horse", system::Role::SuperReader)
+                    .unwrap();
+                id_store
+                    .create_user(
+                        "metrics-only",
+                        "correct-horse",
+                        system::Role::MetricsViewer,
+                    )
+                    .unwrap();
+            }
+
+            // 1. Unauthenticated -> 401 on all 4 endpoints
+            for (method, uri, body) in [
+                ("GET", "/api/ingress/status", None),
+                (
+                    "POST",
+                    "/api/ingress/routes",
+                    Some(r#"{"host":"atlas.example.com","upstream":"http://127.0.0.1:7443"}"#),
+                ),
+                ("DELETE", "/api/ingress/routes/atlas.example.com", None),
+                ("GET", "/api/ingress/ca", None),
+            ] {
+                let res = call(build_app(state.clone()), method, uri, None, false, None, body).await;
+                assert_eq!(
+                    res.status(),
+                    crate::web::StatusCode::UNAUTHORIZED,
+                    "expected 401 for {} {}",
+                    method,
+                    uri
+                );
+            }
+
+            let login = |name: &'static str| {
+                let st = state.clone();
+                async move {
+                    let resp = call(
+                        build_app(st),
+                        "POST",
+                        "/api/session/sign-in",
+                        None,
+                        true,
+                        None,
+                        Some(&format!(r#"{{"name":"{}","password":"correct-horse"}}"#, name)),
+                    )
+                    .await;
+                    cookie_of(&resp)
+                }
+            };
+            let acme_cookie = login("acme-admin").await;
+            let reader_cookie = login("super-reader").await;
+            let metrics_cookie = login("metrics-only").await;
+
+            // 2. Non-global tenant admin -> 403 on all 4 endpoints
+            for (method, uri, origin, body) in [
+                ("GET", "/api/ingress/status", false, None),
+                (
+                    "POST",
+                    "/api/ingress/routes",
+                    true,
+                    Some(r#"{"host":"atlas.example.com","upstream":"http://127.0.0.1:7443"}"#),
+                ),
+                ("DELETE", "/api/ingress/routes/atlas.example.com", true, None),
+                ("GET", "/api/ingress/ca", false, None),
+            ] {
+                let res = call(
+                    build_app(state.clone()),
+                    method,
+                    uri,
+                    Some(&acme_cookie),
+                    origin,
+                    None,
+                    body,
+                )
+                .await;
+                assert_eq!(
+                    res.status(),
+                    crate::web::StatusCode::FORBIDDEN,
+                    "expected 403 for acme-admin {} {}",
+                    method,
+                    uri
+                );
+            }
+
+            // 3. Global MetricsViewer missing StateRead -> 403 on GET status & ca
+            for uri in ["/api/ingress/status", "/api/ingress/ca"] {
+                let res = call(
+                    build_app(state.clone()),
+                    "GET",
+                    uri,
+                    Some(&metrics_cookie),
+                    false,
+                    None,
+                    None,
+                )
+                .await;
+                assert_eq!(res.status(), crate::web::StatusCode::FORBIDDEN);
+            }
+
+            // 4. Global SuperReader -> 200 on GET /api/ingress/status (redacted), 404 on missing CA, 403 on POST/DELETE
+            let status_res = call(
+                build_app(state.clone()),
+                "GET",
+                "/api/ingress/status",
+                Some(&reader_cookie),
+                false,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(status_res.status(), crate::web::StatusCode::OK);
+            let status_bytes = status_res.into_body().into_bytes().await.unwrap();
+            let status_text = String::from_utf8_lossy(&status_bytes);
+            assert!(
+                !status_text.contains("super-secret-cf-token-xyz"),
+                "token leaked in status response: {}",
+                status_text
+            );
+            assert!(
+                status_text.contains("\"acmeDnsApiToken\":\"***\""),
+                "expected redacted token in status response: {}",
+                status_text
+            );
+            assert!(status_text.contains("\"routes\""));
+            assert!(status_text.contains("\"certs\""));
+
+            let ca_missing = call(
+                build_app(state.clone()),
+                "GET",
+                "/api/ingress/ca",
+                Some(&reader_cookie),
+                false,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(ca_missing.status(), crate::web::StatusCode::NOT_FOUND);
+
+            let reader_post = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/ingress/routes",
+                Some(&reader_cookie),
+                true,
+                None,
+                Some(r#"{"host":"atlas.example.com","upstream":"http://127.0.0.1:7443"}"#),
+            )
+            .await;
+            assert_eq!(reader_post.status(), crate::web::StatusCode::FORBIDDEN);
+
+            let reader_del = call(
+                build_app(state.clone()),
+                "DELETE",
+                "/api/ingress/routes/atlas.example.com",
+                Some(&reader_cookie),
+                true,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(reader_del.status(), crate::web::StatusCode::FORBIDDEN);
+
+            // 5. Root bearer CRUD: POST create Atlas route, upsert update, GET verifies, invalid 400, DELETE removes, DELETE again 404
+            let bad_post = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/ingress/routes",
+                None,
+                false,
+                Some("root-ing-tok"),
+                Some(r#"{"host":"bad.example.com","upstream":"ftp://127.0.0.1:21"}"#),
+            )
+            .await;
+            assert_eq!(bad_post.status(), crate::web::StatusCode::BAD_REQUEST);
+
+            let create_res = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/ingress/routes",
+                None,
+                false,
+                Some("root-ing-tok"),
+                Some(r#"{"host":"Atlas.Example.COM.","upstream":"http://127.0.0.1:7443"}"#),
+            )
+            .await;
+            assert_eq!(create_res.status(), crate::web::StatusCode::OK);
+            let create_text = String::from_utf8_lossy(
+                &create_res.into_body().into_bytes().await.unwrap(),
+            )
+            .into_owned();
+            assert!(create_text.contains("\"action\":\"created\""));
+            assert!(create_text.contains("\"host\":\"atlas.example.com\""));
+
+            let update_res = call(
+                build_app(state.clone()),
+                "POST",
+                "/api/ingress/routes",
+                None,
+                false,
+                Some("root-ing-tok"),
+                Some(r#"{"host":"atlas.example.com","upstream":"tcp://127.0.0.1:7443","tlsPassthrough":true}"#),
+            )
+            .await;
+            assert_eq!(update_res.status(), crate::web::StatusCode::OK);
+            let update_text = String::from_utf8_lossy(
+                &update_res.into_body().into_bytes().await.unwrap(),
+            )
+            .into_owned();
+            assert!(update_text.contains("\"action\":\"updated\""));
+            assert!(update_text.contains("\"tlsPassthrough\":true"));
+
+            let after_status = call(
+                build_app(state.clone()),
+                "GET",
+                "/api/ingress/status",
+                None,
+                false,
+                Some("root-ing-tok"),
+                None,
+            )
+            .await;
+            assert_eq!(after_status.status(), crate::web::StatusCode::OK);
+            let after_text = String::from_utf8_lossy(
+                &after_status.into_body().into_bytes().await.unwrap(),
+            )
+            .into_owned();
+            assert!(after_text.contains("tcp://127.0.0.1:7443"));
+            assert!(!after_text.contains("super-secret-cf-token-xyz"));
+
+            let del_res = call(
+                build_app(state.clone()),
+                "DELETE",
+                "/api/ingress/routes/ATLAS.example.com.",
+                None,
+                false,
+                Some("root-ing-tok"),
+                None,
+            )
+            .await;
+            assert_eq!(del_res.status(), crate::web::StatusCode::OK);
+
+            let del_missing = call(
+                build_app(state.clone()),
+                "DELETE",
+                "/api/ingress/routes/atlas.example.com",
+                None,
+                false,
+                Some("root-ing-tok"),
+                None,
+            )
+            .await;
+            assert_eq!(del_missing.status(), crate::web::StatusCode::NOT_FOUND);
+        });
     }
 }

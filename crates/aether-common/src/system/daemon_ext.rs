@@ -336,7 +336,23 @@ pub async fn list_instances(processes: &[ProcessInfo]) -> Vec<InstanceInfo> {
             }
         });
 
-        let (status, pid) = if let Some(first_proc) = matching_procs.first() {
+        let is_pure_static = entry
+            .sandbox
+            .as_ref()
+            .map(|s| s.is_pure_static())
+            .unwrap_or(false);
+
+        let (status, pid) = if is_pure_static {
+            if entry.enabled
+                && entry.events.started.is_some()
+                && entry.events.stopped.is_none()
+                && instance_dir.join("static").exists()
+            {
+                ("RUNNING".to_string(), None)
+            } else {
+                ("STOPPED".to_string(), None)
+            }
+        } else if let Some(first_proc) = matching_procs.first() {
             ("RUNNING".to_string(), Some(first_proc.pid))
         } else if entry.enabled && crate::system::container::is_container_running(&id) {
             let container_pid = crate::system::container::get_container_pid(&id);
@@ -589,6 +605,22 @@ pub fn start_enabled_instances() {
     // Second pass: start any enabled instances that are not currently running
     for (id, entry) in &registry {
         if entry.enabled {
+            let is_pure_static = entry
+                .sandbox
+                .as_ref()
+                .map(|s| s.is_pure_static())
+                .unwrap_or(false);
+            if is_pure_static {
+                let enabled_conf = format!("/etc/nginx/sites-enabled/aether-{}.conf", id);
+                if !std::path::Path::new(&enabled_conf).exists() {
+                    println!(
+                        "[DAEMON BOOT] Restoring Nginx config for pure static instance '{}'...",
+                        id
+                    );
+                    start_pod(id, "", &[]);
+                }
+                continue;
+            }
             let is_already_running = running_procs
                 .iter()
                 .any(|p| crate::system::container::matches_instance_process(&p.command, id, None))
@@ -614,9 +646,195 @@ pub fn start_enabled_instances() {
     }
 }
 
+/// Checks whether a netns/nftables resource ID corresponds to a known active instance,
+/// including blue-green (`<id>_next`), replica (`<id>_<n>`), and replica blue-green (`<id>_next_<n>`).
+fn is_active_resource_id(resource_id: &str, active_ids: &[String]) -> bool {
+    active_ids.iter().any(|active_id| {
+        if resource_id == active_id {
+            return true;
+        }
+        let Some(rest) = resource_id.strip_prefix(active_id.as_str()) else {
+            return false;
+        };
+        let Some(suffix) = rest.strip_prefix('_') else {
+            return false;
+        };
+        if suffix == "next" || (!suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())) {
+            return true;
+        }
+        if let Some(next_rest) = suffix.strip_prefix("next_") {
+            return !next_rest.is_empty() && next_rest.bytes().all(|b| b.is_ascii_digit());
+        }
+        false
+    })
+}
+
+/// Parses an `aether-sandbox` argv slice and returns `(effective_instance_id, optional_sandbox_id)`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_live_sandbox_cmdline(argv: &[&str]) -> Option<(String, Option<u32>)> {
+    let exe = argv.first()?;
+    let exe_name = std::path::Path::new(exe)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(exe);
+    if exe_name != "aether-sandbox" {
+        return None;
+    }
+
+    let mut base_id: Option<&str> = None;
+    let mut suffix: Option<&str> = None;
+    let mut sandbox_id: Option<u32> = None;
+    let mut i = 1;
+    while i < argv.len() {
+        match argv[i] {
+            "--" => break,
+            "--id" if i + 1 < argv.len() => {
+                base_id = Some(argv[i + 1]);
+                i += 2;
+            }
+            "--suffix" if i + 1 < argv.len() => {
+                suffix = Some(argv[i + 1]);
+                i += 2;
+            }
+            "--sandbox-id" if i + 1 < argv.len() => {
+                sandbox_id = argv[i + 1].parse::<u32>().ok();
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let id = base_id.filter(|s| !s.is_empty())?;
+    let effective_id = match suffix.filter(|s| !s.is_empty()) {
+        Some(suf) => format!("{}_{}", id, suf),
+        None => id.to_string(),
+    };
+    Some((effective_id, sandbox_id))
+}
+
+#[derive(Default)]
+struct LiveSandboxOwners {
+    ids: std::collections::HashSet<String>,
+    veths: std::collections::HashSet<String>,
+    sandbox_ids: std::collections::HashSet<u32>,
+}
+
+impl LiveSandboxOwners {
+    fn from_registry_and_live(
+        registry: &std::collections::HashMap<String, crate::system::registry::InstanceEntry>,
+        live_procs: &[(String, Option<u32>)],
+    ) -> Self {
+        let mut owners = Self::default();
+
+        for (id, entry) in registry {
+            if let Some(ref sb) = entry.sandbox {
+                let mut sids = vec![sb.id];
+                if let Some(ref rep_sids) = sb.replica_sandboxes {
+                    sids.extend(rep_sids.iter().copied());
+                }
+                let replica_count = sb.replicas.as_ref().map(|r| r.count).unwrap_or(0);
+                for sid in sids {
+                    owners
+                        .veths
+                        .insert(crate::system::utils::get_veth_names(id, sid).0);
+                    owners.veths.insert(
+                        crate::system::utils::get_veth_names(&format!("{}_next", id), sid).0,
+                    );
+                    for idx in 0..replica_count {
+                        owners.veths.insert(
+                            crate::system::utils::get_veth_names(&format!("{}_{}", id, idx), sid).0,
+                        );
+                        owners.veths.insert(
+                            crate::system::utils::get_veth_names(
+                                &format!("{}_next_{}", id, idx),
+                                sid,
+                            )
+                            .0,
+                        );
+                    }
+                }
+            }
+        }
+
+        for (effective_id, sid_opt) in live_procs {
+            owners.ids.insert(effective_id.clone());
+            if let Some(sid) = *sid_opt {
+                owners.sandbox_ids.insert(sid);
+                owners
+                    .veths
+                    .insert(crate::system::utils::get_veth_names(effective_id, sid).0);
+            } else if let Some(entry) = registry.get(effective_id)
+                && let Some(ref sb) = entry.sandbox
+            {
+                owners
+                    .veths
+                    .insert(crate::system::utils::get_veth_names(effective_id, sb.id).0);
+            }
+        }
+
+        owners
+    }
+
+    fn is_netns_or_table_active(&self, resource_id: &str, active_ids: &[String]) -> bool {
+        self.ids.contains(resource_id) || is_active_resource_id(resource_id, active_ids)
+    }
+
+    fn is_veth_active(&self, veth_name: &str) -> bool {
+        if self.veths.contains(veth_name) {
+            return true;
+        }
+        if let Some(rest) = veth_name.strip_prefix("veth_h")
+            && let Some((sid_str, _)) = rest.split_once('_')
+            && let Ok(sid) = sid_str.parse::<u32>()
+            && self.sandbox_ids.contains(&sid)
+        {
+            return true;
+        }
+        false
+    }
+}
+
+fn scan_live_sandbox_processes() -> Vec<(String, Option<u32>)> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut results = Vec::new();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return results;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(pid_str) = name.to_str() else {
+                continue;
+            };
+            if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let cmdline_path = entry.path().join("cmdline");
+            let Ok(raw) = std::fs::read(&cmdline_path) else {
+                continue;
+            };
+            let argv: Vec<&str> = raw
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| std::str::from_utf8(s).ok())
+                .collect();
+            if let Some(parsed) = parse_live_sandbox_cmdline(&argv) {
+                results.push(parsed);
+            }
+        }
+        results
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
 pub fn startup_cleanup() {
     let registry = load_instance_registry();
     let active_ids: Vec<String> = registry.keys().cloned().collect();
+    let live_procs = scan_live_sandbox_processes();
+    let owners = LiveSandboxOwners::from_registry_and_live(&registry, &live_procs);
 
     // Clean up dead/orphaned network namespaces
     if let Ok(output) = std::process::Command::new("ip")
@@ -627,7 +845,7 @@ pub fn startup_cleanup() {
         for line in text.lines() {
             let ns_name = line.split_whitespace().next().unwrap_or("");
             if let Some(id) = ns_name.strip_prefix("aether_ns_")
-                && !active_ids.iter().any(|active_id| active_id == id)
+                && !owners.is_netns_or_table_active(id, &active_ids)
             {
                 let _ = std::process::Command::new("ip")
                     .args(["netns", "delete", ns_name])
@@ -648,15 +866,10 @@ pub fn startup_cleanup() {
             {
                 let rest = &line[pos..];
                 let veth_name = rest.split([':', '@', ' ']).next().unwrap_or("");
-                if !veth_name.is_empty() {
-                    let is_active = active_ids
-                        .iter()
-                        .any(|active_id| veth_name.contains(active_id.as_str()));
-                    if !is_active {
-                        let _ = std::process::Command::new("ip")
-                            .args(["link", "delete", veth_name])
-                            .status();
-                    }
+                if !veth_name.is_empty() && !owners.is_veth_active(veth_name) {
+                    let _ = std::process::Command::new("ip")
+                        .args(["link", "delete", veth_name])
+                        .status();
                 }
             }
         }
@@ -666,20 +879,23 @@ pub fn startup_cleanup() {
     if let Ok(tables) = crate::system::nftables::list_aether_nft_tables() {
         for table in tables {
             if let Some(id) = table.strip_prefix("aether_pod_")
-                && !active_ids.iter().any(|active_id| active_id == id)
+                && !owners.is_netns_or_table_active(id, &active_ids)
             {
                 let _ = crate::system::nftables::teardown_nftables_pod(id);
             }
         }
     }
+
+    // Clean up orphaned ephemeral agentic task sandboxes
+    crate::system::tasks::cleanup_orphaned_tasks();
 }
 
-pub fn setup_system_logrotate() {
-    let logrotate_conf = r#"/var/lib/aether/instances/*/*.log /var/log/aether/*.log {
+pub const CANONICAL_LOGROTATE_CONF: &str = r#"/var/lib/aether/instances/*/*.log /var/log/aether/*.log /var/log/aether.log {
+    su root root
     daily
     missingok
     rotate 7
-    size 50M
+    maxsize 50M
     compress
     delaycompress
     notifempty
@@ -687,13 +903,19 @@ pub fn setup_system_logrotate() {
 }
 "#;
 
+pub fn setup_system_logrotate() {
     let target = std::path::Path::new("/etc/logrotate.d/aether");
     if let Some(parent) = target.parent()
         && parent.exists()
     {
-        if let Err(e) = std::fs::write(target, logrotate_conf) {
+        if let Err(e) = std::fs::write(target, CANONICAL_LOGROTATE_CONF) {
             eprintln!("Warning: Failed to write /etc/logrotate.d/aether: {}", e);
         } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o644));
+            }
             println!("Host logrotate configured at /etc/logrotate.d/aether");
         }
     }
@@ -1186,6 +1408,9 @@ mod tests {
     #[test]
     fn test_installer_pulls_tls_tools_and_waits_for_nginx() {
         let installer = include_str!("../../../../dev/package-installer.sh");
+        let unit = include_str!("../../../../packaging/aether-daemon.service");
+        let logrotate = include_str!("../../../../packaging/aether.logrotate");
+
         assert!(
             installer
                 .contains("podman nftables iproute2 nginx certbot python3-certbot-nginx logrotate")
@@ -1198,8 +1423,34 @@ mod tests {
         assert!(!installer.contains("openssl"));
         assert!(!installer.contains("unzip"));
         assert!(!installer.contains("curl"));
-        assert!(installer.contains("After=network.target nginx.service"));
-        assert!(installer.contains("Wants=nginx.service"));
+        assert!(installer.contains("After=network.target network-online.target nginx.service"));
+        assert!(installer.contains("Wants=network-online.target nginx.service"));
+        assert!(installer.contains("ExecStart=/usr/local/lib/aether/aether-daemon"));
+        assert!(installer.contains("KillMode=process"));
+        assert!(installer.contains("TimeoutStopSec=30"));
+        assert!(installer.contains("Alias=aether.service"));
+        assert!(installer.contains("ln -sf /usr/local/lib/aether/aether-cli /usr/local/bin/aether"));
+        assert!(installer.contains("x86_64-unknown-linux-musl"));
+        assert!(installer.contains("aarch64-unknown-linux-musl"));
+        assert!(!installer.contains("NoNewPrivileges"));
+
+        // Verify canonical systemd unit matches locked-in layout and hardening
+        assert!(unit.contains("After=network.target network-online.target nginx.service"));
+        assert!(unit.contains("Wants=network-online.target nginx.service"));
+        assert!(unit.contains("ExecStart=/usr/local/lib/aether/aether-daemon"));
+        assert!(unit.contains("KillMode=process"));
+        assert!(unit.contains("TimeoutStopSec=30"));
+        assert!(unit.contains("Alias=aether.service"));
+        assert!(unit.contains("ReadWritePaths=-/etc/nginx -/etc/letsencrypt -/etc/logrotate.d -/run/netns"));
+        assert!(!unit.contains("NoNewPrivileges"));
+
+        // Verify canonical logrotate policy is identical across daemon, packaging, and installer
+        assert_eq!(logrotate.trim(), CANONICAL_LOGROTATE_CONF.trim());
+        assert!(installer.contains(CANONICAL_LOGROTATE_CONF.trim()));
+        assert!(CANONICAL_LOGROTATE_CONF.contains("su root root"));
+        assert!(CANONICAL_LOGROTATE_CONF.contains("/var/log/aether/*.log"));
+        assert!(CANONICAL_LOGROTATE_CONF.contains("/var/log/aether.log"));
+        assert!(CANONICAL_LOGROTATE_CONF.contains("maxsize 50M"));
     }
 
     #[test]
@@ -1264,5 +1515,119 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_startup_cleanup_matches_blue_green_replicas_truncated_veth_and_live_pids() {
+        use crate::system::registry::{InstanceEntry, InstanceEvents, SandboxRegistryConfig};
+
+        let mut registry = std::collections::HashMap::new();
+        let long_id = "my-very-long-production-service";
+        registry.insert(
+            long_id.to_string(),
+            InstanceEntry {
+                name: "prod".to_string(),
+                package: "prod".to_string(),
+                version: "1.0.0".to_string(),
+                enabled: true,
+                events: InstanceEvents {
+                    created: "2026-01-01T00:00:00Z".to_string(),
+                    updated: "2026-01-01T00:00:00Z".to_string(),
+                    started: None,
+                    stopped: None,
+                },
+                sandbox: Some(SandboxRegistryConfig {
+                    id: 1,
+                    image: None,
+                    command: vec!["node".to_string()],
+                    allowed_ips: Vec::new(),
+                    allowed_domains: Vec::new(),
+                    ports: std::collections::HashMap::new(),
+                    mounts: Vec::new(),
+                    workdir: None,
+                    vpn: None,
+                    limits: None,
+                    health_check: None,
+                    ingress: None,
+                    replicas: Some(crate::system::manifest::ReplicasConfig {
+                        count: 2,
+                        mode: "pod".to_string(),
+                        port_step: 1,
+                        hash: None,
+                    }),
+                    replica_sandboxes: Some(vec![10, 11]),
+                    static_config: None,
+                    isolation: None,
+                }),
+                restart_count: None,
+                last_restart_secs: None,
+                restart_policy: None,
+                consecutive_failures: None,
+                backoff_until: None,
+                health_status: None,
+                replica_health: None,
+                last_exit_code: None,
+                crash_diagnosis: None,
+            },
+        );
+
+        let active_ids: Vec<String> = registry.keys().cloned().collect();
+        let live_cmdline = [
+            "/usr/local/lib/aether/aether-sandbox",
+            "--config",
+            "/var/lib/aether/instances.json",
+            "--id",
+            "task_ephemeral_42",
+            "--sandbox-id",
+            "77",
+        ];
+        let live_parsed = parse_live_sandbox_cmdline(&live_cmdline).unwrap();
+        assert_eq!(live_parsed, ("task_ephemeral_42".to_string(), Some(77)));
+
+        let live_replica = parse_live_sandbox_cmdline(&[
+            "aether-sandbox",
+            "--id",
+            "live-app",
+            "--suffix",
+            "next_1",
+            "--sandbox-id",
+            "88",
+        ])
+        .unwrap();
+        assert_eq!(live_replica, ("live-app_next_1".to_string(), Some(88)));
+        assert!(parse_live_sandbox_cmdline(&["/usr/bin/node", "--id", "foo"]).is_none());
+
+        let owners = LiveSandboxOwners::from_registry_and_live(
+            &registry,
+            &[live_parsed, live_replica],
+        );
+
+        // Base, blue-green (_next), replica (_0, _1), and replica blue-green (_next_0) preserved
+        assert!(owners.is_netns_or_table_active(long_id, &active_ids));
+        assert!(owners.is_netns_or_table_active(&format!("{}_next", long_id), &active_ids));
+        assert!(owners.is_netns_or_table_active(&format!("{}_0", long_id), &active_ids));
+        assert!(owners.is_netns_or_table_active(&format!("{}_1", long_id), &active_ids));
+        assert!(owners.is_netns_or_table_active(&format!("{}_next_0", long_id), &active_ids));
+
+        // Live aether-sandbox PIDs preserved even if absent from registry
+        assert!(owners.is_netns_or_table_active("task_ephemeral_42", &active_ids));
+        assert!(owners.is_netns_or_table_active("live-app_next_1", &active_ids));
+
+        // Truly orphaned/unrelated names MUST still be eligible for cleanup
+        assert!(!owners.is_netns_or_table_active(&format!("{}_other", long_id), &active_ids));
+        assert!(!owners.is_netns_or_table_active(&format!("{}-2", long_id), &active_ids));
+        assert!(!owners.is_netns_or_table_active("dead_pod_99", &active_ids));
+
+        // Truncated host veth names match via get_veth_names(id, sid), NOT substring contains
+        let veth_base = crate::system::utils::get_veth_names(long_id, 1).0;
+        let veth_rep0 = crate::system::utils::get_veth_names(&format!("{}_0", long_id), 10).0;
+        let veth_rep1 = crate::system::utils::get_veth_names(&format!("{}_1", long_id), 11).0;
+        let veth_live = crate::system::utils::get_veth_names("task_ephemeral_42", 77).0;
+        assert!(!veth_base.contains(long_id));
+        assert!(owners.is_veth_active(&veth_base));
+        assert!(owners.is_veth_active(&veth_rep0));
+        assert!(owners.is_veth_active(&veth_rep1));
+        assert!(owners.is_veth_active(&veth_live));
+        assert!(!owners.is_veth_active("veth_h99_orphan"));
     }
 }

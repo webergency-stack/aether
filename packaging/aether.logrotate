@@ -1,0 +1,11 @@
+/var/lib/aether/instances/*/*.log /var/log/aether/*.log /var/log/aether.log {
+    su root root
+    daily
+    missingok
+    rotate 7
+    maxsize 50M
+    compress
+    delaycompress
+    notifempty
+    copytruncate
+}

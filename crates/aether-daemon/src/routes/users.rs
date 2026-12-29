@@ -1,7 +1,7 @@
 #![allow(unused_parens)]
 
 use crate::auth::{
-    Caller, extract_client_ip_with_peer, forbidden, is_tls_request, presented_token,
+    Caller, extract_client_ip_with_peer, forbidden, is_tls_request_with_peer, presented_token,
     session_cookie, session_cookie_header,
 };
 use crate::state::{DaemonState, read_state};
@@ -47,7 +47,8 @@ pub async fn handle_sign_in(
         )
     };
 
-    let client_ip = extract_client_ip_with_peer(&headers, peer.map(|ci| ci.0));
+    let peer_addr = peer.map(|ci| ci.0);
+    let client_ip = extract_client_ip_with_peer(&headers, peer_addr);
     let now_secs = system::unix_now();
 
     if (!limiter.check_allowed(&client_ip, now_secs)) {
@@ -97,7 +98,7 @@ pub async fn handle_sign_in(
                     )
                 })
                 .unwrap_or_else(|| ("readonly".to_string(), "default".to_string(), vec![]));
-            let secure = is_tls_request(&headers);
+            let secure = is_tls_request_with_peer(&headers, peer_addr);
 
             (
                 [(
@@ -129,7 +130,8 @@ pub async fn handle_sign_out(
     req: Request,
 ) -> Response {
     let store = read_state(&state).identity.clone();
-    let secure = is_tls_request(req.headers());
+    let peer_addr = req.extensions().get::<ConnectInfo>().map(|ci| ci.0);
+    let secure = is_tls_request_with_peer(req.headers(), peer_addr);
 
     if let Some(id) = session_cookie(&req).or_else(|| presented_token(&req)) {
         let _ = spawn_blocking(move || store.sign_out(&id)).await;

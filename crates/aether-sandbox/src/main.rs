@@ -4,7 +4,7 @@ use aether_common::system;
 use std::collections::HashMap;
 use std::fs;
 use std::net::UdpSocket;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,12 +22,123 @@ use env::StagedEnvFile;
 use nft::BoundedIpCache;
 use oci::{get_podman_args, parse_yaml, run_cmd_args, spawn_log_forwarders, write_log_marker};
 
-fn main() {
-    let rt = webergency_stack_core::rt::Runtime::new().expect("Failed to initialize runtime");
-    rt.block_on(async_main());
+struct SandboxResourceGuard {
+    effective_instance_id: String,
+    sandbox_id: u32,
+    is_dry_run: bool,
+    container_tool: String,
+    network_created: bool,
+    nft_created: bool,
+    spawned_containers: Vec<String>,
+    children: Vec<std::process::Child>,
+    armed: bool,
 }
 
-async fn async_main() {
+impl SandboxResourceGuard {
+    fn new(
+        effective_instance_id: String,
+        sandbox_id: u32,
+        is_dry_run: bool,
+        container_tool: String,
+    ) -> Self {
+        Self {
+            effective_instance_id,
+            sandbox_id,
+            is_dry_run,
+            container_tool,
+            network_created: false,
+            nft_created: false,
+            spawned_containers: Vec::new(),
+            children: Vec::new(),
+            armed: true,
+        }
+    }
+
+    fn take_children(&mut self) -> Vec<std::process::Child> {
+        std::mem::take(&mut self.children)
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SandboxResourceGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        for child in &mut self.children {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if !self.is_dry_run {
+            for container in &self.spawned_containers {
+                run_cmd_args(&self.container_tool, &["stop", "-t", "1", container], false);
+                run_cmd_args(&self.container_tool, &["rm", "-f", container], false);
+            }
+            if self.nft_created {
+                let _ = system::teardown_nftables_pod(&self.effective_instance_id);
+            }
+            if self.network_created {
+                let _ = system::teardown_sandbox_network(
+                    &self.effective_instance_id,
+                    self.sandbox_id,
+                );
+            }
+        }
+    }
+}
+
+fn extract_string_array(val: Option<&ConfigValue>) -> Vec<String> {
+    val.and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|v| v.as_str().unwrap_or("").to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn extract_flat_allowlists(config: &ConfigValue) -> (Vec<String>, Vec<String>) {
+    let domains = extract_string_array(
+        config
+            .get("allowedDomains")
+            .or_else(|| config.get("allowed_domains"))
+            .or_else(|| config.get("domains")),
+    );
+    let ips = extract_string_array(
+        config
+            .get("allowedIPs")
+            .or_else(|| config.get("allowed_ips"))
+            .or_else(|| config.get("ips")),
+    );
+    (domains, ips)
+}
+
+fn parse_upstream_dns_addr(system_dns: &str) -> std::net::SocketAddr {
+    let trimmed = system_dns.trim();
+    let stripped = trimmed.trim_start_matches('[').trim_end_matches(']');
+    let without_zone = stripped
+        .split_once('%')
+        .map(|(ip, _)| ip)
+        .unwrap_or(stripped);
+    without_zone
+        .parse::<std::net::IpAddr>()
+        .map(|ip| std::net::SocketAddr::new(ip, 53))
+        .or_else(|_| format!("{}:53", without_zone).parse::<std::net::SocketAddr>())
+        .unwrap_or_else(|_| "8.8.8.8:53".parse().unwrap())
+}
+
+fn main() {
+    let rt = webergency_stack_core::rt::Runtime::new().expect("Failed to initialize runtime");
+    if let Err(err) = rt.block_on(async_main()) {
+        eprintln!("Error: {}", err);
+        std::process::exit(1);
+    }
+}
+
+async fn async_main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
 
     if args
@@ -35,7 +146,7 @@ async fn async_main() {
         .any(|a| a == "-v" || a == "--version" || a == "version")
     {
         println!("aether-sandbox {}", env!("CARGO_PKG_VERSION"));
-        return;
+        return Ok(());
     }
 
     let mut config_path_str = String::new();
@@ -49,6 +160,9 @@ async fn async_main() {
     let mut replica_index_arg: Option<usize> = None;
     let mut no_nginx_flag = false;
     let mut dry_run_flag = false;
+    let mut net_only_flag = false;
+    let mut allow_private_dns_flag = false;
+    let mut ready_file_opt: Option<String> = None;
     let mut command_parts = Vec::new();
 
     let mut i = 1;
@@ -121,6 +235,20 @@ async fn async_main() {
                 dry_run_flag = true;
                 i += 1;
             }
+            "--net-only" => {
+                net_only_flag = true;
+                i += 1;
+            }
+            "--allow-private-dns" => {
+                allow_private_dns_flag = true;
+                i += 1;
+            }
+            "--ready-file" => {
+                if (i + 1 < args.len()) {
+                    ready_file_opt = Some(args[i + 1].clone());
+                    i += 2;
+                }
+            }
             "--" => {
                 command_parts = args[i + 1..].to_vec();
                 break;
@@ -132,8 +260,7 @@ async fn async_main() {
     }
 
     if (config_path_str.is_empty()) {
-        eprintln!("Error: config path not specified.");
-        std::process::exit(1);
+        return Err("config path not specified.".to_string());
     }
 
     let config_path = Path::new(&config_path_str);
@@ -153,6 +280,11 @@ async fn async_main() {
     let mut config_ingress: Option<system::IngressConfig> = None;
     let mut config_replicas: Option<system::ReplicasConfig> = None;
     let mut config_replica_sandboxes: Option<Vec<u32>> = None;
+    let mut config_static: Option<system::StaticConfig> = None;
+    let mut config_isolation: Option<String> = None;
+    let mut config_egress_log_override: Option<PathBuf> = None;
+    let mut config_egress_bandwidth_kbps: Option<u32> = None;
+    let mut config_ingress_bandwidth_kbps: Option<u32> = None;
 
     let parent = config_path
         .parent()
@@ -178,14 +310,13 @@ async fn async_main() {
             webergency_stack_core::codec::json::from_str(&content).unwrap_or(ConfigValue::Null)
         };
 
-        if !instance_id_arg.is_empty() {
+        if !instance_id_arg.is_empty() && !net_only_flag {
             let entry = config.get(&instance_id_arg).unwrap_or(&ConfigValue::Null);
             if entry.is_null() {
-                eprintln!(
-                    "Error: instance ID '{}' not found in registry file '{}'.",
+                return Err(format!(
+                    "instance ID '{}' not found in registry file '{}'.",
                     instance_id_arg, config_path_str
-                );
-                std::process::exit(1);
+                ));
             }
 
             instance_id = instance_id_arg.clone();
@@ -281,6 +412,22 @@ async fn async_main() {
                     config_replicas = webergency_stack_core::codec::json::from_value(rep_val).ok();
                 }
 
+                if let Some(sc_val) = sb
+                    .get("staticConfig")
+                    .or_else(|| sb.get("static_config"))
+                {
+                    config_static = webergency_stack_core::codec::json::from_value(sc_val).ok();
+                }
+
+                if let Some(iso) = sb
+                    .get("isolation")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    config_isolation = Some(iso);
+                }
+
                 if let Some(sids_val) = sb
                     .get("replicaSandboxes")
                     .or_else(|| sb.get("replica_sandboxes"))
@@ -301,7 +448,28 @@ async fn async_main() {
 
             if let Some(n) = config.get("id").and_then(|v| v.as_str()) {
                 instance_id = n.to_string();
+            } else if !instance_id_arg.is_empty() {
+                instance_id = instance_id_arg.clone();
             }
+
+            if let Some(elp) = config
+                .get("egressLogPath")
+                .or_else(|| config.get("egress_log_path"))
+                .and_then(|v| v.as_str())
+                && !elp.trim().is_empty()
+            {
+                config_egress_log_override = Some(PathBuf::from(elp.trim()));
+            }
+            config_egress_bandwidth_kbps = config
+                .get("egressBandwidthKbps")
+                .or_else(|| config.get("egress_bandwidth_kbps"))
+                .and_then(|v| v.as_u64())
+                .map(|n| n as u32);
+            config_ingress_bandwidth_kbps = config
+                .get("ingressBandwidthKbps")
+                .or_else(|| config.get("ingress_bandwidth_kbps"))
+                .and_then(|v| v.as_u64())
+                .map(|n| n as u32);
 
             if let Some(c) = config.get("container") {
                 if let Some(r) = c.get("runtime").and_then(|v| v.as_str()) {
@@ -377,18 +545,12 @@ async fn async_main() {
                     config_runtime_image = img.to_string();
                 }
 
-                if let Some(doms) = config.get("domains").and_then(|v| v.as_array()) {
-                    config_domains = doms
-                        .iter()
-                        .map(|v| v.as_str().unwrap_or("").to_string())
-                        .collect();
+                let (doms, ips) = extract_flat_allowlists(&config);
+                if !doms.is_empty() {
+                    config_domains = doms;
                 }
-
-                if let Some(ips) = config.get("ips").and_then(|v| v.as_array()) {
-                    config_ips = ips
-                        .iter()
-                        .map(|v| v.as_str().unwrap_or("").to_string())
-                        .collect();
+                if !ips.is_empty() {
+                    config_ips = ips;
                 }
 
                 if let Some(ports) = config.get("ports").and_then(|v| v.as_object()) {
@@ -497,13 +659,9 @@ async fn async_main() {
         resolved_domains.push(resolved);
     }
     let whitelist_patterns = resolved_domains;
-    let sandbox_id = match sandbox_id_override.or(config_sandbox_id) {
-        Some(id) => id,
-        None => {
-            eprintln!("Error: sandboxId not specified");
-            std::process::exit(1);
-        }
-    };
+    let sandbox_id = sandbox_id_override
+        .or(config_sandbox_id)
+        .ok_or_else(|| "sandboxId not specified".to_string())?;
     let is_linux = std::env::consts::OS == "linux";
     let is_dry_run = dry_run_flag || !is_linux;
 
@@ -512,6 +670,24 @@ async fn async_main() {
     } else {
         format!("{}_{}", instance_id, suffix_arg)
     };
+
+    let daemon_config = system::load_daemon_config();
+    let container_tool = if daemon_config.runtime == "docker" {
+        "docker".to_string()
+    } else {
+        "podman".to_string()
+    };
+
+    // Validate (and if configured, prepare) isolation runtime BEFORE creating netns/veth/nftables
+    // or staging decrypted secrets in /dev/shm.
+    let instance_isolation =
+        system::parse_task_isolation(config_isolation.as_deref().unwrap_or("oci"))?;
+    if !is_dry_run && !net_only_flag {
+        system::ensure_isolation_ready(
+            instance_isolation,
+            daemon_config.task_policy.auto_install_isolation,
+        )?;
+    }
 
     let mut dns_port = 53;
 
@@ -532,6 +708,13 @@ async fn async_main() {
     println!("Allowed IP addresses: {}\n", config_ips.join(", "));
 
     println!("Setting up network namespaces and firewall rules...");
+
+    let mut resource_guard = SandboxResourceGuard::new(
+        effective_instance_id.clone(),
+        sandbox_id,
+        is_dry_run,
+        container_tool.clone(),
+    );
 
     if !is_dry_run {
         // Targeted check: remove colliding netns/tables if lingering (R12)
@@ -570,35 +753,38 @@ async fn async_main() {
         }
 
         // Fast zero-fork Netlink network setup (< 25ms)
-        if let Err(e) = system::setup_sandbox_network(&effective_instance_id, sandbox_id) {
-            eprintln!("Failed during sandbox network setup: {}", e);
-            let _ = system::teardown_sandbox_network(&effective_instance_id, sandbox_id);
-            std::process::exit(1);
+        resource_guard.network_created = true;
+        system::setup_sandbox_network(&effective_instance_id, sandbox_id)
+            .map_err(|e| format!("Failed during sandbox network setup: {}", e))?;
+
+        if (config_egress_bandwidth_kbps.is_some() || config_ingress_bandwidth_kbps.is_some())
+            && let Err(e) = system::apply_sandbox_bandwidth_limits(
+                &effective_instance_id,
+                sandbox_id,
+                config_egress_bandwidth_kbps,
+                config_ingress_bandwidth_kbps,
+            )
+        {
+            eprintln!(
+                "Warning: Failed to apply tc bandwidth limits for '{}': {}",
+                effective_instance_id, e
+            );
         }
 
         // Atomic nftables ruleset commit (< 2ms)
-        let nft_rules = match system::generate_nftables_rules(
+        let nft_rules = system::generate_nftables_rules(
             &effective_instance_id,
             sandbox_id,
             dns_port,
             &config_ips,
             config_vpn.as_ref(),
             &whitelist_patterns,
-        ) {
-            Ok(rules) => rules,
-            Err(e) => {
-                eprintln!("Failed to generate nftables ruleset: {}", e);
-                let _ = system::teardown_sandbox_network(&effective_instance_id, sandbox_id);
-                std::process::exit(1);
-            }
-        };
+        )
+        .map_err(|e| format!("Failed to generate nftables ruleset: {}", e))?;
 
-        if let Err(e) = system::apply_nftables_rules(&nft_rules) {
-            eprintln!("Failed to apply nftables ruleset: {}", e);
-            let _ = system::teardown_nftables_pod(&effective_instance_id);
-            let _ = system::teardown_sandbox_network(&effective_instance_id, sandbox_id);
-            std::process::exit(1);
-        }
+        resource_guard.nft_created = true;
+        system::apply_nftables_rules(&nft_rules)
+            .map_err(|e| format!("Failed to apply nftables ruleset: {}", e))?;
     } else {
         println!(
             "[DRY RUN] Simulating sandbox network and nftables rules for {}",
@@ -612,28 +798,27 @@ async fn async_main() {
         gw_ip.clone()
     };
     let listen_addr_str = format!("{}:{}", listen_host, dns_port);
-    let std_udp_socket = UdpSocket::bind(&listen_addr_str).expect("Failed to bind UDP DNS socket");
+    let std_udp_socket = UdpSocket::bind(&listen_addr_str)
+        .map_err(|e| format!("Failed to bind UDP DNS socket {}: {}", listen_addr_str, e))?;
     std_udp_socket
         .set_nonblocking(true)
-        .expect("Failed to set UDP DNS socket non-blocking");
+        .map_err(|e| format!("Failed to set UDP DNS socket non-blocking: {}", e))?;
     let udp_socket = Arc::new(
         webergency_stack_core::net::UdpSocket::from_std(std_udp_socket)
-            .expect("Failed to wrap UDP socket"),
+            .map_err(|e| format!("Failed to wrap UDP socket: {}", e))?,
     );
     let tcp_listener = webergency_stack_core::net::TcpListener::bind(&listen_addr_str)
-        .expect("Failed to bind TCP DNS listener");
+        .map_err(|e| format!("Failed to bind TCP DNS listener {}: {}", listen_addr_str, e))?;
     println!("DNS UDP+TCP Proxy listening on {}", listen_addr_str);
 
     let system_dns = get_system_dns();
     println!("Using upstream DNS server for relay: {}", system_dns);
-    let upstream_addr: std::net::SocketAddr = system_dns
-        .parse::<std::net::IpAddr>()
-        .map(|ip| std::net::SocketAddr::new(ip, 53))
-        .or_else(|_| format!("{}:53", system_dns).parse::<std::net::SocketAddr>())
-        .unwrap_or_else(|_| "8.8.8.8:53".parse().unwrap());
+    let upstream_addr = parse_upstream_dns_addr(&system_dns);
 
     let allowed_ips_set = Arc::new(Mutex::new(BoundedIpCache::new(5000, &config_ips)));
-    let egress_log_path = pod_dir.join("egress.log");
+    let egress_log_path = config_egress_log_override
+        .clone()
+        .unwrap_or_else(|| pod_dir.join("egress.log"));
 
     let p1 = std::path::PathBuf::from(&config_path_str);
     let p2 = if let Some(parent) = p1.parent() {
@@ -675,6 +860,8 @@ async fn async_main() {
         env_vars: env_vars.clone(),
         egress_log_path: egress_log_path.clone(),
         is_dry_run,
+        block_private_dns_answers: !allow_private_dns_flag,
+        explicit_allowed_ips: config_ips.clone(),
         semaphore: webergency_stack_core::rt::sync::Semaphore::new(64),
     });
 
@@ -759,6 +946,34 @@ async fn async_main() {
         });
     }
 
+    if let Some(ref ready_path_str) = ready_file_opt {
+        let ready_path = Path::new(ready_path_str);
+        if let Some(parent_dir) = ready_path.parent() {
+            let _ = fs::create_dir_all(parent_dir);
+        }
+        let tmp_ready = PathBuf::from(format!("{}.tmp", ready_path_str));
+        if fs::write(&tmp_ready, b"ready\n").is_ok() {
+            let _ = fs::rename(&tmp_ready, ready_path);
+        }
+    }
+
+    if net_only_flag {
+        println!(
+            "Network-only allowlist sandbox ready for '{}' (sandbox_id={}). Waiting for shutdown signal...",
+            effective_instance_id, sandbox_id
+        );
+        let shutdown = webergency_stack_core::sys::daemon::ShutdownCoordinator::new();
+        shutdown.install_signal_handlers();
+        let shutdown_token = shutdown.subscribe();
+        shutdown_token.wait_async().await;
+        println!(
+            "\nReceived shutdown signal. Tearing down network-only sandbox '{}'...",
+            effective_instance_id
+        );
+        // `resource_guard` Drop tears down nftables and netns cleanly.
+        return Ok(());
+    }
+
     let mut volume_flags = Vec::new();
     let mut custom_mounts_storage = false;
 
@@ -795,18 +1010,30 @@ async fn async_main() {
     let tmpfs_env_path = staged_env.as_ref().map(|s| s.path.clone());
 
     // --- Nginx reverse proxy setup ---
-    if !no_nginx_flag
-        && !config_ports.is_empty()
-        && let Some(nginx_config) = system::generate_nginx_config(
-            &instance_id,
-            sandbox_id,
-            &config_ports,
-            config_ingress.as_ref(),
-            config_replicas.as_ref(),
-            config_replica_sandboxes.as_deref(),
-        )
-    {
-        let _ = system::setup_nginx_proxy(&instance_id, &nginx_config);
+    if !no_nginx_flag && !config_ports.is_empty() {
+        let sb_for_nginx = system::SandboxRegistryConfig {
+            id: sandbox_id,
+            image: None,
+            command: Vec::new(),
+            allowed_ips: Vec::new(),
+            allowed_domains: Vec::new(),
+            ports: config_ports.clone(),
+            mounts: Vec::new(),
+            workdir: None,
+            vpn: None,
+            limits: None,
+            health_check: None,
+            ingress: config_ingress.clone(),
+            replicas: config_replicas.clone(),
+            replica_sandboxes: config_replica_sandboxes.clone(),
+            static_config: config_static.clone(),
+            isolation: config_isolation.clone(),
+        };
+        if let Some(nginx_config) =
+            system::generate_nginx_config_for_sandbox(&instance_id, &sb_for_nginx, &[])
+        {
+            let _ = system::setup_nginx_proxy(&instance_id, &nginx_config);
+        }
     }
 
     let replica_count = config_replicas
@@ -828,8 +1055,6 @@ async fn async_main() {
 
     let log_path = pod_dir.join("instance.log");
     write_log_marker(&log_path, "Instance started");
-
-    let mut children: Vec<std::process::Child> = Vec::new();
 
     if is_process_mode {
         for w in 0..replica_count {
@@ -882,7 +1107,7 @@ async fn async_main() {
 
                 let mut child_proc = cmd
                     .spawn()
-                    .expect("Failed to spawn local simulation worker process");
+                    .map_err(|e| format!("Failed to spawn local simulation worker process: {}", e))?;
                 let stdout = child_proc.stdout.take();
                 let stderr = child_proc.stderr.take();
                 spawn_log_forwarders(
@@ -891,17 +1116,11 @@ async fn async_main() {
                     log_path.clone(),
                     Some(format!("Worker {}", w)),
                 );
-                children.push(child_proc);
+                resource_guard.children.push(child_proc);
             } else {
-                let config = system::load_daemon_config();
-                let container_tool = if config.runtime == "docker" {
-                    "docker"
-                } else {
-                    "podman"
-                };
                 let container_name = format!("aether-{}", worker_name);
 
-                run_cmd_args(container_tool, &["rm", "-f", &container_name], is_dry_run);
+                run_cmd_args(&container_tool, &["rm", "-f", &container_name], is_dry_run);
 
                 let podman_args = get_podman_args(
                     sandbox_id,
@@ -916,6 +1135,7 @@ async fn async_main() {
                     Some(&worker_extra_envs),
                     Some(&container_name),
                     validated_workdir.as_deref(),
+                    instance_isolation,
                 );
 
                 println!(
@@ -926,14 +1146,15 @@ async fn async_main() {
                     podman_args.join(" ")
                 );
 
-                let mut child_proc = Command::new(container_tool)
+                let mut child_proc = Command::new(&container_tool)
                     .args(&podman_args)
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .spawn()
-                    .expect("Failed to spawn worker container sandbox");
+                    .map_err(|e| format!("Failed to spawn worker container sandbox: {}", e))?;
 
+                resource_guard.spawned_containers.push(container_name);
                 let stdout = child_proc.stdout.take();
                 let stderr = child_proc.stderr.take();
                 spawn_log_forwarders(
@@ -942,7 +1163,7 @@ async fn async_main() {
                     log_path.clone(),
                     Some(format!("Worker {}", w)),
                 );
-                children.push(child_proc);
+                resource_guard.children.push(child_proc);
             }
         }
     } else {
@@ -1005,21 +1226,15 @@ async fn async_main() {
 
             let mut child_proc = cmd
                 .spawn()
-                .expect("Failed to spawn local simulation process");
+                .map_err(|e| format!("Failed to spawn local simulation process: {}", e))?;
             let stdout = child_proc.stdout.take();
             let stderr = child_proc.stderr.take();
             spawn_log_forwarders(stdout, stderr, log_path.clone(), log_prefix);
-            children.push(child_proc);
+            resource_guard.children.push(child_proc);
         } else {
-            let config = system::load_daemon_config();
-            let container_tool = if config.runtime == "docker" {
-                "docker"
-            } else {
-                "podman"
-            };
             let container_name = format!("aether-{}", effective_instance_id);
 
-            run_cmd_args(container_tool, &["rm", "-f", &container_name], is_dry_run);
+            run_cmd_args(&container_tool, &["rm", "-f", &container_name], is_dry_run);
 
             let podman_args = get_podman_args(
                 sandbox_id,
@@ -1034,6 +1249,7 @@ async fn async_main() {
                 Some(&extra_envs),
                 None,
                 validated_workdir.as_deref(),
+                instance_isolation,
             );
 
             println!(
@@ -1043,29 +1259,24 @@ async fn async_main() {
                 podman_args.join(" ")
             );
 
-            let mut child_proc = Command::new(container_tool)
+            let mut child_proc = Command::new(&container_tool)
                 .args(&podman_args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
-                .expect("Failed to spawn container sandbox");
+                .map_err(|e| format!("Failed to spawn container sandbox: {}", e))?;
 
+            resource_guard.spawned_containers.push(container_name);
             let stdout = child_proc.stdout.take();
             let stderr = child_proc.stderr.take();
             spawn_log_forwarders(stdout, stderr, log_path.clone(), log_prefix);
-            children.push(child_proc);
+            resource_guard.children.push(child_proc);
         }
     }
 
     // Unlink decrypted tmpfs file from RAM once container tool has initialized
     if !is_dry_run && staged_env.is_some() {
-        let config = system::load_daemon_config();
-        let container_tool = if config.runtime == "docker" {
-            "docker"
-        } else {
-            "podman"
-        };
         let check_container = if is_process_mode {
             format!(
                 "aether-{}-{}",
@@ -1076,7 +1287,7 @@ async fn async_main() {
             format!("aether-{}", effective_instance_id)
         };
         for _ in 0..15 {
-            let status = Command::new(container_tool)
+            let status = Command::new(&container_tool)
                 .args([
                     "inspect",
                     "--format",
@@ -1089,7 +1300,8 @@ async fn async_main() {
             if status.is_ok_and(|s| s.success()) {
                 break;
             }
-            if children
+            if resource_guard
+                .children
                 .iter_mut()
                 .any(|c| matches!(c.try_wait(), Ok(Some(_))))
             {
@@ -1100,13 +1312,14 @@ async fn async_main() {
     }
     drop(staged_env);
 
+    let mut children = resource_guard.take_children();
     let instance_id_for_cleanup = effective_instance_id.clone();
     let log_path_for_cleanup = log_path.clone();
-    let cleanup = move || {
+    let cleanup = move |guard: &mut SandboxResourceGuard| {
         println!("\n--- Cleaning up sandbox resources ---");
 
         let config = system::load_daemon_config();
-        let container_tool = if config.runtime == "docker" {
+        let tool = if config.runtime == "docker" {
             "docker"
         } else {
             "podman"
@@ -1115,30 +1328,22 @@ async fn async_main() {
         if is_process_mode {
             for w in 0..replica_count {
                 let worker_container = format!("aether-{}-{}", instance_id_for_cleanup, w);
-                run_cmd_args(
-                    container_tool,
-                    &["stop", "-t", "1", &worker_container],
-                    is_dry_run,
-                );
-                run_cmd_args(container_tool, &["rm", "-f", &worker_container], is_dry_run);
+                run_cmd_args(tool, &["stop", "-t", "1", &worker_container], is_dry_run);
+                run_cmd_args(tool, &["rm", "-f", &worker_container], is_dry_run);
             }
         } else {
             let container_name = format!("aether-{}", instance_id_for_cleanup);
-            run_cmd_args(
-                container_tool,
-                &["stop", "-t", "1", &container_name],
-                is_dry_run,
-            );
-            run_cmd_args(container_tool, &["rm", "-f", &container_name], is_dry_run);
+            run_cmd_args(tool, &["stop", "-t", "1", &container_name], is_dry_run);
+            run_cmd_args(tool, &["rm", "-f", &container_name], is_dry_run);
         }
 
         if !is_dry_run {
             let _ = system::teardown_nftables_pod(&instance_id_for_cleanup);
             let _ = system::teardown_sandbox_network(&instance_id_for_cleanup, sandbox_id);
         }
+        guard.disarm();
         write_log_marker(&log_path_for_cleanup, "Instance stopped");
         println!("Cleanup completed. Exiting.");
-        std::process::exit(0);
     };
 
     let (wait_tx, wait_rx) = webergency_stack_core::rt::sync::oneshot::channel();
@@ -1234,8 +1439,8 @@ async fn async_main() {
         }
     }
 
-    cleanup();
-    write_log_marker(&log_path, "Instance stopped");
+    cleanup(&mut resource_guard);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1351,6 +1556,7 @@ mod tests {
             client_max_body_size: Some("50m".to_string()),
             proxy_timeout_seconds: Some(120),
             drain_timeout_seconds: Some(10),
+            security: None,
         };
 
         let conf = system::generate_nginx_config("inst123", 1, &ports, Some(&ingress), None, None)
@@ -1608,9 +1814,28 @@ mod tests {
             None,
             None,
             Some("/workspace"),
+            system::TaskIsolation::Oci,
         );
 
         assert!(args.windows(2).any(|w| w[0] == "-w" && w[1] == "/workspace"));
+        assert!(!args.iter().any(|a| a.starts_with("--runtime=")));
+
+        let krun_args = get_podman_args(
+            1,
+            "node:18",
+            &cmd,
+            &volumes,
+            "inst_krun",
+            "@corp/api",
+            "1.0.0",
+            None,
+            None,
+            None,
+            None,
+            Some("/workspace"),
+            system::TaskIsolation::Krun,
+        );
+        assert!(krun_args.contains(&"--runtime=krun".to_string()));
 
         assert!(args.contains(&"--security-opt=no-new-privileges".to_string()));
         assert!(args.contains(&"--cap-drop=ALL".to_string()));
@@ -1750,6 +1975,65 @@ mod tests {
             batch.contains(
                 "add element inet aether_pod_podv6 allowed_ports_v6 { 2001:db8::4 . 443 }"
             )
+        );
+    }
+
+    #[test]
+    fn test_parse_upstream_dns_addr_strips_ipv6_zone() {
+        assert_eq!(
+            parse_upstream_dns_addr("fe80::1%eth0"),
+            "[fe80::1]:53".parse::<std::net::SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_upstream_dns_addr("[fe80::1%en0]"),
+            "[fe80::1]:53".parse::<std::net::SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_upstream_dns_addr("2001:4860:4860::8888"),
+            "[2001:4860:4860::8888]:53"
+                .parse::<std::net::SocketAddr>()
+                .unwrap()
+        );
+        assert_eq!(
+            parse_upstream_dns_addr("127.0.0.53"),
+            "127.0.0.53:53".parse::<std::net::SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_upstream_dns_addr("not-an-ip"),
+            "8.8.8.8:53".parse::<std::net::SocketAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn test_extract_flat_allowlists_supports_camel_snake_and_legacy_keys() {
+        let camel: ConfigValue = webergency_stack_core::codec::json::from_str(
+            r#"{"allowedDomains":["api.example.com","*.cdn.net"],"allowedIPs":["1.1.1.1"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            extract_flat_allowlists(&camel),
+            (
+                vec!["api.example.com".to_string(), "*.cdn.net".to_string()],
+                vec!["1.1.1.1".to_string()]
+            )
+        );
+
+        let snake: ConfigValue = webergency_stack_core::codec::json::from_str(
+            r#"{"allowed_domains":["a.io"],"allowed_ips":["8.8.8.8"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            extract_flat_allowlists(&snake),
+            (vec!["a.io".to_string()], vec!["8.8.8.8".to_string()])
+        );
+
+        let legacy: ConfigValue = webergency_stack_core::codec::json::from_str(
+            r#"{"domains":["b.io"],"ips":["9.9.9.9"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            extract_flat_allowlists(&legacy),
+            (vec!["b.io".to_string()], vec!["9.9.9.9".to_string()])
         );
     }
 }

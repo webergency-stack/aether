@@ -77,6 +77,24 @@ pub struct SandboxRegistryConfig {
     pub ingress: Option<crate::system::manifest::IngressConfig>,
     pub replicas: Option<crate::system::manifest::ReplicasConfig>,
     pub replica_sandboxes: Option<Vec<u32>>,
+    pub static_config: Option<crate::system::manifest::StaticConfig>,
+    pub isolation: Option<String>,
+}
+
+impl SandboxRegistryConfig {
+    pub fn is_pure_static(&self) -> bool {
+        self.static_config
+            .as_ref()
+            .map(|s| s.mode == "static")
+            .unwrap_or(false)
+    }
+
+    pub fn has_static_assets(&self) -> bool {
+        self.static_config
+            .as_ref()
+            .map(|s| !s.routes.is_empty())
+            .unwrap_or(false)
+    }
 }
 
 impl ToJson for SandboxRegistryConfig {
@@ -95,7 +113,9 @@ impl ToJson for SandboxRegistryConfig {
             "healthCheck": self.health_check,
             "ingress": self.ingress,
             "replicas": self.replicas,
-            "replicaSandboxes": self.replica_sandboxes
+            "replicaSandboxes": self.replica_sandboxes,
+            "staticConfig": self.static_config,
+            "isolation": self.isolation
         })
     }
 }
@@ -120,6 +140,10 @@ impl FromJson for SandboxRegistryConfig {
             ingress: val.get_as_opt("ingress")?,
             replicas: val.get_as_opt("replicas")?,
             replica_sandboxes: val.get_as_opt("replicaSandboxes")?,
+            static_config: val
+                .get_as_opt("staticConfig")?
+                .or_else(|| val.get_as_opt("static_config").ok().flatten()),
+            isolation: val.get_as_opt("isolation")?,
         })
     }
 }
@@ -661,6 +685,8 @@ mod tests {
             ingress: None,
             replicas: None,
             replica_sandboxes: None,
+            static_config: None,
+            isolation: Some("krun".to_string()),
         };
         let encoded = sb.to_json();
         let decoded = SandboxRegistryConfig::from_json(&encoded).unwrap();

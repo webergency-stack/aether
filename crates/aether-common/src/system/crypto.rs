@@ -19,7 +19,6 @@ const SALT_LEN: usize = 16;
 const PBKDF2_ROUNDS: u32 = 100_000;
 
 static CACHED_MACHINE_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-static CACHED_MASTER_KEY: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
 
 pub fn get_master_key_path() -> PathBuf {
     if let Ok(path) = std::env::var("AETHER_MASTER_KEY_PATH") {
@@ -43,6 +42,74 @@ pub fn get_master_key_path() -> PathBuf {
     let fallback_dir = std::env::temp_dir().join("aether");
     let _ = fs::create_dir_all(&fallback_dir);
     fallback_dir.join("master.key")
+}
+
+fn write_master_key_atomic(path: &Path, key: &[u8]) -> Result<(), String> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed to create master key directory {:?}: {}", parent, e))?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("master.key");
+    let nonce_bytes = random_bytes(8)?;
+    let nonce = u64::from_ne_bytes(
+        nonce_bytes
+            .try_into()
+            .map_err(|_| "Failed to generate temp file nonce".to_string())?,
+    );
+    let tmp_path = parent.join(format!(".{}.tmp.{}.{}", file_name, std::process::id(), nonce));
+
+    let write_res: Result<(), String> = (|| {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("Failed to create temporary master key {:?}: {}", tmp_path, e))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+                format!(
+                    "Failed to set permissions on temporary master key {:?}: {}",
+                    tmp_path, e
+                )
+            })?;
+        }
+
+        file.write_all(key)
+            .and_then(|_| file.sync_all())
+            .map_err(|e| format!("Failed to write temporary master key {:?}: {}", tmp_path, e))?;
+        drop(file);
+
+        fs::rename(&tmp_path, path)
+            .map_err(|e| format!("Failed to commit master key to {:?}: {}", path, e))?;
+
+        #[cfg(unix)]
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+
+    write_res
 }
 
 pub fn get_or_create_master_key() -> Result<Vec<u8>, String> {
@@ -75,45 +142,17 @@ pub fn get_or_create_master_key() -> Result<Vec<u8>, String> {
                 return Ok(bytes);
             }
         }
+
+        return Err(format!(
+            "Master key file {:?} is invalid (expected 32 raw bytes or 64 hex chars)",
+            path
+        ));
     }
 
-    // Check cached fallback if disk write is not persistent
-    if let Ok(guard) = CACHED_MASTER_KEY.lock()
-        && let Some(ref k) = *guard
-    {
-        return Ok(k.clone());
-    }
-
-    // Generate new 32-byte key via core random_bytes
+    // Generate new 32-byte key via core random_bytes and persist atomically.
+    // Fail closed rather than silently falling back to an ephemeral RAM key.
     let key = random_bytes(32)?;
-
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-
-    if let Ok(mut file) = opts.open(&path) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-        }
-
-        let _ = file.write_all(&key);
-    }
-
-    if let Ok(mut guard) = CACHED_MASTER_KEY.lock() {
-        *guard = Some(key.clone());
-    }
-
+    write_master_key_atomic(&path, &key)?;
     Ok(key)
 }
 
@@ -486,4 +525,182 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_inline_secret_and_task_request_encryption_roundtrip() {
+        let mut req = crate::system::tasks::TaskRunRequest {
+            image: "python:3.12-slim".to_string(),
+            command: vec!["python3".to_string(), "app.py".to_string()],
+            ..Default::default()
+        };
+        req.env
+            .insert("OPENAI_API_KEY".to_string(), "sk-inline-secret-value-123".to_string());
+        req.env
+            .insert("PUBLIC_MODE".to_string(), "production".to_string());
+        req.secret_injections
+            .push(crate::system::secret_proxy::SecretInjectionSpec {
+                env_var: "STRIPE_SECRET".to_string(),
+                secret_value: "rk_live_super_secret_987".to_string(),
+                allowed_hosts: vec!["api.stripe.com".to_string()],
+                header_name: Some("Authorization".to_string()),
+                header_prefix: Some("Bearer ".to_string()),
+                base_url_env_var: None,
+            });
+
+        let enc_req = encrypt_task_request_secrets(&req).expect("encryption succeeds");
+        assert!(enc_req.env["OPENAI_API_KEY"].starts_with(INLINE_SECRET_PREFIX));
+        assert!(!enc_req.env["OPENAI_API_KEY"].contains("sk-inline-secret-value-123"));
+        assert_eq!(enc_req.env["PUBLIC_MODE"], "production");
+        assert!(enc_req.secret_injections[0].secret_value.starts_with(INLINE_SECRET_PREFIX));
+        assert!(!enc_req.secret_injections[0].secret_value.contains("rk_live_super_secret_987"));
+
+        // Encrypting twice must be idempotent
+        let enc_twice = encrypt_task_request_secrets(&enc_req).expect("re-encryption succeeds");
+        assert_eq!(enc_twice.env["OPENAI_API_KEY"], enc_req.env["OPENAI_API_KEY"]);
+
+        let dec_req = decrypt_task_request_secrets(&enc_req).expect("decryption succeeds");
+        assert_eq!(dec_req.env["OPENAI_API_KEY"], "sk-inline-secret-value-123");
+        assert_eq!(dec_req.env["PUBLIC_MODE"], "production");
+        assert_eq!(dec_req.secret_injections[0].secret_value, "rk_live_super_secret_987");
+
+        // Legacy plaintext passes through cleanly
+        assert_eq!(decrypt_inline_secret("legacy-plain").unwrap(), "legacy-plain");
+        assert_eq!(encrypt_inline_secret("").unwrap(), "");
+    }
+
+    #[test]
+    fn test_decrypt_task_request_secrets_fails_closed() {
+        // Corrupt env secret must return Err rather than leaving raw ciphertext
+        let mut bad_env_req = crate::system::tasks::TaskRunRequest {
+            image: "alpine:3.21".to_string(),
+            command: vec!["env".to_string()],
+            ..Default::default()
+        };
+        bad_env_req.env.insert(
+            "API_KEY".to_string(),
+            format!("{}deadbeefnotvalid", INLINE_SECRET_PREFIX),
+        );
+        let env_err = decrypt_task_request_secrets(&bad_env_req);
+        assert!(
+            env_err.is_err(),
+            "Corrupt encrypted env var must fail closed"
+        );
+        assert!(env_err.unwrap_err().contains("API_KEY"));
+
+        // Corrupt secret_injection must return Err rather than leaving raw ciphertext
+        let mut bad_inj_req = crate::system::tasks::TaskRunRequest {
+            image: "alpine:3.21".to_string(),
+            command: vec!["env".to_string()],
+            ..Default::default()
+        };
+        bad_inj_req
+            .secret_injections
+            .push(crate::system::secret_proxy::SecretInjectionSpec {
+                env_var: "STRIPE_SECRET".to_string(),
+                secret_value: format!("{}zzzz_not_hex", INLINE_SECRET_PREFIX),
+                allowed_hosts: vec!["api.stripe.com".to_string()],
+                header_name: Some("Authorization".to_string()),
+                header_prefix: Some("Bearer ".to_string()),
+                base_url_env_var: None,
+            });
+        let inj_err = decrypt_task_request_secrets(&bad_inj_req);
+        assert!(
+            inj_err.is_err(),
+            "Corrupt encrypted secret injection must fail closed"
+        );
+        assert!(inj_err.unwrap_err().contains("STRIPE_SECRET"));
+    }
+
+    #[test]
+    fn test_write_master_key_atomic_sets_0600_and_cleans_tmp() {
+        let dir = std::env::temp_dir().join(format!(
+            "aether_master_key_test_{}_{}",
+            std::process::id(),
+            crate::system::utils::generate_instance_id()
+        ));
+        let key_path = dir.join("master.key");
+        let key = [0xABu8; 32];
+
+        write_master_key_atomic(&key_path, &key).expect("atomic write should succeed");
+        assert_eq!(fs::read(&key_path).unwrap(), key);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // No temporary files left behind
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec!["master.key"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+pub const INLINE_SECRET_PREFIX: &str = "aether:enc:v1:";
+
+pub fn encrypt_inline_secret(plaintext: &str) -> Result<String, String> {
+    if plaintext.is_empty() || plaintext.starts_with(INLINE_SECRET_PREFIX) {
+        return Ok(plaintext.to_string());
+    }
+    let key = get_active_host_key()?;
+    let bytes = encrypt_secrets(plaintext, &key)?;
+    Ok(format!("{}{}", INLINE_SECRET_PREFIX, to_hex(&bytes)))
+}
+
+pub fn decrypt_inline_secret(stored: &str) -> Result<String, String> {
+    let Some(hex_payload) = stored.strip_prefix(INLINE_SECRET_PREFIX) else {
+        return Ok(stored.to_string());
+    };
+    let bytes = from_hex(hex_payload).map_err(|e| format!("Invalid encrypted secret hex: {}", e))?;
+    let key = get_active_host_key()?;
+    decrypt_secrets(&bytes, &key)
+}
+
+pub fn encrypt_task_request_secrets(
+    req: &crate::system::tasks::TaskRunRequest,
+) -> Result<crate::system::tasks::TaskRunRequest, String> {
+    let mut out = req.clone();
+    for (k, v) in out.env.iter_mut() {
+        if crate::system::policy::is_sensitive_env_key(k) && !v.is_empty() {
+            *v = encrypt_inline_secret(v)?;
+        }
+    }
+    for spec in out.secret_injections.iter_mut() {
+        if !spec.secret_value.is_empty() {
+            spec.secret_value = encrypt_inline_secret(&spec.secret_value)?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn decrypt_task_request_secrets(
+    req: &crate::system::tasks::TaskRunRequest,
+) -> Result<crate::system::tasks::TaskRunRequest, String> {
+    let mut out = req.clone();
+    for (k, v) in out.env.iter_mut() {
+        if crate::system::policy::is_sensitive_env_key(k)
+            && v.starts_with(INLINE_SECRET_PREFIX)
+        {
+            *v = decrypt_inline_secret(v)
+                .map_err(|e| format!("Failed to decrypt secret env var '{}': {}", k, e))?;
+        }
+    }
+    for spec in out.secret_injections.iter_mut() {
+        if spec.secret_value.starts_with(INLINE_SECRET_PREFIX) {
+            spec.secret_value = decrypt_inline_secret(&spec.secret_value).map_err(|e| {
+                format!(
+                    "Failed to decrypt secret injection '{}': {}",
+                    spec.env_var, e
+                )
+            })?;
+        }
+    }
+    Ok(out)
 }

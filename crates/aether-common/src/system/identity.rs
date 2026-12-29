@@ -3,7 +3,10 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static IDENTITY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use webergency_stack_core::codec::{ConfigValue, FromJson, ToJson};
 pub use webergency_stack_core::security::auth::{
@@ -879,14 +882,22 @@ fn load_json<T: FromJson + Default>(path: &Path) -> Result<T, String> {
 }
 
 fn save_json<T: ToJson>(path: &Path, value: &T) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     let raw = webergency_stack_core::codec::json::to_vec(value);
-    let tmp = path.with_extension("json.tmp");
-    {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("identity.json");
+    let seq = IDENTITY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> Result<(), String> {
         let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -895,10 +906,29 @@ fn save_json<T: ToJson>(path: &Path, value: &T) -> Result<(), String> {
         let mut file = options
             .open(&tmp)
             .map_err(|e| format!("open {}: {e}", tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
+        }
         file.write_all(&raw)
             .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
+        drop(file);
+        fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+        #[cfg(unix)]
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
+    write_res
 }
 
 pub fn default_identity_dir() -> PathBuf {
@@ -1163,5 +1193,27 @@ mod tests {
         let hash = hash_password("correct-horse").unwrap();
         assert!(hash.starts_with("$argon2id$"));
         assert!(hash.contains("m=19456,t=2,p=1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_json_uses_0600_and_leaves_no_temp_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "aether-identity-save-{}-{}",
+            std::process::id(),
+            new_session_id()
+        ));
+        let path = dir.join("users.json");
+        save_json(&path, &UserFile::default()).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec!["users.json".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

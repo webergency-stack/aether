@@ -10,6 +10,7 @@ use webergency_stack_core::codec::{ConfigValue, ToJson, json as json_codec, yaml
 mod capabilities;
 mod client;
 mod editor;
+mod mcp;
 mod terminal;
 mod types;
 
@@ -195,6 +196,20 @@ fn build_cli_app() -> CliApp {
             "Instance ID or pod name (required)",
         ))
         .with_example("aether disable pod-test"),
+    )
+    .with_command(
+        CommandSpec::new("remove", "Remove a pod instance and its registration")
+            .with_aliases(["rm"])
+            .with_category("Instance Management")
+            .with_description(
+                "Remove an instance container pod and unregister it from the daemon.",
+            )
+            .with_arg(ArgSpec::required(
+                "id_or_name",
+                "Instance ID or pod name (required)",
+            ))
+            .with_example("aether remove pod-test")
+            .with_example("aether rm sbkfkv"),
     )
     .with_command(
         CommandSpec::new(
@@ -559,6 +574,26 @@ fn build_cli_app() -> CliApp {
     )
     .with_command(
         CommandSpec::new(
+            "runtime",
+            "Inspect or install task isolation runtimes (gvisor, krun)",
+        )
+        .with_category("Daemon Lifecycle & System")
+        .with_description(
+            "Inspect availability and registration status of OCI, gVisor (runsc), and libkrun (crun-krun) isolation runtimes, or install gvisor/krun via the daemon.",
+        )
+        .with_arg(ArgSpec::required("action", "status | install"))
+        .with_arg(ArgSpec::optional(
+            "isolation",
+            "gvisor | krun (required for install)",
+        ))
+        .with_flag(FlagSpec::boolean(None, "json", "Output JSON"))
+        .with_example("aether runtime status")
+        .with_example("aether runtime status --json")
+        .with_example("aether runtime install gvisor")
+        .with_example("aether runtime install krun"),
+    )
+    .with_command(
+        CommandSpec::new(
             "dev",
             "Create a custom OCI/dev container with repo bind mounts & egress filtering",
         )
@@ -702,6 +737,245 @@ fn build_cli_app() -> CliApp {
         ))
         .with_example("aether shell")
         .with_example("aether shell -- npm test"),
+    )
+    .with_command(
+        CommandSpec::new(
+            "run",
+            "Run a one-shot ephemeral task sandbox and discard it immediately after completion",
+        )
+        .with_category("Agentic Tasks")
+        .with_flag(FlagSpec::value(None, "image", "ref", "OCI container image (overrides template/capabilities)"))
+        .with_flag(FlagSpec::value(None, "template", "name", "Named sandbox template (e.g. minimal, python, node, browser)"))
+        .with_flag(FlagSpec::value(None, "cap", "capability", "Required capability tag (repeatable; auto-selects lightest matching template)"))
+        .with_flag(FlagSpec::value(None, "id", "task_id", "Optional task identifier"))
+        .with_flag(FlagSpec::value(
+            None,
+            "allow",
+            "domain_or_ip",
+            "Allow outbound domain or IP/CIDR (repeatable; offline by default)",
+        ))
+        .with_flag(FlagSpec::value(
+            None,
+            "mount",
+            "host:container[:opts]",
+            "Bind mount host path into container (repeatable)",
+        ))
+        .with_flag(FlagSpec::value(
+            None,
+            "env",
+            "K=V",
+            "Environment variable (repeatable)",
+        ))
+        .with_flag(FlagSpec::value(
+            None,
+            "file",
+            "dest=local_src",
+            "Inject local file into /workspace/<dest> (repeatable)",
+        ))
+        .with_flag(FlagSpec::value(
+            None,
+            "collect",
+            "rel_path",
+            "Collect artifact from /workspace/<rel_path> before teardown (repeatable)",
+        ))
+        .with_flag(FlagSpec::value(None, "workdir", "path", "Container workdir (default: /workspace)"))
+        .with_flag(FlagSpec::value(None, "cpu", "cores", "CPU limit (default: 1.0)"))
+        .with_flag(FlagSpec::value(None, "memory", "size", "Memory limit (default: 512m)"))
+        .with_flag(FlagSpec::value(None, "timeout", "secs", "Execution timeout in seconds (default: 120)"))
+        .with_flag(FlagSpec::boolean(None, "read-only", "Mount container rootfs read-only with tmpfs /tmp"))
+        .with_flag(FlagSpec::value(None, "isolation", "mode", "Isolation runtime: oci | gvisor | krun"))
+        .with_flag(FlagSpec::value(None, "stdin", "text", "UTF-8 text piped to command stdin"))
+        .with_flag(FlagSpec::boolean(None, "stream", "Stream stdout/stderr live via NDJSON"))
+        .with_flag(FlagSpec::boolean(None, "json", "Output result as JSON"))
+        .with_example("aether run --image python:3.12-slim -- python3 -c \"print(2+2)\"")
+        .with_example("aether run --image node:22-alpine --allow registry.npmjs.org --file script.js=./script.js -- node script.js"),
+    )
+    .with_command(
+        CommandSpec::new(
+            "task",
+            "Manage multi-step ephemeral task-bound sandbox sessions",
+        )
+        .with_category("Agentic Tasks")
+        .with_arg(ArgSpec::required("action", "create | exec | templates | ls | rm | shell | upload | download | fork | preview | preview-stop"))
+        .with_arg(ArgSpec::optional("task_id", "Task session ID"))
+        .with_flag(FlagSpec::value(None, "image", "ref", "OCI container image (for create; overrides template/capabilities)"))
+        .with_flag(FlagSpec::value(None, "template", "name", "Named sandbox template (for create)"))
+        .with_flag(FlagSpec::value(None, "cap", "capability", "Required capability tag (for create; repeatable)"))
+        .with_flag(FlagSpec::value(None, "id", "task_id", "Optional task identifier (for create)"))
+        .with_flag(FlagSpec::value(None, "allow", "domain_or_ip", "Allow outbound domain or IP/CIDR (for create)"))
+        .with_flag(FlagSpec::value(None, "isolation", "mode", "Isolation runtime: oci | gvisor | krun (for create)"))
+        .with_flag(FlagSpec::value(None, "ttl", "secs", "Max session lifetime in seconds (default: 900)"))
+        .with_flag(FlagSpec::value(None, "idle", "secs", "Max idle lifetime in seconds (default: 300)"))
+        .with_flag(FlagSpec::value(None, "stdin", "text", "UTF-8 text piped to command stdin (for exec)"))
+        .with_flag(FlagSpec::boolean(None, "read-only", "Mount rootfs read-only (for create)"))
+        .with_flag(FlagSpec::boolean(None, "archive", "Download as .tar.gz archive (for download)"))
+        .with_flag(FlagSpec::boolean(None, "stream", "Stream output live (for exec)"))
+        .with_flag(FlagSpec::boolean(None, "json", "Output JSON"))
+        .with_example("aether task create --image python:3.12-slim --isolation gvisor --ttl 600")
+        .with_example("aether task exec task_abcd1234 -- python3 -V")
+        .with_example("aether task shell task_abcd1234")
+        .with_example("aether task upload task_abcd1234 ./repo .")
+        .with_example("aether task download task_abcd1234 dist ./dist.tar.gz --archive")
+        .with_example("aether task ls")
+        .with_example("aether task rm task_abcd1234"),
+    )
+    .with_command(
+        CommandSpec::new(
+            "job",
+            "Submit and manage asynchronous sandbox jobs",
+        )
+        .with_category("Agentic Tasks")
+        .with_arg(ArgSpec::required("action", "submit | list | get | logs | cancel | delete"))
+        .with_arg(ArgSpec::optional("job_id", "Job ID"))
+        .with_flag(FlagSpec::value(None, "image", "ref", "OCI image"))
+        .with_flag(FlagSpec::value(None, "template", "name", "Named sandbox template"))
+        .with_flag(FlagSpec::value(None, "cap", "capability", "Required capability tag (repeatable)"))
+        .with_flag(FlagSpec::value(None, "env", "K=V", "Environment variable (repeatable)"))
+        .with_flag(FlagSpec::value(None, "allow", "domain_or_ip", "Allow outbound domain or IP/CIDR (repeatable)"))
+        .with_flag(FlagSpec::value(None, "isolation", "mode", "Isolation runtime: oci | gvisor | krun"))
+        .with_flag(FlagSpec::value(None, "cpu", "cores", "CPU limit (e.g. 1.0)"))
+        .with_flag(FlagSpec::value(None, "memory", "size", "Memory limit (e.g. 512m)"))
+        .with_flag(FlagSpec::value(None, "timeout", "secs", "Execution timeout in seconds"))
+        .with_flag(FlagSpec::boolean(None, "read-only", "Mount container rootfs read-only"))
+        .with_flag(FlagSpec::value(None, "retries", "n", "Max retry attempts (0-10)"))
+        .with_flag(FlagSpec::value(None, "retry-backoff", "secs", "Base retry backoff in seconds (1-300)"))
+        .with_flag(FlagSpec::value(None, "priority", "n", "Job priority (higher runs first)"))
+        .with_flag(FlagSpec::value(None, "idempotency-key", "key", "Idempotency key"))
+        .with_flag(FlagSpec::value(None, "webhook-url", "url", "HMAC-signed completion webhook URL"))
+        .with_flag(FlagSpec::value(None, "webhook-secret", "secret", "HMAC signing secret"))
+        .with_flag(FlagSpec::value(None, "status", "state", "Filter status (for list)"))
+        .with_flag(FlagSpec::boolean(None, "json", "Output JSON"))
+        .with_example("aether job submit --template python --retries 2 -- python3 -c 'print(1)'")
+        .with_example("aether job list"),
+    )
+    .with_command(
+        CommandSpec::new(
+            "schedule",
+            "Manage recurring cron schedules for sandbox jobs",
+        )
+        .with_category("Agentic Tasks")
+        .with_arg(ArgSpec::required("action", "create | list | get | pause | resume | trigger | delete"))
+        .with_arg(ArgSpec::optional("schedule_id", "Schedule ID"))
+        .with_flag(FlagSpec::value(None, "name", "name", "Schedule display name"))
+        .with_flag(FlagSpec::value(None, "cron", "expr", "5-field cron expression or @hourly/@daily/@every_5m"))
+        .with_flag(FlagSpec::value(None, "timezone", "tz", "IANA timezone (e.g. Europe/Prague) or UTC/offset (alias: --tz)"))
+        .with_flag(FlagSpec::value(None, "template", "name", "Named sandbox template"))
+        .with_flag(FlagSpec::value(None, "image", "ref", "OCI image"))
+        .with_flag(FlagSpec::value(None, "cap", "capability", "Required capability tag (repeatable)"))
+        .with_flag(FlagSpec::value(None, "env", "K=V", "Environment variable (repeatable)"))
+        .with_flag(FlagSpec::value(None, "allow", "domain_or_ip", "Allow outbound domain or IP/CIDR (repeatable)"))
+        .with_flag(FlagSpec::value(None, "isolation", "mode", "Isolation runtime: oci | gvisor | krun"))
+        .with_flag(FlagSpec::value(None, "cpu", "cores", "CPU limit (e.g. 1.0)"))
+        .with_flag(FlagSpec::value(None, "memory", "size", "Memory limit (e.g. 512m)"))
+        .with_flag(FlagSpec::value(None, "timeout", "secs", "Execution timeout in seconds"))
+        .with_flag(FlagSpec::boolean(None, "read-only", "Mount container rootfs read-only"))
+        .with_flag(FlagSpec::value(None, "overlap", "policy", "Overlap policy: skip | queue | cancel_previous"))
+        .with_flag(FlagSpec::value(None, "retries", "n", "Max retry attempts (0-10)"))
+        .with_flag(FlagSpec::value(None, "retry-backoff", "secs", "Base retry backoff in seconds (1-300)"))
+        .with_flag(FlagSpec::value(None, "webhook-url", "url", "HMAC-signed completion webhook URL"))
+        .with_flag(FlagSpec::value(None, "webhook-secret", "secret", "HMAC signing secret"))
+        .with_example("aether schedule create --name nightly --cron @daily --template python -- python3 job.py"),
+    )
+    .with_command(
+        CommandSpec::new(
+            "usage",
+            "Show tenant-scoped sandbox & job usage metering and live quota status",
+        )
+        .with_category("Agentic Tasks")
+        .with_flag(FlagSpec::value(None, "tenant", "id", "Filter by tenant ID"))
+        .with_example("aether usage"),
+    )
+    .with_command(
+        CommandSpec::new(
+            "receipts",
+            "List recent immutable sandbox/job execution compliance receipts",
+        )
+        .with_category("Agentic Tasks")
+        .with_flag(FlagSpec::value(None, "tenant", "id", "Filter by tenant ID"))
+        .with_flag(FlagSpec::value(None, "limit", "n", "Max receipts to return (default: 50)"))
+        .with_example("aether receipts --limit 25"),
+    )
+    .with_command(
+        CommandSpec::new(
+            "mcp",
+            "Run a stdio Model Context Protocol (MCP) server exposing Aether sandboxes as tools",
+        )
+        .with_category("Agentic Tasks")
+        .with_flag(FlagSpec::value(None, "url", "base_url", "Override Aether daemon API URL"))
+        .with_flag(FlagSpec::value(Some('t'), "token", "token", "API bearer token"))
+        .with_example("aether mcp"),
+    )
+    .with_command(
+        CommandSpec::new(
+            "doctor",
+            "Run preflight host and daemon diagnostics (binaries, runtimes, systemd, permissions, disk)",
+        )
+        .with_category("System & Administration")
+        .with_flag(FlagSpec::boolean(None, "json", "Output raw JSON report"))
+        .with_flag(FlagSpec::boolean(None, "local", "Run checks locally without querying daemon API"))
+        .with_flag(token_flag())
+        .with_example("aether doctor")
+        .with_example("aether doctor --local --json"),
+    )
+    .with_command(
+        CommandSpec::new(
+            "gc",
+            "Reclaim stale task containers, netns, nft tables, static temp dirs, and orphaned job logs",
+        )
+        .with_category("System & Administration")
+        .with_flag(FlagSpec::boolean(None, "dry-run", "Preview items to remove without deleting"))
+        .with_flag(FlagSpec::boolean(None, "json", "Output raw JSON report"))
+        .with_flag(token_flag())
+        .with_example("aether gc --dry-run")
+        .with_example("aether gc --json"),
+    )
+    .with_command(
+        CommandSpec::new(
+            "ingress",
+            "Inspect native :80/:443 TLS ingress status, routes, and built-in Root CA",
+        )
+        .with_category("System & Administration")
+        .with_description(
+            "Manage aether-ingress routes (status, route add/remove, ca-cert) including L7 HTTP/HTTPS upstreams and L4 SNI TLS passthrough.",
+        )
+        .with_arg(ArgSpec::required("subcommand", "status | route | ca-cert"))
+        .with_arg(ArgSpec::optional("action", "add | remove (for 'route')"))
+        .with_arg(ArgSpec::optional("host", "Hostname or wildcard pattern (e.g. atlas.example.com)"))
+        .with_arg(ArgSpec::optional("upstream", "Upstream URL (http://, https://, or tcp://)"))
+        .with_flag(FlagSpec::boolean(
+            None,
+            "tls-passthrough",
+            "Enable L4 SNI TLS passthrough instead of terminating TLS at ingress",
+        ))
+        .with_flag(FlagSpec::value(
+            None,
+            "cert-mode",
+            "mode",
+            "Certificate mode override: auto | acme | custom | self_ca",
+        ))
+        .with_flag(FlagSpec::value(
+            None,
+            "static-root",
+            "dir",
+            "Serve static assets from absolute directory <dir>",
+        ))
+        .with_flag(FlagSpec::boolean(
+            None,
+            "insecure-upstream",
+            "Skip TLS verification when connecting to an HTTPS upstream",
+        ))
+        .with_flag(FlagSpec::boolean(
+            None,
+            "no-websocket",
+            "Disable WebSocket Upgrade tunneling on this route",
+        ))
+        .with_flag(FlagSpec::boolean(None, "json", "Output raw JSON"))
+        .with_flag(token_flag())
+        .with_example("aether ingress status")
+        .with_example("aether ingress route add atlas.example.com http://127.0.0.1:7443")
+        .with_example("aether ingress route add atlas.example.com tcp://127.0.0.1:7443 --tls-passthrough")
+        .with_example("aether ingress route remove atlas.example.com")
+        .with_example("aether ingress ca-cert"),
     )
     .with_standard_admin_commands()
 }
@@ -874,6 +1148,7 @@ fn handle_subcommands(args: &[String]) -> bool {
                 &spec.ports,
                 &spec.allowed_domains,
                 &spec.allowed_ips,
+                None,
                 start,
             ) {
                 Ok(created_id) => {
@@ -1054,6 +1329,7 @@ fn handle_subcommands(args: &[String]) -> bool {
             let mut ports = std::collections::HashMap::new();
             let mut allowed_domains: Vec<String> = Vec::new();
             let mut allowed_ips: Vec<String> = Vec::new();
+            let mut isolation: Option<String> = None;
             let mut start = true;
             let mut custom_token: Option<String> = None;
 
@@ -1117,6 +1393,10 @@ fn handle_subcommands(args: &[String]) -> bool {
                     "--no-start" => {
                         start = false;
                         i += 1;
+                    }
+                    "--isolation" if i + 1 < flag_slice.len() => {
+                        isolation = Some(flag_slice[i + 1].clone());
+                        i += 2;
                     }
                     "--token" | "-t" if i + 1 < flag_slice.len() => {
                         custom_token = Some(flag_slice[i + 1].clone());
@@ -1202,6 +1482,7 @@ fn handle_subcommands(args: &[String]) -> bool {
                 &ports,
                 &allowed_domains,
                 &allowed_ips,
+                isolation.as_deref(),
                 start,
             ) {
                 Ok(created_id) => {
@@ -1218,6 +1499,1228 @@ fn handle_subcommands(args: &[String]) -> bool {
                     eprintln!("Failed to create custom dev container: {}", e);
                     std::process::exit(1);
                 }
+            }
+        }
+        "run" => {
+            if args.iter().any(|a| a == "-h" || a == "--help") {
+                print_subcommand_help("run");
+                std::process::exit(0);
+            }
+            let dashdash = args.iter().position(|a| a == "--");
+            let flag_slice = dashdash.map(|i| &args[2..i]).unwrap_or(&args[2..]);
+            let command: Vec<String> = match dashdash {
+                Some(idx) if idx + 1 < args.len() => args[idx + 1..].to_vec(),
+                _ => Vec::new(),
+            };
+            let mut req = aether_common::system::TaskRunRequest {
+                command,
+                ..Default::default()
+            };
+            let mut cpu_opt: Option<f64> = None;
+            let mut mem_opt: Option<String> = None;
+            let mut stream = false;
+            let mut as_json = false;
+            let mut custom_token: Option<String> = None;
+            let cwd = std::env::current_dir().unwrap_or_default();
+
+            let mut i = 0;
+            while i < flag_slice.len() {
+                match flag_slice[i].as_str() {
+                    "--image" if i + 1 < flag_slice.len() => {
+                        req.image = flag_slice[i + 1].clone();
+                        i += 2;
+                    }
+                    "--template" if i + 1 < flag_slice.len() => {
+                        req.template = Some(flag_slice[i + 1].clone());
+                        i += 2;
+                    }
+                    "--cap" | "--capability" if i + 1 < flag_slice.len() => {
+                        req.capabilities.push(flag_slice[i + 1].clone());
+                        i += 2;
+                    }
+                    "--id" if i + 1 < flag_slice.len() => {
+                        req.id = Some(flag_slice[i + 1].clone());
+                        i += 2;
+                    }
+                    "--allow" if i + 1 < flag_slice.len() => {
+                        let entry = flag_slice[i + 1].trim().to_string();
+                        if aether_common::system::is_ip_or_cidr(&entry) {
+                            req.allowed_ips.push(entry);
+                        } else {
+                            req.allowed_domains.push(entry);
+                        }
+                        i += 2;
+                    }
+                    "--mount" if i + 1 < flag_slice.len() => {
+                        match expand_relative_mount(&flag_slice[i + 1], &cwd) {
+                            Ok(m) => req.mounts.push(m),
+                            Err(e) => {
+                                eprintln!("Invalid --mount '{}': {}", flag_slice[i + 1], e);
+                                std::process::exit(1);
+                            }
+                        }
+                        i += 2;
+                    }
+                    "--env" if i + 1 < flag_slice.len() => {
+                        if let Some((k, v)) = flag_slice[i + 1].split_once('=') {
+                            req.env.insert(k.to_string(), v.to_string());
+                        } else {
+                            eprintln!("Invalid --env format '{}' (expected K=V)", flag_slice[i + 1]);
+                            std::process::exit(1);
+                        }
+                        i += 2;
+                    }
+                    "--file" if i + 1 < flag_slice.len() => {
+                        if let Some((dest, src)) = flag_slice[i + 1].split_once('=') {
+                            let content = match std::fs::read_to_string(src) {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    eprintln!("Failed to read --file source '{}': {}", src, e);
+                                    std::process::exit(1);
+                                }
+                            };
+                            req.files.insert(dest.to_string(), content);
+                        } else {
+                            eprintln!("Invalid --file format '{}' (expected dest=local_src)", flag_slice[i + 1]);
+                            std::process::exit(1);
+                        }
+                        i += 2;
+                    }
+                    "--collect" if i + 1 < flag_slice.len() => {
+                        req.collect_files.push(flag_slice[i + 1].clone());
+                        i += 2;
+                    }
+                    "--workdir" if i + 1 < flag_slice.len() => {
+                        req.workdir = Some(flag_slice[i + 1].clone());
+                        i += 2;
+                    }
+                    "--cpu" if i + 1 < flag_slice.len() => {
+                        cpu_opt = flag_slice[i + 1].parse::<f64>().ok();
+                        i += 2;
+                    }
+                    "--memory" if i + 1 < flag_slice.len() => {
+                        mem_opt = Some(flag_slice[i + 1].clone());
+                        i += 2;
+                    }
+                    "--timeout" if i + 1 < flag_slice.len() => {
+                        req.timeout_seconds = flag_slice[i + 1].parse::<u64>().ok();
+                        i += 2;
+                    }
+                    "--read-only" => {
+                        req.read_only_rootfs = Some(true);
+                        i += 1;
+                    }
+                    "--isolation" if i + 1 < flag_slice.len() => {
+                        req.isolation = Some(flag_slice[i + 1].clone());
+                        i += 2;
+                    }
+                    "--stdin" if i + 1 < flag_slice.len() => {
+                        req.stdin = Some(flag_slice[i + 1].clone());
+                        i += 2;
+                    }
+                    "--stream" => {
+                        stream = true;
+                        i += 1;
+                    }
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    "-t" | "--token" if i + 1 < flag_slice.len() => {
+                        custom_token = Some(flag_slice[i + 1].clone());
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("Unknown argument for 'aether run': {}", other);
+                        std::process::exit(1);
+                    }
+                }
+            }
+            if (req.image.trim().is_empty()
+                && req.template.as_deref().map(str::trim).unwrap_or("").is_empty()
+                && req.capabilities.is_empty())
+                || req.command.is_empty()
+            {
+                eprintln!("Usage: aether run (--template <name> | --cap <cap> | --image <ref>) [options] -- <command...>");
+                std::process::exit(1);
+            }
+            if cpu_opt.is_some() || mem_opt.is_some() {
+                req.limits = Some(aether_common::system::PodLimits {
+                    cpu: cpu_opt,
+                    memory: mem_opt,
+                });
+            }
+
+            let client = client::DaemonClient::with_token(custom_token);
+            let res = if stream && !as_json {
+                client.run_task_stream(&req, |kind, data| {
+                    if kind == "stderr" {
+                        eprint!("{}", data);
+                    } else {
+                        print!("{}", data);
+                    }
+                })
+            } else {
+                client.run_task(&req)
+            };
+            match res {
+                Ok(r) => {
+                    if as_json {
+                        println!("{}", webergency_stack_core::codec::json::to_string_pretty(&r.to_json()));
+                    } else if !stream {
+                        if !r.stdout.is_empty() {
+                            print!("{}", r.stdout);
+                        }
+                        if !r.stderr.is_empty() {
+                            eprint!("{}", r.stderr);
+                        }
+                    }
+                    std::process::exit(if r.timed_out { 124 } else { r.exit_code });
+                }
+                Err(e) => {
+                    eprintln!("Task run failed: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "task" => {
+            if args.len() < 3 || args.iter().any(|a| a == "-h" || a == "--help") {
+                print_subcommand_help("task");
+                std::process::exit(if args.len() < 3 { 1 } else { 0 });
+            }
+            let sub = args[2].as_str();
+            let cwd = std::env::current_dir().unwrap_or_default();
+            match sub {
+                "create" => {
+                    let mut req = aether_common::system::TaskCreateRequest::default();
+                    let mut cpu_opt: Option<f64> = None;
+                    let mut mem_opt: Option<String> = None;
+                    let mut as_json = false;
+                    let mut custom_token: Option<String> = None;
+                    let mut i = 3;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--image" if i + 1 < args.len() => {
+                                req.image = args[i + 1].clone();
+                                i += 2;
+                            }
+                            "--template" if i + 1 < args.len() => {
+                                req.template = Some(args[i + 1].clone());
+                                i += 2;
+                            }
+                            "--cap" | "--capability" if i + 1 < args.len() => {
+                                req.capabilities.push(args[i + 1].clone());
+                                i += 2;
+                            }
+                            "--id" if i + 1 < args.len() => {
+                                req.id = Some(args[i + 1].clone());
+                                i += 2;
+                            }
+                            "--allow" if i + 1 < args.len() => {
+                                let entry = args[i + 1].trim().to_string();
+                                if aether_common::system::is_ip_or_cidr(&entry) {
+                                    req.allowed_ips.push(entry);
+                                } else {
+                                    req.allowed_domains.push(entry);
+                                }
+                                i += 2;
+                            }
+                            "--mount" if i + 1 < args.len() => {
+                                match expand_relative_mount(&args[i + 1], &cwd) {
+                                    Ok(m) => req.mounts.push(m),
+                                    Err(e) => {
+                                        eprintln!("Invalid --mount '{}': {}", args[i + 1], e);
+                                        std::process::exit(1);
+                                    }
+                                }
+                                i += 2;
+                            }
+                            "--env" if i + 1 < args.len() => {
+                                if let Some((k, v)) = args[i + 1].split_once('=') {
+                                    req.env.insert(k.to_string(), v.to_string());
+                                }
+                                i += 2;
+                            }
+                            "--file" if i + 1 < args.len() => {
+                                if let Some((dest, src)) = args[i + 1].split_once('=')
+                                    && let Ok(c) = std::fs::read_to_string(src)
+                                {
+                                    req.files.insert(dest.to_string(), c);
+                                }
+                                i += 2;
+                            }
+                            "--workdir" if i + 1 < args.len() => {
+                                req.workdir = Some(args[i + 1].clone());
+                                i += 2;
+                            }
+                            "--cpu" if i + 1 < args.len() => {
+                                cpu_opt = args[i + 1].parse::<f64>().ok();
+                                i += 2;
+                            }
+                            "--memory" if i + 1 < args.len() => {
+                                mem_opt = Some(args[i + 1].clone());
+                                i += 2;
+                            }
+                            "--ttl" if i + 1 < args.len() => {
+                                req.ttl_seconds = args[i + 1].parse::<u64>().ok();
+                                i += 2;
+                            }
+                            "--idle" if i + 1 < args.len() => {
+                                req.idle_timeout_seconds = args[i + 1].parse::<u64>().ok();
+                                i += 2;
+                            }
+                            "--read-only" => {
+                                req.read_only_rootfs = Some(true);
+                                i += 1;
+                            }
+                            "--isolation" if i + 1 < args.len() => {
+                                req.isolation = Some(args[i + 1].clone());
+                                i += 2;
+                            }
+                            "--json" => {
+                                as_json = true;
+                                i += 1;
+                            }
+                            "-t" | "--token" if i + 1 < args.len() => {
+                                custom_token = Some(args[i + 1].clone());
+                                i += 2;
+                            }
+                            other => {
+                                eprintln!("Unknown argument for 'aether task create': {}", other);
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                    if req.image.trim().is_empty()
+                        && req.template.as_deref().map(str::trim).unwrap_or("").is_empty()
+                        && req.capabilities.is_empty()
+                    {
+                        eprintln!("Usage: aether task create (--template <name> | --cap <cap> | --image <ref>) [options]");
+                        std::process::exit(1);
+                    }
+                    if cpu_opt.is_some() || mem_opt.is_some() {
+                        req.limits = Some(aether_common::system::PodLimits {
+                            cpu: cpu_opt,
+                            memory: mem_opt,
+                        });
+                    }
+                    let client = client::DaemonClient::with_token(custom_token);
+                    match client.create_task(&req) {
+                        Ok(info) => {
+                            if as_json {
+                                println!("{}", webergency_stack_core::codec::json::to_string_pretty(&info.to_json()));
+                            } else {
+                                println!("Created task session '{}' (image={}, network={})", info.id, info.image, info.network_mode);
+                            }
+                            true
+                        }
+                        Err(e) => {
+                            eprintln!("Failed to create task session: {}", e);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                "exec" => {
+                    if args.len() < 4 {
+                        eprintln!("Usage: aether task exec <task_id> [options] -- <command...>");
+                        std::process::exit(1);
+                    }
+                    let task_id = &args[3];
+                    let dashdash = args.iter().position(|a| a == "--");
+                    let flag_slice = dashdash.map(|i| &args[4..i]).unwrap_or(&args[4..]);
+                    let command: Vec<String> = match dashdash {
+                        Some(idx) if idx + 1 < args.len() => args[idx + 1..].to_vec(),
+                        _ => Vec::new(),
+                    };
+                    let mut req = aether_common::system::TaskExecRequest {
+                        command,
+                        ..Default::default()
+                    };
+                    let mut stream = false;
+                    let mut as_json = false;
+                    let mut custom_token: Option<String> = None;
+                    let mut i = 0;
+                    while i < flag_slice.len() {
+                        match flag_slice[i].as_str() {
+                            "--workdir" if i + 1 < flag_slice.len() => {
+                                req.workdir = Some(flag_slice[i + 1].clone());
+                                i += 2;
+                            }
+                            "--env" if i + 1 < flag_slice.len() => {
+                                if let Some((k, v)) = flag_slice[i + 1].split_once('=') {
+                                    req.env.insert(k.to_string(), v.to_string());
+                                }
+                                i += 2;
+                            }
+                            "--file" if i + 1 < flag_slice.len() => {
+                                if let Some((dest, src)) = flag_slice[i + 1].split_once('=')
+                                    && let Ok(c) = std::fs::read_to_string(src)
+                                {
+                                    req.files.insert(dest.to_string(), c);
+                                }
+                                i += 2;
+                            }
+                            "--collect" if i + 1 < flag_slice.len() => {
+                                req.collect_files.push(flag_slice[i + 1].clone());
+                                i += 2;
+                            }
+                            "--timeout" if i + 1 < flag_slice.len() => {
+                                req.timeout_seconds = flag_slice[i + 1].parse::<u64>().ok();
+                                i += 2;
+                            }
+                            "--stdin" if i + 1 < flag_slice.len() => {
+                                req.stdin = Some(flag_slice[i + 1].clone());
+                                i += 2;
+                            }
+                            "--stream" => {
+                                stream = true;
+                                i += 1;
+                            }
+                            "--json" => {
+                                as_json = true;
+                                i += 1;
+                            }
+                            "-t" | "--token" if i + 1 < flag_slice.len() => {
+                                custom_token = Some(flag_slice[i + 1].clone());
+                                i += 2;
+                            }
+                            other => {
+                                eprintln!("Unknown argument for 'aether task exec': {}", other);
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                    if req.command.is_empty() {
+                        eprintln!("Usage: aether task exec <task_id> [options] -- <command...>");
+                        std::process::exit(1);
+                    }
+                    let client = client::DaemonClient::with_token(custom_token);
+                    let res = if stream && !as_json {
+                        client.exec_task_stream(task_id, &req, |kind, data| {
+                            if kind == "stderr" {
+                                eprint!("{}", data);
+                            } else {
+                                print!("{}", data);
+                            }
+                        })
+                    } else {
+                        client.exec_task(task_id, &req)
+                    };
+                    match res {
+                        Ok(r) => {
+                            if as_json {
+                                println!("{}", webergency_stack_core::codec::json::to_string_pretty(&r.to_json()));
+                            } else if !stream {
+                                if !r.stdout.is_empty() {
+                                    print!("{}", r.stdout);
+                                }
+                                if !r.stderr.is_empty() {
+                                    eprint!("{}", r.stderr);
+                                }
+                            }
+                            std::process::exit(if r.timed_out { 124 } else { r.exit_code });
+                        }
+                        Err(e) => {
+                            eprintln!("Task exec failed: {}", e);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                "templates" => {
+                    let as_json = args.iter().any(|a| a == "--json");
+                    let custom_token = args
+                        .windows(2)
+                        .find(|w| w[0] == "-t" || w[0] == "--token")
+                        .map(|w| w[1].clone());
+                    let client = client::DaemonClient::with_token(custom_token);
+                    match client.list_task_templates() {
+                        Ok(templates) => {
+                            if as_json {
+                                println!(
+                                    "{}",
+                                    webergency_stack_core::codec::json::to_string_pretty(
+                                        &templates.to_json()
+                                    )
+                                );
+                            } else {
+                                println!(
+                                    "{:<12} {:<40} {:<6} {:<8} {}",
+                                    "NAME", "IMAGE", "CPU", "MEMORY", "CAPABILITIES"
+                                );
+                                for t in templates {
+                                    let cpu = t
+                                        .cpu
+                                        .map(|c| format!("{:.1}", c))
+                                        .unwrap_or_else(|| "-".to_string());
+                                    let mem = t.memory.unwrap_or_else(|| "-".to_string());
+                                    println!(
+                                        "{:<12} {:<40} {:<6} {:<8} {}",
+                                        t.name,
+                                        t.image,
+                                        cpu,
+                                        mem,
+                                        t.capabilities.join(", ")
+                                    );
+                                }
+                            }
+                            true
+                        }
+                        Err(e) => {
+                            eprintln!("Failed to list task templates: {}", e);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                "ls" | "list" => {
+                    let as_json = args.iter().any(|a| a == "--json");
+                    let custom_token = args
+                        .windows(2)
+                        .find(|w| w[0] == "-t" || w[0] == "--token")
+                        .map(|w| w[1].clone());
+                    let client = client::DaemonClient::with_token(custom_token);
+                    match client.list_tasks() {
+                        Ok(tasks) => {
+                            if as_json {
+                                println!("{}", webergency_stack_core::codec::json::to_string_pretty(&tasks.to_json()));
+                            } else if tasks.is_empty() {
+                                println!("No active task sessions.");
+                            } else {
+                                println!("{:<18} {:<24} {:<10} {:<6} {}", "ID", "IMAGE", "NETWORK", "EXECS", "STATUS");
+                                for t in tasks {
+                                    println!("{:<18} {:<24} {:<10} {:<6} {}", t.id, t.image, t.network_mode, t.exec_count, t.status);
+                                }
+                            }
+                            true
+                        }
+                        Err(e) => {
+                            eprintln!("Failed to list tasks: {}", e);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                "shell" | "ssh" | "sh" => {
+                    if args.len() < 4 {
+                        eprintln!("Usage: aether task shell <task_id> [-- <command...>]");
+                        std::process::exit(1);
+                    }
+                    let task_id = &args[3];
+                    let dashdash = args.iter().position(|a| a == "--");
+                    let custom_token = dashdash
+                        .map(|d| &args[4..d])
+                        .unwrap_or(&args[4..])
+                        .windows(2)
+                        .find(|w| w[0] == "-t" || w[0] == "--token")
+                        .map(|w| w[1].clone());
+                    let exec_cmd: Vec<String> = match dashdash {
+                        Some(idx) if idx + 1 < args.len() => args[idx + 1..].to_vec(),
+                        _ => vec![
+                            "sh".to_string(),
+                            "-c".to_string(),
+                            "command -v bash >/dev/null 2>&1 && exec bash || exec sh".to_string(),
+                        ],
+                    };
+                    let client = client::DaemonClient::with_token(custom_token);
+                    let info = match client.get_task(task_id) {
+                        Ok(i) => i,
+                        Err(e) => {
+                            eprintln!("Failed to look up task session '{}': {}", task_id, e);
+                            std::process::exit(1);
+                        }
+                    };
+                    let tool = aether_common::system::detect_container_runtime();
+                    let status = std::process::Command::new(&tool)
+                        .arg("exec")
+                        .arg("-it")
+                        .arg("-w")
+                        .arg(&info.workdir)
+                        .arg(&info.container_name)
+                        .args(&exec_cmd)
+                        .status();
+                    match status {
+                        Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+                        Err(e) => {
+                            eprintln!("Failed to attach shell to '{}': {}", info.container_name, e);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                "upload" => {
+                    if args.len() < 5 {
+                        eprintln!("Usage: aether task upload <task_id> <local_path> [remote_rel_path]");
+                        std::process::exit(1);
+                    }
+                    let task_id = &args[3];
+                    let local_path = std::path::Path::new(&args[4]);
+                    let remote_opt = args.get(5).filter(|s| !s.starts_with('-')).map(String::as_str);
+                    let custom_token = args
+                        .windows(2)
+                        .find(|w| w[0] == "-t" || w[0] == "--token")
+                        .map(|w| w[1].clone());
+                    let client = client::DaemonClient::with_token(custom_token);
+                    if local_path.is_dir() {
+                        let archive = match aether_common::system::pack_workspace_tar_gz(
+                            local_path,
+                            None,
+                            64 * 1024 * 1024,
+                        ) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                eprintln!("Failed to pack '{}': {}", local_path.display(), e);
+                                std::process::exit(1);
+                            }
+                        };
+                        match client.upload_task_archive(task_id, remote_opt, &archive) {
+                            Ok(n) => {
+                                println!("Uploaded archive ({} entries) to task '{}'.", n, task_id);
+                                true
+                            }
+                            Err(e) => {
+                                eprintln!("Upload failed: {}", e);
+                                std::process::exit(1);
+                            }
+                        }
+                    } else {
+                        let bytes = match std::fs::read(local_path) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                eprintln!("Failed to read '{}': {}", local_path.display(), e);
+                                std::process::exit(1);
+                            }
+                        };
+                        let default_name = local_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "file".to_string());
+                        let rel = remote_opt.unwrap_or(&default_name);
+                        match client.upload_task_file_bytes(task_id, rel, &bytes) {
+                            Ok(n) => {
+                                println!("Uploaded {} bytes to '/workspace/{}' in task '{}'.", n, rel, task_id);
+                                true
+                            }
+                            Err(e) => {
+                                eprintln!("Upload failed: {}", e);
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                }
+                "download" => {
+                    if args.len() < 6 {
+                        eprintln!("Usage: aether task download <task_id> <remote_path> <local_dest> [--archive]");
+                        std::process::exit(1);
+                    }
+                    let task_id = &args[3];
+                    let remote_path = &args[4];
+                    let local_dest = std::path::Path::new(&args[5]);
+                    let as_archive = args.iter().any(|a| a == "--archive") || remote_path == ".";
+                    let custom_token = args
+                        .windows(2)
+                        .find(|w| w[0] == "-t" || w[0] == "--token")
+                        .map(|w| w[1].clone());
+                    let client = client::DaemonClient::with_token(custom_token);
+                    if as_archive {
+                        let archive = match client.download_task_archive(task_id, Some(remote_path)) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                eprintln!("Archive download failed: {}", e);
+                                std::process::exit(1);
+                            }
+                        };
+                        let dest_str = local_dest.to_string_lossy();
+                        if dest_str.ends_with(".tar.gz") || dest_str.ends_with(".tgz") {
+                            if let Err(e) = std::fs::write(local_dest, &archive) {
+                                eprintln!("Failed to write '{}': {}", local_dest.display(), e);
+                                std::process::exit(1);
+                            }
+                            println!("Saved archive ({} bytes) to '{}'.", archive.len(), local_dest.display());
+                        } else {
+                            match aether_common::system::extract_workspace_tar_gz(local_dest, &archive, None) {
+                                Ok(n) => println!("Extracted {} entries to '{}'.", n, local_dest.display()),
+                                Err(e) => {
+                                    eprintln!("Failed to extract archive to '{}': {}", local_dest.display(), e);
+                                    std::process::exit(1);
+                                }
+                            }
+                        }
+                        true
+                    } else {
+                        let bytes = match client.download_task_file_bytes(task_id, remote_path) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                eprintln!("Download failed: {}", e);
+                                std::process::exit(1);
+                            }
+                        };
+                        if let Some(parent) = local_dest.parent()
+                            && !parent.as_os_str().is_empty()
+                        {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        if let Err(e) = std::fs::write(local_dest, &bytes) {
+                            eprintln!("Failed to write '{}': {}", local_dest.display(), e);
+                            std::process::exit(1);
+                        }
+                        println!("Downloaded {} bytes to '{}'.", bytes.len(), local_dest.display());
+                        true
+                    }
+                }
+                "fork" => {
+                    if args.len() < 4 {
+                        eprintln!("Usage: aether task fork <task_id> [--id <new_id>] [--ttl <secs>]");
+                        std::process::exit(1);
+                    }
+                    let task_id = &args[3];
+                    let mut payload = webergency_stack_core::json!({});
+                    let mut custom_token: Option<String> = None;
+                    let mut i = 4;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--id" if i + 1 < args.len() => {
+                                payload["id"] = webergency_stack_core::codec::ConfigValue::String(args[i + 1].clone());
+                                i += 2;
+                            }
+                            "--ttl" if i + 1 < args.len() => {
+                                if let Ok(v) = args[i + 1].parse::<u64>() {
+                                    payload["ttlSeconds"] = webergency_stack_core::codec::ConfigValue::Integer(v as i64);
+                                }
+                                i += 2;
+                            }
+                            "-t" | "--token" if i + 1 < args.len() => {
+                                custom_token = Some(args[i + 1].clone());
+                                i += 2;
+                            }
+                            _ => i += 1,
+                        }
+                    }
+                    let client = client::DaemonClient::with_token(custom_token);
+                    match client.fork_task_session(task_id, &payload) {
+                        Ok(v) => {
+                            println!("{}", webergency_stack_core::codec::json::to_string_pretty(&v));
+                            true
+                        }
+                        Err(e) => {
+                            eprintln!("Failed to fork task '{}': {}", task_id, e);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                "preview" => {
+                    if args.len() < 4 {
+                        eprintln!("Usage: aether task preview <task_id> [--port 3000] [--ttl 600]");
+                        std::process::exit(1);
+                    }
+                    let task_id = &args[3];
+                    let mut port: u16 = 3000;
+                    let mut ttl: u64 = 600;
+                    let mut custom_token: Option<String> = None;
+                    let mut i = 4;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--port" if i + 1 < args.len() => {
+                                port = args[i + 1].parse().unwrap_or(3000);
+                                i += 2;
+                            }
+                            "--ttl" if i + 1 < args.len() => {
+                                ttl = args[i + 1].parse().unwrap_or(600);
+                                i += 2;
+                            }
+                            "-t" | "--token" if i + 1 < args.len() => {
+                                custom_token = Some(args[i + 1].clone());
+                                i += 2;
+                            }
+                            _ => i += 1,
+                        }
+                    }
+                    let client = client::DaemonClient::with_token(custom_token);
+                    match client.create_task_preview(task_id, port, ttl) {
+                        Ok(v) => {
+                            println!("{}", webergency_stack_core::codec::json::to_string_pretty(&v));
+                            true
+                        }
+                        Err(e) => {
+                            eprintln!("Failed to create preview for '{}': {}", task_id, e);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                "preview-stop" => {
+                    if args.len() < 4 {
+                        eprintln!("Usage: aether task preview-stop <task_id>");
+                        std::process::exit(1);
+                    }
+                    let task_id = &args[3];
+                    let custom_token = args
+                        .windows(2)
+                        .find(|w| w[0] == "-t" || w[0] == "--token")
+                        .map(|w| w[1].clone());
+                    let client = client::DaemonClient::with_token(custom_token);
+                    match client.delete_task_preview(task_id) {
+                        Ok(v) => {
+                            println!("{}", webergency_stack_core::codec::json::to_string_pretty(&v));
+                            true
+                        }
+                        Err(e) => {
+                            eprintln!("Failed to stop previews for '{}': {}", task_id, e);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                "rm" | "destroy" | "delete" => {
+                    if args.len() < 4 {
+                        eprintln!("Usage: aether task rm <task_id>");
+                        std::process::exit(1);
+                    }
+                    let task_id = &args[3];
+                    let custom_token = args
+                        .windows(2)
+                        .find(|w| w[0] == "-t" || w[0] == "--token")
+                        .map(|w| w[1].clone());
+                    let client = client::DaemonClient::with_token(custom_token);
+                    match client.destroy_task(task_id) {
+                        Ok(()) => {
+                            println!("Destroyed task session '{}'.", task_id);
+                            true
+                        }
+                        Err(e) => {
+                            eprintln!("Failed to destroy task session '{}': {}", task_id, e);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                other => {
+                    eprintln!("Unknown task subcommand '{}'. Use create, exec, templates, shell, upload, download, fork, preview, preview-stop, ls, or rm.", other);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "job" => {
+            if args.len() < 3 || args.iter().take_while(|a| a.as_str() != "--").any(|a| a == "-h" || a == "--help") {
+                print_subcommand_help("job");
+                std::process::exit(if args.len() < 3 { 1 } else { 0 });
+            }
+            let parsed = match parse_job_cli_args(args, out_fmt) {
+                Ok(p) => p,
+                Err(msg) => {
+                    eprintln!("{}", msg);
+                    std::process::exit(1);
+                }
+            };
+            let client = client::DaemonClient::with_token(parsed.token);
+            let res = match parsed.action {
+                JobCliAction::Submit(payload) => client.submit_job(&payload),
+                JobCliAction::List(status) => client.list_jobs(status.as_deref()),
+                JobCliAction::Get(id) => client.get_job(&id),
+                JobCliAction::Logs(id) => client.get_job_logs(&id),
+                JobCliAction::Cancel(id) => client.cancel_job(&id),
+                JobCliAction::Delete(id) => client.delete_job(&id),
+            };
+            match res {
+                Ok(v) => {
+                    print!("{}", format_cli_value(&v, parsed.format));
+                    true
+                }
+                Err(e) => {
+                    eprintln!("Job command failed: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "schedule" => {
+            if args.len() < 3 || args.iter().take_while(|a| a.as_str() != "--").any(|a| a == "-h" || a == "--help") {
+                print_subcommand_help("schedule");
+                std::process::exit(if args.len() < 3 { 1 } else { 0 });
+            }
+            let parsed = match parse_schedule_cli_args(args, out_fmt) {
+                Ok(p) => p,
+                Err(msg) => {
+                    eprintln!("{}", msg);
+                    std::process::exit(1);
+                }
+            };
+            let client = client::DaemonClient::with_token(parsed.token);
+            let res = match parsed.action {
+                ScheduleCliAction::Create(payload) => client.create_schedule(&payload),
+                ScheduleCliAction::List => client.list_schedules(),
+                ScheduleCliAction::Get(id) => client.get_schedule(&id),
+                ScheduleCliAction::Pause(id) => client.pause_schedule(&id),
+                ScheduleCliAction::Resume(id) => client.resume_schedule(&id),
+                ScheduleCliAction::Trigger(id) => client.trigger_schedule(&id),
+                ScheduleCliAction::Delete(id) => client.delete_schedule(&id),
+            };
+            match res {
+                Ok(v) => {
+                    print!("{}", format_cli_value(&v, parsed.format));
+                    true
+                }
+                Err(e) => {
+                    eprintln!("Schedule command failed: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "usage" => {
+            if args.iter().take_while(|a| a.as_str() != "--").any(|a| a == "-h" || a == "--help") {
+                print_subcommand_help("usage");
+                std::process::exit(0);
+            }
+            let parsed = match parse_usage_cli_args(args, out_fmt) {
+                Ok(p) => p,
+                Err(msg) => {
+                    eprintln!("{}", msg);
+                    std::process::exit(1);
+                }
+            };
+            let client = client::DaemonClient::with_token(parsed.token);
+            match client.get_usage(parsed.tenant.as_deref()) {
+                Ok(v) => {
+                    print!("{}", format_cli_value(&v, parsed.format));
+                    true
+                }
+                Err(e) => {
+                    eprintln!("Failed to fetch usage: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "receipts" => {
+            if args.iter().take_while(|a| a.as_str() != "--").any(|a| a == "-h" || a == "--help") {
+                print_subcommand_help("receipts");
+                std::process::exit(0);
+            }
+            let parsed = match parse_receipts_cli_args(args, out_fmt) {
+                Ok(p) => p,
+                Err(msg) => {
+                    eprintln!("{}", msg);
+                    std::process::exit(1);
+                }
+            };
+            let client = client::DaemonClient::with_token(parsed.token);
+            match client.get_receipts(parsed.tenant.as_deref(), parsed.limit) {
+                Ok(v) => {
+                    print!("{}", format_cli_value(&v, parsed.format));
+                    true
+                }
+                Err(e) => {
+                    eprintln!("Failed to fetch receipts: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "mcp" => {
+            if args.iter().any(|a| a == "-h" || a == "--help") {
+                print_subcommand_help("mcp");
+                std::process::exit(0);
+            }
+            let mut custom_url: Option<String> = None;
+            let mut custom_token: Option<String> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--url" if i + 1 < args.len() => {
+                        custom_url = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "-t" | "--token" if i + 1 < args.len() => {
+                        custom_token = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("Unknown argument for 'aether mcp': {}", other);
+                        std::process::exit(1);
+                    }
+                }
+            }
+            let client = if let Some(url) = custom_url {
+                client::DaemonClient::with_base_url_and_token(&url, custom_token)
+            } else {
+                client::DaemonClient::with_token(custom_token)
+            };
+            mcp::run_mcp_server(client);
+            true
+        }
+        "doctor" => {
+            if args.iter().take_while(|a| a.as_str() != "--").any(|a| a == "-h" || a == "--help") {
+                print_subcommand_help("doctor");
+                std::process::exit(0);
+            }
+            let parsed = match parse_doctor_cli_args(args, out_fmt) {
+                Ok(p) => p,
+                Err(msg) => {
+                    eprintln!("{}", msg);
+                    std::process::exit(1);
+                }
+            };
+            let report = if parsed.local {
+                aether_common::system::doctor::run_doctor().to_json()
+            } else {
+                let client = client::DaemonClient::with_token(parsed.token);
+                match client.run_doctor() {
+                    Ok(v) => v,
+                    Err(err) => {
+                        if is_doctor_auth_error(&err) {
+                            eprintln!("Doctor command failed: {}", err);
+                            std::process::exit(1);
+                        }
+                        if !parsed.json {
+                            eprintln!(
+                                "Note: daemon unreachable ({}); running local preflight checks.",
+                                err
+                            );
+                        }
+                        aether_common::system::doctor::run_doctor().to_json()
+                    }
+                }
+            };
+            if parsed.json || matches!(parsed.format, OutputFormat::Json | OutputFormat::Yaml) {
+                print_formatted_value(
+                    &report,
+                    if parsed.json {
+                        OutputFormat::Json
+                    } else {
+                        parsed.format
+                    },
+                );
+            } else {
+                print_doctor_report_table(&report);
+            }
+            let overall = report
+                .get("overall")
+                .and_then(|v| v.as_str())
+                .unwrap_or("ok");
+            if overall == "fail" {
+                std::process::exit(1);
+            }
+            true
+        }
+        "gc" => {
+            if args.iter().take_while(|a| a.as_str() != "--").any(|a| a == "-h" || a == "--help") {
+                print_subcommand_help("gc");
+                std::process::exit(0);
+            }
+            let parsed = match parse_gc_cli_args(args, out_fmt) {
+                Ok(p) => p,
+                Err(msg) => {
+                    eprintln!("{}", msg);
+                    std::process::exit(1);
+                }
+            };
+            let client = client::DaemonClient::with_token(parsed.token);
+            match client.run_gc(parsed.dry_run) {
+                Ok(report) => {
+                    if parsed.json || matches!(parsed.format, OutputFormat::Json | OutputFormat::Yaml) {
+                        print_formatted_value(
+                            &report,
+                            if parsed.json {
+                                OutputFormat::Json
+                            } else {
+                                parsed.format
+                            },
+                        );
+                    } else {
+                        print_gc_report_table(&report);
+                    }
+                    true
+                }
+                Err(err) => {
+                    eprintln!("GC command failed: {}", err);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "ingress" => {
+            if args.len() < 3
+                || args
+                    .iter()
+                    .take_while(|a| a.as_str() != "--")
+                    .any(|a| a == "-h" || a == "--help")
+            {
+                print_subcommand_help("ingress");
+                std::process::exit(if args.len() < 3 { 1 } else { 0 });
+            }
+            let parsed = match parse_ingress_cli_args(args, out_fmt) {
+                Ok(p) => p,
+                Err(msg) => {
+                    eprintln!("{}", msg);
+                    std::process::exit(1);
+                }
+            };
+            let client = client::DaemonClient::with_token(parsed.token);
+            match parsed.action {
+                IngressCliAction::Status => match client.get_ingress_status() {
+                    Ok(status) => {
+                        if parsed.json
+                            || matches!(parsed.format, OutputFormat::Json | OutputFormat::Yaml)
+                        {
+                            print_formatted_value(
+                                &status,
+                                if parsed.json {
+                                    OutputFormat::Json
+                                } else {
+                                    parsed.format
+                                },
+                            );
+                        } else {
+                            print_ingress_status_table(&status);
+                        }
+                        true
+                    }
+                    Err(err) => {
+                        eprintln!("Ingress status failed: {}", err);
+                        std::process::exit(1);
+                    }
+                },
+                IngressCliAction::RouteAdd(route) => match client.upsert_ingress_route(&route) {
+                    Ok(res) => {
+                        if parsed.json
+                            || matches!(parsed.format, OutputFormat::Json | OutputFormat::Yaml)
+                        {
+                            print_formatted_value(
+                                &res,
+                                if parsed.json {
+                                    OutputFormat::Json
+                                } else {
+                                    parsed.format
+                                },
+                            );
+                        } else {
+                            let act = res
+                                .get("action")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("saved");
+                            println!(
+                                "Ingress route {} ({}): {} -> {}",
+                                act,
+                                if route.tls_passthrough {
+                                    "L4 TLS passthrough"
+                                } else {
+                                    "L7 proxy"
+                                },
+                                route.host,
+                                route.upstream.as_deref().unwrap_or("-")
+                            );
+                        }
+                        true
+                    }
+                    Err(err) => {
+                        eprintln!("Ingress route add failed: {}", err);
+                        std::process::exit(1);
+                    }
+                },
+                IngressCliAction::RouteRemove(host) => match client.delete_ingress_route(&host) {
+                    Ok(res) => {
+                        if parsed.json
+                            || matches!(parsed.format, OutputFormat::Json | OutputFormat::Yaml)
+                        {
+                            print_formatted_value(
+                                &res,
+                                if parsed.json {
+                                    OutputFormat::Json
+                                } else {
+                                    parsed.format
+                                },
+                            );
+                        } else {
+                            println!("Removed ingress route '{}'", host);
+                        }
+                        true
+                    }
+                    Err(err) => {
+                        eprintln!("Ingress route remove failed: {}", err);
+                        std::process::exit(1);
+                    }
+                },
+                IngressCliAction::CaCert => match client.get_ingress_ca_cert() {
+                    Ok(pem) => {
+                        print!("{}", pem);
+                        if !pem.ends_with('\n') {
+                            println!();
+                        }
+                        true
+                    }
+                    Err(err) => {
+                        eprintln!("Ingress CA cert fetch failed: {}", err);
+                        std::process::exit(1);
+                    }
+                },
+            }
+        }
+        "runtime" => {
+            if args.len() < 3 || args.iter().take_while(|a| a.as_str() != "--").any(|a| a == "-h" || a == "--help") {
+                print_subcommand_help("runtime");
+                std::process::exit(if args.len() < 3 { 1 } else { 0 });
+            }
+            let parsed = match parse_runtime_cli_args(args, out_fmt) {
+                Ok(p) => p,
+                Err(msg) => {
+                    eprintln!("{}", msg);
+                    std::process::exit(1);
+                }
+            };
+            let client = client::DaemonClient::with_token(parsed.token);
+            match parsed.action {
+                RuntimeCliAction::Status => match client.get_runtime_status() {
+                    Ok(val) => {
+                        match parsed.format {
+                            OutputFormat::Json | OutputFormat::Yaml | OutputFormat::Quiet => {
+                                print!("{}", format_cli_value(&val, parsed.format));
+                            }
+                            OutputFormat::Table => {
+                                print!("{}", format_runtime_status_table(&val));
+                            }
+                        }
+                        true
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to fetch runtime status: {}", e);
+                        std::process::exit(1);
+                    }
+                },
+                RuntimeCliAction::Install(iso) => match client.install_runtime(iso) {
+                    Ok(val) => {
+                        match parsed.format {
+                            OutputFormat::Json | OutputFormat::Yaml | OutputFormat::Quiet => {
+                                print!("{}", format_cli_value(&val, parsed.format));
+                            }
+                            OutputFormat::Table => {
+                                let installed = val
+                                    .get("installed")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                let bin = val
+                                    .get("binaryPath")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("-");
+                                let registered = val
+                                    .get("registeredInConf")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                let kvm = val
+                                    .get("kvmAvailable")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                let notes = val
+                                    .get("notes")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                println!(
+                                    "Runtime '{}': installed={}, binary={}, registered={}, kvm={}",
+                                    iso, installed, bin, registered, kvm
+                                );
+                                if !notes.is_empty() {
+                                    println!("Notes: {}", notes);
+                                }
+                            }
+                        }
+                        true
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "Failed to install runtime '{}': {}\nEnsure aether-daemon is running and you have global admin permissions (or check AETHER_API_URL / AETHER_API_TOKEN).",
+                            iso, e
+                        );
+                        std::process::exit(1);
+                    }
+                },
             }
         }
         "exec" => {
@@ -1937,6 +3440,39 @@ fn handle_subcommands(args: &[String]) -> bool {
                 }
             }
         }
+        "remove" | "rm" => {
+            if args.iter().any(|a| a == "--help" || a == "-h") {
+                print_subcommand_help("remove");
+                std::process::exit(0);
+            }
+            if args.len() < 3 {
+                eprintln!(
+                    "Usage: aether remove <id_or_name> [--token <token>]\nRun 'aether help remove' for more details."
+                );
+                std::process::exit(1);
+            }
+            let inst_id = &args[2];
+            let parsed = CliArgs::parse_from_index(args, 3, &[]);
+            let custom_token = parsed.flag_or("token", "t").map(|s| s.to_string());
+            let client = client::DaemonClient::with_token(custom_token);
+            println!("Removing instance '{}'...", inst_id);
+            match client.remove_instance(inst_id) {
+                Ok(()) => {
+                    println!(
+                        "\x1b[32mSuccessfully removed instance '{}'!\x1b[0m",
+                        inst_id
+                    );
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "\x1b[31mFailed to remove instance '{}': {}\x1b[0m",
+                        inst_id, e
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
         "backups" => {
             if args.iter().any(|a| a == "--help" || a == "-h") {
                 print_subcommand_help("backups");
@@ -2585,7 +4121,7 @@ fn handle_subcommands(args: &[String]) -> bool {
             println!("aether {}", env!("CARGO_PKG_VERSION"));
             std::process::exit(0);
         }
-        "paths" | "config" | "secrets" | "doctor" | "self-update" | "completions" => {
+        "paths" | "config" | "secrets" | "self-update" | "completions" => {
             let app = build_cli_app();
             let parsed = app.parse_args(args.iter().skip(1));
             match app.try_handle_standard_command(&parsed) {
@@ -2827,7 +4363,9 @@ fn main() {
     let mut manager = TerminalManager::new();
     let task_rx = manager.take_task_rx();
 
-    if let Err(err) = run_tui_app(&mut manager, Some(task_rx)) {
+    let tui_res = run_tui_app(&mut manager, Some(task_rx));
+    manager.shutdown_event_thread();
+    if let Err(err) = tui_res {
         eprintln!("Fatal error running Aether TUI: {}", err);
         std::process::exit(1);
     }
@@ -3616,6 +5154,1504 @@ fn load_local_dev_manifest(path: &std::path::Path) -> Result<LocalDevManifest, S
     })
 }
 
+fn format_cli_value(val: &ConfigValue, fmt: OutputFormat) -> String {
+    match fmt {
+        OutputFormat::Yaml => yaml_codec::to_string(val),
+        OutputFormat::Quiet => {
+            if let Some(id) = val.get("id").and_then(|v| v.as_str()) {
+                return format!("{}\n", id);
+            }
+            for key in ["job", "schedule"] {
+                if let Some(id) = val.get(key).and_then(|o| o.get("id")).and_then(|v| v.as_str()) {
+                    return format!("{}\n", id);
+                }
+            }
+            for key in ["jobs", "schedules", "receipts"] {
+                if let Some(arr) = val.get(key).and_then(|v| v.as_array()) {
+                    let ids: Vec<&str> = arr
+                        .iter()
+                        .filter_map(|item| item.get("id").and_then(|v| v.as_str()))
+                        .collect();
+                    if !ids.is_empty() || arr.is_empty() {
+                        return if ids.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{}\n", ids.join("\n"))
+                        };
+                    }
+                }
+            }
+            format!("{}\n", json_codec::to_string(val))
+        }
+        OutputFormat::Json | OutputFormat::Table => {
+            format!("{}\n", json_codec::to_string_pretty(val))
+        }
+    }
+}
+
+fn parse_output_format_value(raw: &str) -> Result<OutputFormat, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "table" => Ok(OutputFormat::Table),
+        "json" => Ok(OutputFormat::Json),
+        "yaml" | "yml" => Ok(OutputFormat::Yaml),
+        "quiet" => Ok(OutputFormat::Quiet),
+        other => Err(format!(
+            "Invalid output format '{}'. Expected one of: table, json, yaml, quiet.",
+            other
+        )),
+    }
+}
+
+fn consume_common_flag(
+    flag_slice: &[String],
+    i: &mut usize,
+    token: &mut Option<String>,
+    format: &mut OutputFormat,
+) -> Result<bool, String> {
+    match flag_slice[*i].as_str() {
+        "-t" | "--token" => {
+            if *i + 1 >= flag_slice.len() {
+                return Err(format!("Flag '{}' requires a value.", flag_slice[*i]));
+            }
+            *token = Some(flag_slice[*i + 1].clone());
+            *i += 2;
+            Ok(true)
+        }
+        "--json" => {
+            *format = OutputFormat::Json;
+            *i += 1;
+            Ok(true)
+        }
+        "--yaml" => {
+            *format = OutputFormat::Yaml;
+            *i += 1;
+            Ok(true)
+        }
+        "-q" | "--quiet" => {
+            *format = OutputFormat::Quiet;
+            *i += 1;
+            Ok(true)
+        }
+        "--format" => {
+            if *i + 1 >= flag_slice.len() {
+                return Err("Flag '--format' requires a value.".to_string());
+            }
+            *format = parse_output_format_value(&flag_slice[*i + 1])?;
+            *i += 2;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn split_at_dashdash(slice: &[String]) -> (&[String], Vec<String>) {
+    if let Some(pos) = slice.iter().position(|a| a == "--") {
+        (&slice[..pos], slice[pos + 1..].to_vec())
+    } else {
+        (slice, Vec::new())
+    }
+}
+
+#[derive(Debug)]
+enum RuntimeCliAction {
+    Status,
+    Install(&'static str),
+}
+
+#[derive(Debug)]
+struct RuntimeCliParsed {
+    action: RuntimeCliAction,
+    token: Option<String>,
+    format: OutputFormat,
+}
+
+fn parse_runtime_cli_args(args: &[String], default_fmt: OutputFormat) -> Result<RuntimeCliParsed, String> {
+    if args.len() < 3 {
+        return Err("Usage: aether runtime <status|install> [gvisor|krun]".to_string());
+    }
+    let action_str = args[2].as_str();
+    let (flag_slice, extra_after_dd) = split_at_dashdash(&args[3..]);
+    if !extra_after_dd.is_empty() {
+        return Err("Unexpected arguments after '--' for 'aether runtime'.".to_string());
+    }
+    let mut token = None;
+    let mut format = default_fmt;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < flag_slice.len() {
+        if consume_common_flag(flag_slice, &mut i, &mut token, &mut format)? {
+            continue;
+        }
+        let arg = &flag_slice[i];
+        if arg.starts_with('-') {
+            return Err(format!("Unknown flag '{}' for 'aether runtime {}'.", arg, action_str));
+        }
+        positionals.push(arg.clone());
+        i += 1;
+    }
+
+    let action = match action_str {
+        "status" => {
+            if !positionals.is_empty() {
+                return Err(format!(
+                    "Unexpected argument '{}' for 'aether runtime status'.",
+                    positionals[0]
+                ));
+            }
+            RuntimeCliAction::Status
+        }
+        "install" => {
+            if positionals.len() != 1 {
+                return Err("Usage: aether runtime install <gvisor|krun> [--json]".to_string());
+            }
+            RuntimeCliAction::Install(validate_runtime_install_arg(&positionals[0])?)
+        }
+        other => {
+            return Err(format!(
+                "Unknown runtime subcommand '{}'. Use 'status' or 'install <gvisor|krun>'.",
+                other
+            ));
+        }
+    };
+    Ok(RuntimeCliParsed {
+        action,
+        token,
+        format,
+    })
+}
+
+#[derive(Debug)]
+enum JobCliAction {
+    Submit(ConfigValue),
+    List(Option<String>),
+    Get(String),
+    Logs(String),
+    Cancel(String),
+    Delete(String),
+}
+
+#[derive(Debug)]
+struct JobCliParsed {
+    action: JobCliAction,
+    token: Option<String>,
+    format: OutputFormat,
+}
+
+fn require_flag_value<'a>(flag_slice: &'a [String], i: &mut usize, name: &str) -> Result<&'a str, String> {
+    if *i + 1 >= flag_slice.len() {
+        return Err(format!("Flag '{}' requires a value.", name));
+    }
+    let val = flag_slice[*i + 1].as_str();
+    *i += 2;
+    Ok(val)
+}
+
+fn apply_sandbox_flag(
+    flag: &str,
+    flag_slice: &[String],
+    i: &mut usize,
+    payload: &mut ConfigValue,
+    env_map: &mut std::collections::BTreeMap<String, ConfigValue>,
+    allowed_domains: &mut Vec<ConfigValue>,
+    allowed_ips: &mut Vec<ConfigValue>,
+    caps: &mut Vec<ConfigValue>,
+    cpu_opt: &mut Option<f64>,
+    mem_opt: &mut Option<String>,
+    cmd_name: &str,
+) -> Result<bool, String> {
+    match flag {
+        "--env" => {
+            let raw = require_flag_value(flag_slice, i, flag)?;
+            let Some((k, v)) = raw.split_once('=') else {
+                return Err(format!(
+                    "Invalid --env value '{}' for '{}': expected K=V.",
+                    raw, cmd_name
+                ));
+            };
+            env_map.insert(k.to_string(), ConfigValue::String(v.to_string()));
+            Ok(true)
+        }
+        "--allow" => {
+            let raw = require_flag_value(flag_slice, i, flag)?.trim();
+            if aether_common::system::is_ip_or_cidr(raw) {
+                allowed_ips.push(ConfigValue::String(raw.to_string()));
+            } else {
+                allowed_domains.push(ConfigValue::String(raw.to_string()));
+            }
+            Ok(true)
+        }
+        "--isolation" => {
+            let raw = require_flag_value(flag_slice, i, flag)?;
+            payload["isolation"] = ConfigValue::String(raw.to_string());
+            Ok(true)
+        }
+        "--cpu" => {
+            let raw = require_flag_value(flag_slice, i, flag)?;
+            let parsed = raw
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .ok_or_else(|| {
+                    format!(
+                        "Invalid --cpu value '{}' for '{}': expected a positive number.",
+                        raw, cmd_name
+                    )
+                })?;
+            *cpu_opt = Some(parsed);
+            Ok(true)
+        }
+        "--memory" => {
+            let raw = require_flag_value(flag_slice, i, flag)?;
+            *mem_opt = Some(raw.to_string());
+            Ok(true)
+        }
+        "--timeout" => {
+            let raw = require_flag_value(flag_slice, i, flag)?;
+            let secs = raw.parse::<u64>().map_err(|_| {
+                format!(
+                    "Invalid --timeout value '{}' for '{}': expected a positive integer.",
+                    raw, cmd_name
+                )
+            })?;
+            payload["timeoutSeconds"] = ConfigValue::Integer(secs as i64);
+            Ok(true)
+        }
+        "--read-only" => {
+            payload["readOnlyRootfs"] = ConfigValue::Bool(true);
+            *i += 1;
+            Ok(true)
+        }
+        "--cap" | "--capability" => {
+            let raw = require_flag_value(flag_slice, i, flag)?;
+            caps.push(ConfigValue::String(raw.to_string()));
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn finalize_sandbox_payload_fields(
+    payload: &mut ConfigValue,
+    env_map: std::collections::BTreeMap<String, ConfigValue>,
+    allowed_domains: Vec<ConfigValue>,
+    allowed_ips: Vec<ConfigValue>,
+    caps: Vec<ConfigValue>,
+    cpu_opt: Option<f64>,
+    mem_opt: Option<String>,
+) {
+    if !env_map.is_empty() {
+        payload["env"] = ConfigValue::Object(env_map);
+    }
+    if !allowed_domains.is_empty() {
+        payload["allowedDomains"] = ConfigValue::Array(allowed_domains);
+    }
+    if !allowed_ips.is_empty() {
+        payload["allowedIPs"] = ConfigValue::Array(allowed_ips);
+    }
+    if !caps.is_empty() {
+        payload["capabilities"] = ConfigValue::Array(caps);
+    }
+    if cpu_opt.is_some() || mem_opt.is_some() {
+        let mut limits = webergency_stack_core::json!({});
+        if let Some(cpu) = cpu_opt {
+            limits["cpu"] = ConfigValue::Float(cpu);
+        }
+        if let Some(mem) = mem_opt {
+            limits["memory"] = ConfigValue::String(mem);
+        }
+        payload["limits"] = limits;
+    }
+}
+
+fn parse_single_id_action(
+    flag_slice: &[String],
+    token: &mut Option<String>,
+    format: &mut OutputFormat,
+    cmd_label: &str,
+) -> Result<String, String> {
+    let mut positionals: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < flag_slice.len() {
+        if consume_common_flag(flag_slice, &mut i, token, format)? {
+            continue;
+        }
+        let arg = &flag_slice[i];
+        if arg.starts_with('-') {
+            return Err(format!("Unknown flag '{}' for '{}'.", arg, cmd_label));
+        }
+        positionals.push(arg.clone());
+        i += 1;
+    }
+    if positionals.len() != 1 {
+        return Err(format!("Usage: {} <id>", cmd_label));
+    }
+    Ok(positionals.remove(0))
+}
+
+fn parse_job_cli_args(args: &[String], default_fmt: OutputFormat) -> Result<JobCliParsed, String> {
+    if args.len() < 3 {
+        return Err("Usage: aether job <submit|list|get|logs|cancel|delete> ...".to_string());
+    }
+    let action_str = args[2].as_str();
+    let (flag_slice, cmd_vec) = split_at_dashdash(&args[3..]);
+    let mut token = None;
+    let mut format = default_fmt;
+
+    let action = match action_str {
+        "submit" => {
+            let mut payload = webergency_stack_core::json!({});
+            let mut env_map = std::collections::BTreeMap::new();
+            let mut allowed_domains = Vec::new();
+            let mut allowed_ips = Vec::new();
+            let mut caps = Vec::new();
+            let mut cpu_opt = None;
+            let mut mem_opt = None;
+            let mut i = 0;
+            while i < flag_slice.len() {
+                if consume_common_flag(flag_slice, &mut i, &mut token, &mut format)? {
+                    continue;
+                }
+                let flag = flag_slice[i].clone();
+                if apply_sandbox_flag(
+                    &flag,
+                    flag_slice,
+                    &mut i,
+                    &mut payload,
+                    &mut env_map,
+                    &mut allowed_domains,
+                    &mut allowed_ips,
+                    &mut caps,
+                    &mut cpu_opt,
+                    &mut mem_opt,
+                    "aether job submit",
+                )? {
+                    continue;
+                }
+                match flag.as_str() {
+                    "--image" => {
+                        let val = require_flag_value(flag_slice, &mut i, &flag)?;
+                        payload["image"] = ConfigValue::String(val.to_string());
+                    }
+                    "--template" => {
+                        let val = require_flag_value(flag_slice, &mut i, &flag)?;
+                        payload["template"] = ConfigValue::String(val.to_string());
+                    }
+                    "--retries" => {
+                        let raw = require_flag_value(flag_slice, &mut i, &flag)?;
+                        let n = raw.parse::<i64>().map_err(|_| {
+                            format!(
+                                "Invalid --retries value '{}' for 'aether job submit': expected an integer (0-10).",
+                                raw
+                            )
+                        })?;
+                        if !(0..=10).contains(&n) {
+                            return Err(format!(
+                                "Invalid --retries value '{}' for 'aether job submit': must be between 0 and 10.",
+                                raw
+                            ));
+                        }
+                        payload["maxRetries"] = ConfigValue::Integer(n);
+                    }
+                    "--retry-backoff" => {
+                        let raw = require_flag_value(flag_slice, &mut i, &flag)?;
+                        let n = raw.parse::<u64>().map_err(|_| {
+                            format!(
+                                "Invalid --retry-backoff value '{}' for 'aether job submit': expected an integer.",
+                                raw
+                            )
+                        })?;
+                        payload["retryBackoffSeconds"] = ConfigValue::Integer(n as i64);
+                    }
+                    "--priority" => {
+                        let raw = require_flag_value(flag_slice, &mut i, &flag)?;
+                        let n = raw.parse::<i64>().map_err(|_| {
+                            format!(
+                                "Invalid --priority value '{}' for 'aether job submit': expected an integer.",
+                                raw
+                            )
+                        })?;
+                        payload["priority"] = ConfigValue::Integer(n);
+                    }
+                    "--idempotency-key" => {
+                        let val = require_flag_value(flag_slice, &mut i, &flag)?;
+                        payload["idempotencyKey"] = ConfigValue::String(val.to_string());
+                    }
+                    "--webhook-url" => {
+                        let val = require_flag_value(flag_slice, &mut i, &flag)?;
+                        payload["webhookUrl"] = ConfigValue::String(val.to_string());
+                    }
+                    "--webhook-secret" => {
+                        let val = require_flag_value(flag_slice, &mut i, &flag)?;
+                        payload["webhookSecret"] = ConfigValue::String(val.to_string());
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("Unknown flag '{}' for 'aether job submit'.", other));
+                    }
+                    other => {
+                        return Err(format!(
+                            "Unexpected positional argument '{}' for 'aether job submit' (place command after '--').",
+                            other
+                        ));
+                    }
+                }
+            }
+            finalize_sandbox_payload_fields(
+                &mut payload,
+                env_map,
+                allowed_domains,
+                allowed_ips,
+                caps,
+                cpu_opt,
+                mem_opt,
+            );
+            payload["command"] = ConfigValue::Array(
+                cmd_vec.into_iter().map(ConfigValue::String).collect(),
+            );
+            JobCliAction::Submit(payload)
+        }
+        "list" | "ls" => {
+            if !cmd_vec.is_empty() {
+                return Err("Unexpected arguments after '--' for 'aether job list'.".to_string());
+            }
+            let mut status = None;
+            let mut i = 0;
+            while i < flag_slice.len() {
+                if consume_common_flag(flag_slice, &mut i, &mut token, &mut format)? {
+                    continue;
+                }
+                match flag_slice[i].as_str() {
+                    "--status" => {
+                        let val = require_flag_value(flag_slice, &mut i, "--status")?;
+                        status = Some(val.to_string());
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("Unknown flag '{}' for 'aether job list'.", other));
+                    }
+                    other => {
+                        return Err(format!(
+                            "Unexpected argument '{}' for 'aether job list'.",
+                            other
+                        ));
+                    }
+                }
+            }
+            JobCliAction::List(status)
+        }
+        "get" => {
+            if !cmd_vec.is_empty() {
+                return Err("Unexpected arguments after '--' for 'aether job get'.".to_string());
+            }
+            JobCliAction::Get(parse_single_id_action(
+                flag_slice,
+                &mut token,
+                &mut format,
+                "aether job get",
+            )?)
+        }
+        "logs" => {
+            if !cmd_vec.is_empty() {
+                return Err("Unexpected arguments after '--' for 'aether job logs'.".to_string());
+            }
+            JobCliAction::Logs(parse_single_id_action(
+                flag_slice,
+                &mut token,
+                &mut format,
+                "aether job logs",
+            )?)
+        }
+        "cancel" => {
+            if !cmd_vec.is_empty() {
+                return Err("Unexpected arguments after '--' for 'aether job cancel'.".to_string());
+            }
+            JobCliAction::Cancel(parse_single_id_action(
+                flag_slice,
+                &mut token,
+                &mut format,
+                "aether job cancel",
+            )?)
+        }
+        "delete" | "rm" => {
+            if !cmd_vec.is_empty() {
+                return Err("Unexpected arguments after '--' for 'aether job delete'.".to_string());
+            }
+            JobCliAction::Delete(parse_single_id_action(
+                flag_slice,
+                &mut token,
+                &mut format,
+                "aether job delete",
+            )?)
+        }
+        other => {
+            return Err(format!(
+                "Unknown job subcommand '{}'. Use submit, list, get, logs, cancel, or delete.",
+                other
+            ));
+        }
+    };
+
+    Ok(JobCliParsed {
+        action,
+        token,
+        format,
+    })
+}
+
+#[derive(Debug)]
+enum ScheduleCliAction {
+    Create(ConfigValue),
+    List,
+    Get(String),
+    Pause(String),
+    Resume(String),
+    Trigger(String),
+    Delete(String),
+}
+
+#[derive(Debug)]
+struct ScheduleCliParsed {
+    action: ScheduleCliAction,
+    token: Option<String>,
+    format: OutputFormat,
+}
+
+fn parse_schedule_cli_args(
+    args: &[String],
+    default_fmt: OutputFormat,
+) -> Result<ScheduleCliParsed, String> {
+    if args.len() < 3 {
+        return Err(
+            "Usage: aether schedule <create|list|get|pause|resume|trigger|delete> ...".to_string(),
+        );
+    }
+    let action_str = args[2].as_str();
+    let (flag_slice, cmd_vec) = split_at_dashdash(&args[3..]);
+    let mut token = None;
+    let mut format = default_fmt;
+
+    let action = match action_str {
+        "create" => {
+            let mut payload = webergency_stack_core::json!({});
+            let mut env_map = std::collections::BTreeMap::new();
+            let mut allowed_domains = Vec::new();
+            let mut allowed_ips = Vec::new();
+            let mut caps = Vec::new();
+            let mut cpu_opt = None;
+            let mut mem_opt = None;
+            let mut i = 0;
+            while i < flag_slice.len() {
+                if consume_common_flag(flag_slice, &mut i, &mut token, &mut format)? {
+                    continue;
+                }
+                let flag = flag_slice[i].clone();
+                if apply_sandbox_flag(
+                    &flag,
+                    flag_slice,
+                    &mut i,
+                    &mut payload,
+                    &mut env_map,
+                    &mut allowed_domains,
+                    &mut allowed_ips,
+                    &mut caps,
+                    &mut cpu_opt,
+                    &mut mem_opt,
+                    "aether schedule create",
+                )? {
+                    continue;
+                }
+                match flag.as_str() {
+                    "--name" => {
+                        let val = require_flag_value(flag_slice, &mut i, &flag)?;
+                        payload["name"] = ConfigValue::String(val.to_string());
+                    }
+                    "--cron" => {
+                        let val = require_flag_value(flag_slice, &mut i, &flag)?;
+                        payload["cron"] = ConfigValue::String(val.to_string());
+                    }
+                    "--timezone" | "--tz" => {
+                        let val = require_flag_value(flag_slice, &mut i, &flag)?;
+                        payload["timezone"] = ConfigValue::String(val.to_string());
+                    }
+                    "--template" => {
+                        let val = require_flag_value(flag_slice, &mut i, &flag)?;
+                        payload["template"] = ConfigValue::String(val.to_string());
+                    }
+                    "--image" => {
+                        let val = require_flag_value(flag_slice, &mut i, &flag)?;
+                        payload["image"] = ConfigValue::String(val.to_string());
+                    }
+                    "--overlap" => {
+                        let val = require_flag_value(flag_slice, &mut i, &flag)?;
+                        payload["overlapPolicy"] = ConfigValue::String(val.to_string());
+                    }
+                    "--retries" => {
+                        let raw = require_flag_value(flag_slice, &mut i, &flag)?;
+                        let n = raw.parse::<i64>().map_err(|_| {
+                            format!(
+                                "Invalid --retries value '{}' for 'aether schedule create': expected an integer (0-10).",
+                                raw
+                            )
+                        })?;
+                        if !(0..=10).contains(&n) {
+                            return Err(format!(
+                                "Invalid --retries value '{}' for 'aether schedule create': must be between 0 and 10.",
+                                raw
+                            ));
+                        }
+                        payload["maxRetries"] = ConfigValue::Integer(n);
+                    }
+                    "--retry-backoff" => {
+                        let raw = require_flag_value(flag_slice, &mut i, &flag)?;
+                        let n = raw.parse::<u64>().map_err(|_| {
+                            format!(
+                                "Invalid --retry-backoff value '{}' for 'aether schedule create': expected an integer.",
+                                raw
+                            )
+                        })?;
+                        payload["retryBackoffSeconds"] = ConfigValue::Integer(n as i64);
+                    }
+                    "--webhook-url" => {
+                        let val = require_flag_value(flag_slice, &mut i, &flag)?;
+                        payload["webhookUrl"] = ConfigValue::String(val.to_string());
+                    }
+                    "--webhook-secret" => {
+                        let val = require_flag_value(flag_slice, &mut i, &flag)?;
+                        payload["webhookSecret"] = ConfigValue::String(val.to_string());
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!(
+                            "Unknown flag '{}' for 'aether schedule create'.",
+                            other
+                        ));
+                    }
+                    other => {
+                        return Err(format!(
+                            "Unexpected positional argument '{}' for 'aether schedule create' (place command after '--').",
+                            other
+                        ));
+                    }
+                }
+            }
+            finalize_sandbox_payload_fields(
+                &mut payload,
+                env_map,
+                allowed_domains,
+                allowed_ips,
+                caps,
+                cpu_opt,
+                mem_opt,
+            );
+            payload["command"] = ConfigValue::Array(
+                cmd_vec.into_iter().map(ConfigValue::String).collect(),
+            );
+            ScheduleCliAction::Create(payload)
+        }
+        "list" | "ls" => {
+            if !cmd_vec.is_empty() {
+                return Err(
+                    "Unexpected arguments after '--' for 'aether schedule list'.".to_string(),
+                );
+            }
+            let mut i = 0;
+            while i < flag_slice.len() {
+                if consume_common_flag(flag_slice, &mut i, &mut token, &mut format)? {
+                    continue;
+                }
+                let arg = &flag_slice[i];
+                if arg.starts_with('-') {
+                    return Err(format!(
+                        "Unknown flag '{}' for 'aether schedule list'.",
+                        arg
+                    ));
+                }
+                return Err(format!(
+                    "Unexpected argument '{}' for 'aether schedule list'.",
+                    arg
+                ));
+            }
+            ScheduleCliAction::List
+        }
+        "get" => {
+            if !cmd_vec.is_empty() {
+                return Err(
+                    "Unexpected arguments after '--' for 'aether schedule get'.".to_string(),
+                );
+            }
+            ScheduleCliAction::Get(parse_single_id_action(
+                flag_slice,
+                &mut token,
+                &mut format,
+                "aether schedule get",
+            )?)
+        }
+        "pause" => {
+            if !cmd_vec.is_empty() {
+                return Err(
+                    "Unexpected arguments after '--' for 'aether schedule pause'.".to_string(),
+                );
+            }
+            ScheduleCliAction::Pause(parse_single_id_action(
+                flag_slice,
+                &mut token,
+                &mut format,
+                "aether schedule pause",
+            )?)
+        }
+        "resume" => {
+            if !cmd_vec.is_empty() {
+                return Err(
+                    "Unexpected arguments after '--' for 'aether schedule resume'.".to_string(),
+                );
+            }
+            ScheduleCliAction::Resume(parse_single_id_action(
+                flag_slice,
+                &mut token,
+                &mut format,
+                "aether schedule resume",
+            )?)
+        }
+        "trigger" => {
+            if !cmd_vec.is_empty() {
+                return Err(
+                    "Unexpected arguments after '--' for 'aether schedule trigger'.".to_string(),
+                );
+            }
+            ScheduleCliAction::Trigger(parse_single_id_action(
+                flag_slice,
+                &mut token,
+                &mut format,
+                "aether schedule trigger",
+            )?)
+        }
+        "delete" | "rm" => {
+            if !cmd_vec.is_empty() {
+                return Err(
+                    "Unexpected arguments after '--' for 'aether schedule delete'.".to_string(),
+                );
+            }
+            ScheduleCliAction::Delete(parse_single_id_action(
+                flag_slice,
+                &mut token,
+                &mut format,
+                "aether schedule delete",
+            )?)
+        }
+        other => {
+            return Err(format!(
+                "Unknown schedule subcommand '{}'. Use create, list, get, pause, resume, trigger, or delete.",
+                other
+            ));
+        }
+    };
+
+    Ok(ScheduleCliParsed {
+        action,
+        token,
+        format,
+    })
+}
+
+#[derive(Debug)]
+struct UsageCliParsed {
+    tenant: Option<String>,
+    token: Option<String>,
+    format: OutputFormat,
+}
+
+fn parse_usage_cli_args(
+    args: &[String],
+    default_fmt: OutputFormat,
+) -> Result<UsageCliParsed, String> {
+    let (flag_slice, extra) = split_at_dashdash(&args[2..]);
+    if !extra.is_empty() {
+        return Err("Unexpected arguments after '--' for 'aether usage'.".to_string());
+    }
+    let mut tenant = None;
+    let mut token = None;
+    let mut format = default_fmt;
+    let mut i = 0;
+    while i < flag_slice.len() {
+        if consume_common_flag(flag_slice, &mut i, &mut token, &mut format)? {
+            continue;
+        }
+        match flag_slice[i].as_str() {
+            "--tenant" => {
+                tenant = Some(require_flag_value(flag_slice, &mut i, "--tenant")?.to_string());
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("Unknown flag '{}' for 'aether usage'.", other));
+            }
+            other => {
+                return Err(format!("Unexpected argument '{}' for 'aether usage'.", other));
+            }
+        }
+    }
+    Ok(UsageCliParsed {
+        tenant,
+        token,
+        format,
+    })
+}
+
+#[derive(Debug)]
+struct ReceiptsCliParsed {
+    tenant: Option<String>,
+    limit: Option<usize>,
+    token: Option<String>,
+    format: OutputFormat,
+}
+
+fn parse_receipts_cli_args(
+    args: &[String],
+    default_fmt: OutputFormat,
+) -> Result<ReceiptsCliParsed, String> {
+    let (flag_slice, extra) = split_at_dashdash(&args[2..]);
+    if !extra.is_empty() {
+        return Err("Unexpected arguments after '--' for 'aether receipts'.".to_string());
+    }
+    let mut tenant = None;
+    let mut limit = None;
+    let mut token = None;
+    let mut format = default_fmt;
+    let mut i = 0;
+    while i < flag_slice.len() {
+        if consume_common_flag(flag_slice, &mut i, &mut token, &mut format)? {
+            continue;
+        }
+        match flag_slice[i].as_str() {
+            "--tenant" => {
+                tenant = Some(require_flag_value(flag_slice, &mut i, "--tenant")?.to_string());
+            }
+            "--limit" => {
+                let raw = require_flag_value(flag_slice, &mut i, "--limit")?;
+                let n = raw.parse::<usize>().map_err(|_| {
+                    format!(
+                        "Invalid --limit value '{}' for 'aether receipts': expected a non-negative integer.",
+                        raw
+                    )
+                })?;
+                limit = Some(n);
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("Unknown flag '{}' for 'aether receipts'.", other));
+            }
+            other => {
+                return Err(format!(
+                    "Unexpected argument '{}' for 'aether receipts'.",
+                    other
+                ));
+            }
+        }
+    }
+    Ok(ReceiptsCliParsed {
+        tenant,
+        limit,
+        token,
+        format,
+    })
+}
+
+fn validate_runtime_install_arg(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "gvisor" | "runsc" => Ok("gvisor"),
+        "krun" | "libkrun" => Ok("krun"),
+        "oci" | "default" => Err(
+            "OCI runtime is built-in and does not require installation. Use 'gvisor' or 'krun'."
+                .to_string(),
+        ),
+        "kata" => Err(
+            "Isolation runtime 'kata' is no longer supported. Use 'gvisor' or 'krun'."
+                .to_string(),
+        ),
+        other => Err(format!(
+            "Invalid isolation runtime '{}'. Expected 'gvisor' or 'krun'.",
+            other
+        )),
+    }
+}
+
+fn format_runtime_status_table(val: &ConfigValue) -> String {
+    let mut table = AsciiTable::new(vec![
+        TableColumn::new("ISOLATION").min_width(9),
+        TableColumn::new("INSTALLED").min_width(9),
+        TableColumn::new("BINARY").min_width(24),
+        TableColumn::new("REGISTERED").min_width(10),
+        TableColumn::new("KVM").min_width(5),
+        TableColumn::new("NOTES").min_width(32),
+    ]);
+
+    if let Some(arr) = val.get("runtimes").and_then(|v| v.as_array()) {
+        for item in arr {
+            let iso = item.get("isolation").and_then(|v| v.as_str()).unwrap_or("-");
+            let installed = if item
+                .get("installed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                "yes"
+            } else {
+                "no"
+            };
+            let binary = item
+                .get("binaryPath")
+                .and_then(|v| v.as_str())
+                .unwrap_or("-");
+            let registered = if item
+                .get("registeredInConf")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                "yes"
+            } else {
+                "no"
+            };
+            let kvm = if item
+                .get("kvmAvailable")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                "yes"
+            } else {
+                "no"
+            };
+            let notes = item.get("notes").and_then(|v| v.as_str()).unwrap_or("-");
+            table.add_row(vec![
+                iso.to_string(),
+                installed.to_string(),
+                binary.to_string(),
+                registered.to_string(),
+                kvm.to_string(),
+                notes.to_string(),
+            ]);
+        }
+    }
+
+    let auto_install = val
+        .get("autoInstallIsolation")
+        .and_then(|v| v.as_bool())
+        .map(|b| if b { "enabled" } else { "disabled" })
+        .unwrap_or("unknown");
+
+    format!(
+        "{}\nAuto-install isolation: {}\n",
+        table.render().join("\n"),
+        auto_install
+    )
+}
+
+#[derive(Debug, PartialEq)]
+struct DoctorCliParsed {
+    json: bool,
+    local: bool,
+    token: Option<String>,
+    format: OutputFormat,
+}
+
+#[derive(Debug, PartialEq)]
+struct GcCliParsed {
+    dry_run: bool,
+    json: bool,
+    token: Option<String>,
+    format: OutputFormat,
+}
+
+pub(crate) fn is_doctor_auth_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+}
+
+fn parse_doctor_cli_args(
+    args: &[String],
+    default_fmt: OutputFormat,
+) -> Result<DoctorCliParsed, String> {
+    let mut json = false;
+    let mut local = false;
+    let mut token = None;
+    let mut format = default_fmt;
+    let flag_slice = &args[2..];
+    let mut i = 0;
+    while i < flag_slice.len() {
+        if flag_slice[i] == "--json" {
+            json = true;
+            format = OutputFormat::Json;
+            i += 1;
+            continue;
+        }
+        if flag_slice[i] == "--local" {
+            local = true;
+            i += 1;
+            continue;
+        }
+        if consume_common_flag(flag_slice, &mut i, &mut token, &mut format)? {
+            continue;
+        }
+        return Err(format!(
+            "Unknown argument '{}' for 'aether doctor'.",
+            flag_slice[i]
+        ));
+    }
+    Ok(DoctorCliParsed {
+        json,
+        local,
+        token,
+        format,
+    })
+}
+
+fn parse_gc_cli_args(
+    args: &[String],
+    default_fmt: OutputFormat,
+) -> Result<GcCliParsed, String> {
+    let mut dry_run = false;
+    let mut json = false;
+    let mut token = None;
+    let mut format = default_fmt;
+    let flag_slice = &args[2..];
+    let mut i = 0;
+    while i < flag_slice.len() {
+        if flag_slice[i] == "--json" {
+            json = true;
+            format = OutputFormat::Json;
+            i += 1;
+            continue;
+        }
+        if flag_slice[i] == "--dry-run" {
+            dry_run = true;
+            i += 1;
+            continue;
+        }
+        if consume_common_flag(flag_slice, &mut i, &mut token, &mut format)? {
+            continue;
+        }
+        return Err(format!(
+            "Unknown argument '{}' for 'aether gc'.",
+            flag_slice[i]
+        ));
+    }
+    Ok(GcCliParsed {
+        dry_run,
+        json,
+        token,
+        format,
+    })
+}
+
+fn print_doctor_report_table(report: &ConfigValue) {
+    let overall = report
+        .get("overall")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let host_os = report.get("hostOs").and_then(|v| v.as_str()).unwrap_or("");
+    let arch = report.get("arch").and_then(|v| v.as_str()).unwrap_or("");
+    println!(
+        "Aether Doctor — overall: {} ({}/{})",
+        overall.to_uppercase(),
+        host_os,
+        arch
+    );
+
+    let mut table = AsciiTable::new(vec![
+        TableColumn::new("CHECK"),
+        TableColumn::new("STATUS"),
+        TableColumn::new("DETAIL"),
+        TableColumn::new("REMEDIATION"),
+    ]);
+    if let Some(checks) = report.get("checks").and_then(|v| v.as_array()) {
+        for c in checks {
+            let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("unknown");
+            let status = c.get("status").and_then(|v| v.as_str()).unwrap_or("unknown");
+            let detail = c.get("detail").and_then(|v| v.as_str()).unwrap_or("");
+            let rem = c
+                .get("remediation")
+                .and_then(|v| v.as_str())
+                .unwrap_or("-");
+            table.add_row(vec![
+                name.to_string(),
+                status.to_uppercase(),
+                detail.to_string(),
+                rem.to_string(),
+            ]);
+        }
+    }
+    for line in table.render() {
+        println!("{}", line);
+    }
+}
+
+fn print_gc_report_table(report: &ConfigValue) {
+    let dry_run = report
+        .get("dryRun")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let arr_len = |key: &str| {
+        report
+            .get(key)
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0)
+    };
+    let freed_bytes = report
+        .get("freedBytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let errors = report
+        .get("errors")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+
+    let title = if dry_run {
+        "Aether GC Summary (DRY RUN)"
+    } else {
+        "Aether GC Summary"
+    };
+    println!("{}", title);
+    let mut table = AsciiTable::new(vec![
+        TableColumn::new("RESOURCE"),
+        TableColumn::new("COUNT / SIZE")
+            .align(webergency_stack_core::cli::TableAlign::Right),
+    ]);
+    table.add_row(vec![
+        "Static temp dirs".to_string(),
+        arr_len("removedStaticTempDirs").to_string(),
+    ]);
+    table.add_row(vec![
+        "Containers".to_string(),
+        arr_len("removedContainers").to_string(),
+    ]);
+    table.add_row(vec![
+        "Network namespaces".to_string(),
+        arr_len("removedNetns").to_string(),
+    ]);
+    table.add_row(vec![
+        "nftables tables".to_string(),
+        arr_len("removedNftTables").to_string(),
+    ]);
+    table.add_row(vec![
+        "Job log files".to_string(),
+        arr_len("removedJobLogFiles").to_string(),
+    ]);
+    table.add_row(vec![
+        "Freed bytes".to_string(),
+        format!("{} ({})", format_bytes(freed_bytes), freed_bytes),
+    ]);
+    table.add_row(vec!["Errors".to_string(), errors.to_string()]);
+    for line in table.render() {
+        println!("{}", line);
+    }
+
+    if let Some(errs) = report.get("errors").and_then(|v| v.as_array()) {
+        for e in errs {
+            if let Some(msg) = e.as_str() {
+                eprintln!("  error: {}", msg);
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum IngressCliAction {
+    Status,
+    RouteAdd(aether_common::system::ingress::IngressRoute),
+    RouteRemove(String),
+    CaCert,
+}
+
+#[derive(Debug)]
+struct IngressCliParsed {
+    action: IngressCliAction,
+    json: bool,
+    token: Option<String>,
+    format: OutputFormat,
+}
+
+fn parse_ingress_cli_args(
+    args: &[String],
+    default_fmt: OutputFormat,
+) -> Result<IngressCliParsed, String> {
+    if args.len() < 3 {
+        return Err("Missing subcommand for 'aether ingress' (expected: status | route | ca-cert)".to_string());
+    }
+
+    let mut json = false;
+    let mut token = None;
+    let mut format = default_fmt;
+    let sub = args[2].as_str();
+
+    match sub {
+        "status" => {
+            let flag_slice = &args[3..];
+            let mut i = 0;
+            while i < flag_slice.len() {
+                if flag_slice[i] == "--json" {
+                    json = true;
+                    format = OutputFormat::Json;
+                    i += 1;
+                    continue;
+                }
+                if consume_common_flag(flag_slice, &mut i, &mut token, &mut format)? {
+                    continue;
+                }
+                return Err(format!(
+                    "Unknown argument '{}' for 'aether ingress status'.",
+                    flag_slice[i]
+                ));
+            }
+            Ok(IngressCliParsed {
+                action: IngressCliAction::Status,
+                json,
+                token,
+                format,
+            })
+        }
+        "ca-cert" => {
+            let flag_slice = &args[3..];
+            let mut i = 0;
+            while i < flag_slice.len() {
+                if consume_common_flag(flag_slice, &mut i, &mut token, &mut format)? {
+                    continue;
+                }
+                return Err(format!(
+                    "Unknown argument '{}' for 'aether ingress ca-cert'.",
+                    flag_slice[i]
+                ));
+            }
+            Ok(IngressCliParsed {
+                action: IngressCliAction::CaCert,
+                json,
+                token,
+                format,
+            })
+        }
+        "route" => {
+            let Some(route_op) = args.get(3).map(String::as_str) else {
+                return Err("Missing action for 'aether ingress route' (expected: add | remove)".to_string());
+            };
+            match route_op {
+                "add" => {
+                    let flag_slice = &args[4..];
+                    let mut positionals: Vec<String> = Vec::new();
+                    let mut route = aether_common::system::ingress::IngressRoute::default();
+                    let mut i = 0;
+                    while i < flag_slice.len() {
+                        match flag_slice[i].as_str() {
+                            "--json" => {
+                                json = true;
+                                format = OutputFormat::Json;
+                                i += 1;
+                            }
+                            "--tls-passthrough" => {
+                                route.tls_passthrough = true;
+                                i += 1;
+                            }
+                            "--cert-mode" => {
+                                let raw = require_flag_value(flag_slice, &mut i, "--cert-mode")?;
+                                let mode = aether_common::system::ingress::IngressCertMode::parse(raw)?;
+                                route.cert_mode = Some(mode);
+                            }
+                            "--static-root" => {
+                                let dir = require_flag_value(flag_slice, &mut i, "--static-root")?;
+                                route.static_root = Some(dir.to_string());
+                            }
+                            "--insecure-upstream" => {
+                                route.tls_insecure_skip_verify = true;
+                                i += 1;
+                            }
+                            "--no-websocket" => {
+                                route.websocket = false;
+                                i += 1;
+                            }
+                            other => {
+                                if consume_common_flag(flag_slice, &mut i, &mut token, &mut format)? {
+                                    continue;
+                                }
+                                if other.starts_with('-') {
+                                    return Err(format!(
+                                        "Unknown flag '{}' for 'aether ingress route add'.",
+                                        other
+                                    ));
+                                }
+                                positionals.push(other.to_string());
+                                i += 1;
+                            }
+                        }
+                    }
+                    if positionals.len() < 2 {
+                        return Err(
+                            "Usage: aether ingress route add <host> <upstream> [--tls-passthrough] [--cert-mode auto|acme|custom|self_ca] [--static-root <dir>] [--insecure-upstream] [--no-websocket] [--json]"
+                                .to_string(),
+                        );
+                    }
+                    if positionals.len() > 2 {
+                        return Err(format!(
+                            "Unexpected positional argument '{}' for 'aether ingress route add'.",
+                            positionals[2]
+                        ));
+                    }
+                    route.host = positionals.remove(0);
+                    route.upstream = Some(positionals.remove(0));
+                    Ok(IngressCliParsed {
+                        action: IngressCliAction::RouteAdd(route),
+                        json,
+                        token,
+                        format,
+                    })
+                }
+                "remove" => {
+                    let flag_slice = &args[4..];
+                    let mut positionals: Vec<String> = Vec::new();
+                    let mut i = 0;
+                    while i < flag_slice.len() {
+                        if flag_slice[i] == "--json" {
+                            json = true;
+                            format = OutputFormat::Json;
+                            i += 1;
+                            continue;
+                        }
+                        if consume_common_flag(flag_slice, &mut i, &mut token, &mut format)? {
+                            continue;
+                        }
+                        if flag_slice[i].starts_with('-') {
+                            return Err(format!(
+                                "Unknown flag '{}' for 'aether ingress route remove'.",
+                                flag_slice[i]
+                            ));
+                        }
+                        positionals.push(flag_slice[i].clone());
+                        i += 1;
+                    }
+                    if positionals.len() != 1 {
+                        return Err(
+                            "Usage: aether ingress route remove <host> [--json]".to_string(),
+                        );
+                    }
+                    Ok(IngressCliParsed {
+                        action: IngressCliAction::RouteRemove(positionals.remove(0)),
+                        json,
+                        token,
+                        format,
+                    })
+                }
+                other => Err(format!(
+                    "Unknown action '{}' for 'aether ingress route' (expected: add | remove).",
+                    other
+                )),
+            }
+        }
+        other => Err(format!(
+            "Unknown subcommand '{}' for 'aether ingress' (expected: status | route | ca-cert).",
+            other
+        )),
+    }
+}
+
+fn print_ingress_status_table(status: &ConfigValue) {
+    let cfg = status.get("config").unwrap_or(&ConfigValue::Null);
+    let enabled = cfg
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let http_bind = cfg
+        .get("httpBind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("0.0.0.0:80");
+    let https_bind = cfg
+        .get("httpsBind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("0.0.0.0:443");
+    let cert_mode = cfg
+        .get("certMode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("auto");
+    let challenge = cfg
+        .get("acmeChallenge")
+        .and_then(|v| v.as_str())
+        .unwrap_or("http-01");
+
+    println!(
+        "Aether Ingress — {} (http={}, https={}, certMode={}, acmeChallenge={})",
+        if enabled { "ENABLED" } else { "DISABLED" },
+        http_bind,
+        https_bind,
+        cert_mode,
+        challenge
+    );
+
+    let routes = status
+        .get("routes")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if routes.is_empty() {
+        println!("\nRoutes: (none configured)");
+    } else {
+        println!("\nRoutes:");
+        let mut table = AsciiTable::new(vec![
+            TableColumn::new("HOST"),
+            TableColumn::new("UPSTREAM"),
+            TableColumn::new("STATIC ROOT"),
+            TableColumn::new("PASSTHROUGH"),
+            TableColumn::new("CERT MODE"),
+            TableColumn::new("WS"),
+        ]);
+        for r in &routes {
+            table.add_row(vec![
+                r.get("host").and_then(|v| v.as_str()).unwrap_or("-").to_string(),
+                r.get("upstream").and_then(|v| v.as_str()).unwrap_or("-").to_string(),
+                r.get("staticRoot").and_then(|v| v.as_str()).unwrap_or("-").to_string(),
+                if r.get("tlsPassthrough").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    "yes"
+                } else {
+                    "no"
+                }
+                .to_string(),
+                r.get("certMode").and_then(|v| v.as_str()).unwrap_or("default").to_string(),
+                if r.get("websocket").and_then(|v| v.as_bool()).unwrap_or(true) {
+                    "yes"
+                } else {
+                    "no"
+                }
+                .to_string(),
+            ]);
+        }
+        for line in table.render() {
+            println!("{}", line);
+        }
+    }
+
+    let certs = status
+        .get("certs")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if !certs.is_empty() {
+        println!("\nCertificates:");
+        let mut table = AsciiTable::new(vec![
+            TableColumn::new("DOMAIN"),
+            TableColumn::new("MODE"),
+            TableColumn::new("DAYS LEFT")
+                .align(webergency_stack_core::cli::TableAlign::Right),
+            TableColumn::new("ISSUER"),
+        ]);
+        for c in &certs {
+            table.add_row(vec![
+                c.get("domain").and_then(|v| v.as_str()).unwrap_or("-").to_string(),
+                c.get("mode").and_then(|v| v.as_str()).unwrap_or("-").to_string(),
+                c.get("daysRemaining")
+                    .and_then(|v| v.as_i64())
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+                c.get("issuer").and_then(|v| v.as_str()).unwrap_or("-").to_string(),
+            ]);
+        }
+        for line in table.render() {
+            println!("{}", line);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3638,8 +6674,108 @@ mod tests {
         let reps_help = app.render_subcommand_help("reps").expect("alias reps help");
         assert!(reps_help.contains("replicas"));
 
+        let remove_help = app.render_subcommand_help("remove").expect("remove help");
+        assert!(remove_help.contains("id_or_name"));
+        let rm_help = app.render_subcommand_help("rm").expect("alias rm help");
+        assert!(rm_help.contains("remove"));
+
         let up_help = app.render_subcommand_help("up").expect("up help");
         assert!(up_help.contains("--build"));
+
+        let run_help = app.render_subcommand_help("run").expect("run help");
+        assert!(run_help.contains("--allow"));
+        assert!(run_help.contains("--read-only"));
+        assert!(run_help.contains("--collect"));
+
+        let task_help = app.render_subcommand_help("task").expect("task help");
+        assert!(task_help.contains("create"));
+        assert!(task_help.contains("exec"));
+        assert!(task_help.contains("templates"));
+        assert!(task_help.contains("--template"));
+        assert!(task_help.contains("--cap"));
+        assert!(task_help.contains("shell"));
+        assert!(task_help.contains("upload"));
+        assert!(task_help.contains("download"));
+        assert!(task_help.contains("--isolation"));
+        assert!(task_help.contains("ls"));
+        assert!(task_help.contains("rm"));
+
+        let mcp_help = app.render_subcommand_help("mcp").expect("mcp help");
+        assert!(mcp_help.contains("Model Context Protocol"));
+
+        let runtime_help = app.render_subcommand_help("runtime").expect("runtime help");
+        assert!(runtime_help.contains("status"));
+        assert!(runtime_help.contains("install"));
+        assert!(runtime_help.contains("gvisor"));
+        assert!(runtime_help.contains("krun"));
+
+        assert!(!run_help.to_ascii_lowercase().contains("kata"));
+        assert!(!task_help.to_ascii_lowercase().contains("kata"));
+        assert!(run_help.contains("oci | gvisor | krun"));
+        assert!(task_help.contains("oci | gvisor | krun"));
+    }
+
+    #[test]
+    fn test_validate_runtime_install_arg() {
+        assert_eq!(validate_runtime_install_arg("gvisor"), Ok("gvisor"));
+        assert_eq!(validate_runtime_install_arg("GVISOR"), Ok("gvisor"));
+        assert_eq!(validate_runtime_install_arg("runsc"), Ok("gvisor"));
+        assert_eq!(validate_runtime_install_arg("krun"), Ok("krun"));
+        assert_eq!(validate_runtime_install_arg("libkrun"), Ok("krun"));
+
+        let oci_err = validate_runtime_install_arg("oci").unwrap_err();
+        assert!(oci_err.contains("built-in"));
+        let kata_err = validate_runtime_install_arg("kata").unwrap_err();
+        assert!(kata_err.contains("no longer supported"));
+        let bad_err = validate_runtime_install_arg("firecracker").unwrap_err();
+        assert!(bad_err.contains("gvisor"));
+        assert!(bad_err.contains("krun"));
+    }
+
+    #[test]
+    fn test_format_runtime_status_table() {
+        let payload = webergency_stack_core::json!({
+            "autoInstallIsolation": true,
+            "runtimes": [
+                {
+                    "isolation": "oci",
+                    "installed": true,
+                    "binaryPath": "/usr/bin/crun",
+                    "registeredInConf": true,
+                    "kvmAvailable": false,
+                    "autoInstallSupported": false,
+                    "notes": "Default OCI runtime"
+                },
+                {
+                    "isolation": "gvisor",
+                    "installed": false,
+                    "binaryPath": null,
+                    "registeredInConf": false,
+                    "kvmAvailable": false,
+                    "autoInstallSupported": true,
+                    "notes": "Not installed"
+                },
+                {
+                    "isolation": "krun",
+                    "installed": true,
+                    "binaryPath": "/usr/bin/crun-krun",
+                    "registeredInConf": true,
+                    "kvmAvailable": true,
+                    "autoInstallSupported": true,
+                    "notes": "Ready"
+                }
+            ]
+        });
+        let rendered = format_runtime_status_table(&payload);
+        assert!(rendered.contains("ISOLATION"));
+        assert!(rendered.contains("INSTALLED"));
+        assert!(rendered.contains("BINARY"));
+        assert!(rendered.contains("REGISTERED"));
+        assert!(rendered.contains("KVM"));
+        assert!(rendered.contains("NOTES"));
+        assert!(rendered.contains("gvisor"));
+        assert!(rendered.contains("/usr/bin/crun-krun"));
+        assert!(rendered.contains("Auto-install isolation: enabled"));
     }
 
     #[test]
@@ -3688,5 +6824,320 @@ allowedIPs:
         assert_eq!(spec.allowed_ips, vec!["1.1.1.1:443"]);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn svec(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn test_runtime_install_skips_token_flag_value() {
+        let args = svec(&["aether", "runtime", "install", "-t", "secret-tok", "gvisor"]);
+        let parsed = parse_runtime_cli_args(&args, OutputFormat::Table).unwrap();
+        assert_eq!(parsed.token.as_deref(), Some("secret-tok"));
+        assert!(matches!(parsed.action, RuntimeCliAction::Install("gvisor")));
+
+        let args_long = svec(&["aether", "runtime", "install", "--token", "tok2", "--yaml", "krun"]);
+        let parsed_long = parse_runtime_cli_args(&args_long, OutputFormat::Table).unwrap();
+        assert_eq!(parsed_long.token.as_deref(), Some("tok2"));
+        assert_eq!(parsed_long.format, OutputFormat::Yaml);
+        assert!(matches!(parsed_long.action, RuntimeCliAction::Install("krun")));
+
+        let err_unknown = parse_runtime_cli_args(
+            &svec(&["aether", "runtime", "install", "--bogus", "gvisor"]),
+            OutputFormat::Table,
+        )
+        .unwrap_err();
+        assert!(err_unknown.contains("Unknown flag"));
+    }
+
+    #[test]
+    fn test_job_cli_dashdash_id_order_flags_and_errors() {
+        // `-t` after `--` must go to container command, NOT auth token
+        let args = svec(&[
+            "aether", "job", "submit", "--template", "python", "--env", "FOO=bar",
+            "--allow", "example.com", "--allow", "1.1.1.1/32", "--isolation", "gvisor",
+            "--cpu", "1.5", "--memory", "512m", "--timeout", "90", "--read-only",
+            "--cap", "code_execution", "--retries", "3", "--retry-backoff", "10",
+            "--priority", "5", "--webhook-secret", "whsec", "--yaml",
+            "--", "python3", "app.py", "-t", "not-a-cli-token",
+        ]);
+        let parsed = parse_job_cli_args(&args, OutputFormat::Table).unwrap();
+        assert!(parsed.token.is_none());
+        assert_eq!(parsed.format, OutputFormat::Yaml);
+        match parsed.action {
+            JobCliAction::Submit(payload) => {
+                assert_eq!(payload["template"].as_str(), Some("python"));
+                assert_eq!(payload["env"]["FOO"].as_str(), Some("bar"));
+                assert_eq!(payload["allowedDomains"][0].as_str(), Some("example.com"));
+                assert_eq!(payload["allowedIPs"][0].as_str(), Some("1.1.1.1/32"));
+                assert_eq!(payload["isolation"].as_str(), Some("gvisor"));
+                assert_eq!(payload["limits"]["cpu"].as_f64(), Some(1.5));
+                assert_eq!(payload["limits"]["memory"].as_str(), Some("512m"));
+                assert_eq!(payload["timeoutSeconds"].as_i64(), Some(90));
+                assert_eq!(payload["readOnlyRootfs"].as_bool(), Some(true));
+                assert_eq!(payload["capabilities"][0].as_str(), Some("code_execution"));
+                assert_eq!(payload["maxRetries"].as_i64(), Some(3));
+                assert_eq!(payload["retryBackoffSeconds"].as_i64(), Some(10));
+                assert_eq!(payload["priority"].as_i64(), Some(5));
+                assert_eq!(payload["webhookSecret"].as_str(), Some("whsec"));
+                assert_eq!(payload["command"][2].as_str(), Some("-t"));
+                assert_eq!(payload["command"][3].as_str(), Some("not-a-cli-token"));
+            }
+            other => panic!("expected Submit, got {:?}", other),
+        }
+
+        // Token preceding ID must not break ID extraction
+        let get_parsed = parse_job_cli_args(
+            &svec(&["aether", "job", "get", "-t", "tok", "job_123", "--quiet"]),
+            OutputFormat::Table,
+        )
+        .unwrap();
+        assert_eq!(get_parsed.token.as_deref(), Some("tok"));
+        assert_eq!(get_parsed.format, OutputFormat::Quiet);
+        assert!(matches!(get_parsed.action, JobCliAction::Get(id) if id == "job_123"));
+
+        // Reject unknown flag and invalid non-integer --retries / --priority
+        assert!(parse_job_cli_args(
+            &svec(&["aether", "job", "submit", "--nope", "--", "echo"]),
+            OutputFormat::Table
+        ).is_err());
+        assert!(parse_job_cli_args(
+            &svec(&["aether", "job", "submit", "--retries", "abc", "--", "echo"]),
+            OutputFormat::Table
+        ).is_err());
+        assert!(parse_job_cli_args(
+            &svec(&["aether", "job", "submit", "--priority", "high", "--", "echo"]),
+            OutputFormat::Table
+        ).is_err());
+    }
+
+    #[test]
+    fn test_schedule_usage_receipts_cli_parsing() {
+        let sched = parse_schedule_cli_args(
+            &svec(&[
+                "aether", "schedule", "create", "--name", "nightly", "--cron", "@daily",
+                "--env", "A=1", "--allow", "api.example.com", "--isolation", "gvisor",
+                "--cpu", "0.5", "--memory", "256m", "--timeout", "60", "--read-only",
+                "--cap", "shell", "--webhook-secret", "sec", "--retry-backoff", "15",
+                "--retries", "2", "--", "sh", "-c", "echo -t foo",
+            ]),
+            OutputFormat::Table,
+        )
+        .unwrap();
+        assert!(sched.token.is_none());
+        match sched.action {
+            ScheduleCliAction::Create(payload) => {
+                assert_eq!(payload["name"].as_str(), Some("nightly"));
+                assert_eq!(payload["cron"].as_str(), Some("@daily"));
+                assert_eq!(payload["webhookSecret"].as_str(), Some("sec"));
+                assert_eq!(payload["retryBackoffSeconds"].as_i64(), Some(15));
+                assert_eq!(payload["readOnlyRootfs"].as_bool(), Some(true));
+                assert_eq!(payload["env"]["A"].as_str(), Some("1"));
+            }
+            other => panic!("expected Create, got {:?}", other),
+        }
+
+        let pause = parse_schedule_cli_args(
+            &svec(&["aether", "schedule", "pause", "--token", "t1", "sched_42"]),
+            OutputFormat::Table,
+        )
+        .unwrap();
+        assert_eq!(pause.token.as_deref(), Some("t1"));
+        assert!(matches!(pause.action, ScheduleCliAction::Pause(id) if id == "sched_42"));
+
+        assert!(parse_schedule_cli_args(
+            &svec(&["aether", "schedule", "create", "--unknown"]),
+            OutputFormat::Table
+        ).is_err());
+        assert!(parse_schedule_cli_args(
+            &svec(&["aether", "schedule", "create", "--retries", "bad"]),
+            OutputFormat::Table
+        ).is_err());
+
+        assert!(parse_usage_cli_args(
+            &svec(&["aether", "usage", "--bogus"]),
+            OutputFormat::Table
+        ).is_err());
+        assert!(parse_receipts_cli_args(
+            &svec(&["aether", "receipts", "--limit", "nan"]),
+            OutputFormat::Table
+        ).is_err());
+        let quiet_out = format_cli_value(&webergency_stack_core::json!({"id": "job_9"}), OutputFormat::Quiet);
+        assert_eq!(quiet_out, "job_9\n");
+
+        let tz_sched = parse_schedule_cli_args(
+            &svec(&[
+                "aether", "schedule", "create", "--name", "eu-morning",
+                "--cron", "0 9 * * *", "--timezone", "Europe/Prague",
+            ]),
+            OutputFormat::Table,
+        )
+        .unwrap();
+        match tz_sched.action {
+            ScheduleCliAction::Create(payload) => {
+                assert_eq!(payload["timezone"].as_str(), Some("Europe/Prague"));
+            }
+            other => panic!("expected Create, got {:?}", other),
+        }
+
+        let tz_alias = parse_schedule_cli_args(
+            &svec(&[
+                "aether", "schedule", "create", "--cron", "0 9 * * *", "--tz", "+02:00",
+            ]),
+            OutputFormat::Table,
+        )
+        .unwrap();
+        match tz_alias.action {
+            ScheduleCliAction::Create(payload) => {
+                assert_eq!(payload["timezone"].as_str(), Some("+02:00"));
+            }
+            other => panic!("expected Create, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_doctor_and_gc_cli_parsing() {
+        let doc = parse_doctor_cli_args(
+            &svec(&["aether", "doctor", "--local", "--json", "-t", "tok"]),
+            OutputFormat::Table,
+        )
+        .unwrap();
+        assert!(doc.local);
+        assert!(doc.json);
+        assert_eq!(doc.token.as_deref(), Some("tok"));
+
+        assert!(parse_doctor_cli_args(
+            &svec(&["aether", "doctor", "--bogus"]),
+            OutputFormat::Table
+        ).is_err());
+
+        let gc = parse_gc_cli_args(
+            &svec(&["aether", "gc", "--dry-run", "--json", "--token", "t2"]),
+            OutputFormat::Table,
+        )
+        .unwrap();
+        assert!(gc.dry_run);
+        assert!(gc.json);
+        assert_eq!(gc.token.as_deref(), Some("t2"));
+
+        assert!(parse_gc_cli_args(
+            &svec(&["aether", "gc", "--unknown"]),
+            OutputFormat::Table
+        ).is_err());
+
+        assert!(is_doctor_auth_error("HTTP 401 Unauthorized"));
+        assert!(is_doctor_auth_error("403 forbidden"));
+        assert!(!is_doctor_auth_error("connection refused"));
+
+        let app = build_cli_app();
+        assert!(app.render_subcommand_help("doctor").unwrap().contains("--local"));
+        assert!(app.render_subcommand_help("gc").unwrap().contains("--dry-run"));
+        assert!(app.render_subcommand_help("schedule").unwrap().contains("--timezone"));
+    }
+
+    #[test]
+    fn test_ingress_cli_parsing_and_help() {
+        let status = parse_ingress_cli_args(
+            &svec(&["aether", "ingress", "status", "--json", "-t", "tok"]),
+            OutputFormat::Table,
+        )
+        .unwrap();
+        assert!(status.json);
+        assert_eq!(status.token.as_deref(), Some("tok"));
+        assert_eq!(status.action, IngressCliAction::Status);
+
+        let add = parse_ingress_cli_args(
+            &svec(&[
+                "aether",
+                "ingress",
+                "route",
+                "add",
+                "atlas.example.com",
+                "tcp://127.0.0.1:7443",
+                "--tls-passthrough",
+                "--cert-mode",
+                "self_ca",
+                "--static-root",
+                "/var/www/atlas",
+                "--insecure-upstream",
+                "--no-websocket",
+                "--json",
+            ]),
+            OutputFormat::Table,
+        )
+        .unwrap();
+        assert!(add.json);
+        match add.action {
+            IngressCliAction::RouteAdd(route) => {
+                assert_eq!(route.host, "atlas.example.com");
+                assert_eq!(route.upstream.as_deref(), Some("tcp://127.0.0.1:7443"));
+                assert!(route.tls_passthrough);
+                assert_eq!(
+                    route.cert_mode,
+                    Some(aether_common::system::ingress::IngressCertMode::SelfCa)
+                );
+                assert_eq!(route.static_root.as_deref(), Some("/var/www/atlas"));
+                assert!(route.tls_insecure_skip_verify);
+                assert!(!route.websocket);
+            }
+            other => panic!("expected RouteAdd, got {:?}", other),
+        }
+
+        // Invalid --cert-mode rejected
+        let bad_mode = parse_ingress_cli_args(
+            &svec(&[
+                "aether",
+                "ingress",
+                "route",
+                "add",
+                "atlas.example.com",
+                "http://127.0.0.1:7443",
+                "--cert-mode",
+                "invalid",
+            ]),
+            OutputFormat::Table,
+        );
+        assert!(bad_mode.is_err());
+
+        // Missing upstream rejected
+        assert!(parse_ingress_cli_args(
+            &svec(&["aether", "ingress", "route", "add", "atlas.example.com"]),
+            OutputFormat::Table,
+        )
+        .is_err());
+
+        // Unknown flag rejected
+        assert!(parse_ingress_cli_args(
+            &svec(&["aether", "ingress", "status", "--bogus"]),
+            OutputFormat::Table,
+        )
+        .is_err());
+
+        let rem = parse_ingress_cli_args(
+            &svec(&["aether", "ingress", "route", "remove", "atlas.example.com", "--json"]),
+            OutputFormat::Table,
+        )
+        .unwrap();
+        assert!(rem.json);
+        assert_eq!(
+            rem.action,
+            IngressCliAction::RouteRemove("atlas.example.com".to_string())
+        );
+
+        let ca = parse_ingress_cli_args(
+            &svec(&["aether", "ingress", "ca-cert", "--token", "t3"]),
+            OutputFormat::Table,
+        )
+        .unwrap();
+        assert_eq!(ca.token.as_deref(), Some("t3"));
+        assert_eq!(ca.action, IngressCliAction::CaCert);
+
+        let help = build_cli_app()
+            .render_subcommand_help("ingress")
+            .expect("ingress help");
+        assert!(help.contains("--tls-passthrough"));
+        assert!(help.contains("--cert-mode"));
+        assert!(help.contains("ca-cert"));
     }
 }

@@ -123,17 +123,20 @@ pub fn parse_dns_question(buffer: &[u8]) -> Option<(String, u16, u16)> {
     Some((labels.join("."), qtype, qclass))
 }
 
+const MIN_DNS_TTL_SECS: u64 = 30;
+const MAX_DNS_TTL_SECS: u64 = 3600;
+
 /// Extracts both IPv4 `A` records (`rtype == 1`, `rdlength == 4`) and IPv6 `AAAA` records
-/// (`rtype == 28`, `rdlength == 16`) from a DNS response packet.
-pub fn parse_dns_answers(buffer: &[u8]) -> Vec<String> {
-    let mut ips = Vec::new();
+/// (`rtype == 28`, `rdlength == 16`) along with their record TTL (in seconds).
+pub fn parse_dns_answers_with_ttl(buffer: &[u8]) -> Vec<(String, u32)> {
+    let mut records = Vec::new();
     if buffer.len() < 12 {
-        return ips;
+        return records;
     }
     let qd_count = u16::from_be_bytes([buffer[4], buffer[5]]) as usize;
     let an_count = u16::from_be_bytes([buffer[6], buffer[7]]) as usize;
     if an_count == 0 {
-        return ips;
+        return records;
     }
 
     let mut offset = 12;
@@ -152,7 +155,7 @@ pub fn parse_dns_answers(buffer: &[u8]) -> Vec<String> {
         }
         offset += 4;
         if offset > buffer.len() {
-            return ips;
+            return records;
         }
     }
 
@@ -176,6 +179,12 @@ pub fn parse_dns_answers(buffer: &[u8]) -> Vec<String> {
             break;
         }
         let rtype = u16::from_be_bytes([buffer[offset], buffer[offset + 1]]);
+        let ttl = u32::from_be_bytes([
+            buffer[offset + 4],
+            buffer[offset + 5],
+            buffer[offset + 6],
+            buffer[offset + 7],
+        ]);
         let rdlength = u16::from_be_bytes([buffer[offset + 8], buffer[offset + 9]]) as usize;
         offset += 10;
         if offset + rdlength > buffer.len() {
@@ -189,20 +198,30 @@ pub fn parse_dns_answers(buffer: &[u8]) -> Vec<String> {
                 buffer[offset + 2],
                 buffer[offset + 3],
             );
-            ips.push(ip.to_string());
+            records.push((ip.to_string(), ttl));
         } else if rtype == 28 && rdlength == 16 {
             let mut octets = [0u8; 16];
             octets.copy_from_slice(&buffer[offset..offset + 16]);
             let ip = std::net::Ipv6Addr::from(octets);
-            ips.push(ip.to_string());
+            records.push((ip.to_string(), ttl));
         }
         offset += rdlength;
     }
 
-    ips
+    records
 }
 
-#[allow(dead_code)]
+/// Extracts both IPv4 `A` records (`rtype == 1`, `rdlength == 4`) and IPv6 `AAAA` records
+/// (`rtype == 28`, `rdlength == 16`) from a DNS response packet.
+#[cfg(test)]
+pub fn parse_dns_answers(buffer: &[u8]) -> Vec<String> {
+    parse_dns_answers_with_ttl(buffer)
+        .into_iter()
+        .map(|(ip, _)| ip)
+        .collect()
+}
+
+#[cfg(test)]
 pub fn parse_dns_answers_v4(buffer: &[u8]) -> Vec<String> {
     parse_dns_answers(buffer)
         .into_iter()
@@ -383,7 +402,30 @@ pub struct DnsProxyContext {
     pub env_vars: HashMap<String, String>,
     pub egress_log_path: PathBuf,
     pub is_dry_run: bool,
+    pub block_private_dns_answers: bool,
+    pub explicit_allowed_ips: Vec<String>,
     pub semaphore: webergency_stack_core::rt::sync::Semaphore,
+}
+
+pub fn filter_ssrf_dns_answers(
+    response_ips: &[String],
+    block_private: bool,
+    explicit_allowed_ips: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let mut safe_ips = Vec::with_capacity(response_ips.len());
+    let mut blocked_ips = Vec::new();
+    for ip_str in response_ips {
+        if block_private
+            && let Ok(ip) = ip_str.parse::<std::net::IpAddr>()
+            && system::is_forbidden_ssrf_ip(ip)
+            && !system::is_ip_explicitly_allowed(ip, explicit_allowed_ips)
+        {
+            blocked_ips.push(ip_str.clone());
+            continue;
+        }
+        safe_ips.push(ip_str.clone());
+    }
+    (safe_ips, blocked_ips)
 }
 
 pub async fn query_upstream_tcp(
@@ -633,23 +675,60 @@ pub async fn process_dns_query(
         return None;
     };
 
-    let response_ips = parse_dns_answers(&resp_bytes);
+    let raw_records = parse_dns_answers_with_ttl(&resp_bytes);
+    let raw_response_ips: Vec<String> = raw_records.iter().map(|(ip, _)| ip.clone()).collect();
+    let (response_ips, ssrf_blocked_ips) = filter_ssrf_dns_answers(
+        &raw_response_ips,
+        ctx.block_private_dns_answers,
+        &ctx.explicit_allowed_ips,
+    );
+    for blocked_ip in &ssrf_blocked_ips {
+        println!(
+            "[DNS SSRF Blocked] Domain \"{}\" resolved to forbidden private/link-local IP {}",
+            domain, blocked_ip
+        );
+        write_egress_event(
+            &ctx.egress_log_path,
+            "DNS",
+            "BLOCKED",
+            "domain",
+            &domain,
+            "reason",
+            &format!("ssrf private/link-local ip blocked: {}", blocked_ip),
+            &src.to_string(),
+        );
+    }
+    if !raw_response_ips.is_empty() && response_ips.is_empty() {
+        return Some(make_dns_refused(&msg));
+    }
+
+    let safe_ttl_map: HashMap<String, Duration> = raw_records
+        .into_iter()
+        .filter(|(ip, _)| response_ips.contains(ip))
+        .map(|(ip, raw_ttl)| {
+            let clamped = (raw_ttl as u64).clamp(MIN_DNS_TTL_SECS, MAX_DNS_TTL_SECS);
+            (ip, Duration::from_secs(clamped))
+        })
+        .collect();
+
     let mut added_ips = Vec::new();
     let mut added_ports = Vec::new();
     let mut evicted_keys = Vec::new();
 
     {
         let mut locked_ips = ctx.allowed_ips.lock().unwrap();
+        evicted_keys.extend(locked_ips.purge_expired());
         if allow_all_ports || matched_ports.is_empty() {
             for ip_str in &response_ips {
-                let (inserted, evicted) = locked_ips.insert_with_eviction(ip_str.clone());
-                if let Some(ev) = evicted {
-                    evicted_keys.push(ev);
-                }
+                let ttl = safe_ttl_map.get(ip_str).copied();
+                let (inserted, evicted) =
+                    locked_ips.insert_for_domain(ip_str.clone(), &domain, ttl);
+                evicted_keys.extend(evicted);
                 if inserted {
                     println!(
-                        "[DNS Answer Whitelisted] Dynamically allowing IP: {}",
-                        ip_str
+                        "[DNS Answer Whitelisted] Dynamically allowing IP: {} (ttl={}s)",
+                        ip_str,
+                        ttl.map(|d| d.as_secs()).unwrap_or(0)
                     );
                     added_ips.push(ip_str.clone());
                 }
@@ -658,21 +737,23 @@ pub async fn process_dns_query(
             let ports_desc: Vec<String> = matched_ports.iter().map(|p| p.to_nft_string()).collect();
             let ports_str = ports_desc.join(",");
             for ip_str in &response_ips {
+                let ttl = safe_ttl_map.get(ip_str).copied();
                 let mut new_ports = Vec::new();
                 for pr in &matched_ports {
                     let cache_key = system::format_ip_port_cache_key(ip_str, pr);
-                    let (inserted, evicted) = locked_ips.insert_with_eviction(cache_key);
-                    if let Some(ev) = evicted {
-                        evicted_keys.push(ev);
-                    }
+                    let (inserted, evicted) =
+                        locked_ips.insert_for_domain(cache_key, &domain, ttl);
+                    evicted_keys.extend(evicted);
                     if inserted {
                         new_ports.push(pr.clone());
                     }
                 }
                 if !new_ports.is_empty() {
                     println!(
-                        "[DNS Answer Whitelisted] Dynamically allowing IP: {} ports: {}",
-                        ip_str, ports_str
+                        "[DNS Answer Whitelisted] Dynamically allowing IP: {} ports: {} (ttl={}s)",
+                        ip_str,
+                        ports_str,
+                        ttl.map(|d| d.as_secs()).unwrap_or(0)
                     );
                     added_ports.push((ip_str.clone(), new_ports));
                 }
@@ -700,4 +781,66 @@ pub async fn process_dns_query(
     );
 
     Some(resp_bytes)
+}
+
+#[cfg(test)]
+mod ssrf_tests {
+    use super::*;
+
+    #[test]
+    fn filters_private_and_metadata_dns_answers_unless_explicitly_allowed() {
+        let answers = vec![
+            "169.254.169.254".to_string(),
+            "127.0.0.1".to_string(),
+            "10.0.0.5".to_string(),
+            "::ffff:169.254.169.254".to_string(),
+            "fe80::1".to_string(),
+            "fc00::1".to_string(),
+            "93.184.216.34".to_string(),
+        ];
+        let (safe, blocked) = filter_ssrf_dns_answers(&answers, true, &[]);
+        assert_eq!(safe, vec!["93.184.216.34".to_string()]);
+        assert_eq!(blocked.len(), 6);
+
+        // Explicit CIDR override allows only that private subnet
+        let explicit = vec!["10.0.0.0/8".to_string()];
+        let (safe2, blocked2) = filter_ssrf_dns_answers(&answers, true, &explicit);
+        assert_eq!(
+            safe2,
+            vec!["10.0.0.5".to_string(), "93.184.216.34".to_string()]
+        );
+        assert!(blocked2.contains(&"169.254.169.254".to_string()));
+        assert!(!blocked2.contains(&"10.0.0.5".to_string()));
+
+        // Opt-out passes all through
+        let (safe3, blocked3) = filter_ssrf_dns_answers(&answers, false, &[]);
+        assert_eq!(safe3.len(), answers.len());
+        assert!(blocked3.is_empty());
+    }
+
+    #[test]
+    fn parses_dns_answers_with_ttl_for_a_and_aaaa() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&[0x00, 0x01, 0x81, 0x80, 0x00, 0x01, 0x00, 0x02, 0, 0, 0, 0]);
+        buf.push(1);
+        buf.extend_from_slice(b"a");
+        buf.push(3);
+        buf.extend_from_slice(b"com");
+        buf.push(0);
+        buf.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+        // A record TTL=120s
+        buf.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x78, 0x00, 0x04, 1, 2, 3, 4]);
+        // AAAA record TTL=600s
+        buf.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x1C, 0x00, 0x01, 0x00, 0x00, 0x02, 0x58, 0x00, 0x10]);
+        buf.extend_from_slice(&"2001:db8::9".parse::<std::net::Ipv6Addr>().unwrap().octets());
+
+        let parsed = parse_dns_answers_with_ttl(&buf);
+        assert_eq!(
+            parsed,
+            vec![
+                ("1.2.3.4".to_string(), 120),
+                ("2001:db8::9".to_string(), 600),
+            ]
+        );
+    }
 }

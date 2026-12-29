@@ -1,14 +1,12 @@
-#!/usr/bin/expect -f
-set timeout 30
-set pass "jq31DSUyTR65yAVe"
-set host "157.90.201.130"
-set user "root"
+#!/bin/bash
+set -euo pipefail
 
-spawn ssh -o StrictHostKeyChecking=no $user@$host "tail -n 100 /var/log/letsencrypt/letsencrypt.log"
-expect {
-    "*password:" {
-        send "$pass\r"
-        exp_continue
-    }
-    eof
-}
+if [ -z "${AETHER_SSH_HOST:-}" ]; then
+    echo "Error: AETHER_SSH_HOST is required (e.g. AETHER_SSH_HOST=host.example.com ./dev/check-certbot.sh)" >&2
+    exit 1
+fi
+
+SSH_USER="${AETHER_SSH_USER:-root}"
+
+exec ssh -o StrictHostKeyChecking=accept-new "${SSH_USER}@${AETHER_SSH_HOST}" \
+    "tail -n 100 /var/log/letsencrypt/letsencrypt.log"

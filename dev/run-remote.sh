@@ -1,52 +1,71 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+load_dotenv() {
+    local env_file="$1"
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        case "$line" in
+            ''|\#*) continue ;;
+        esac
+        if [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+            local key="${BASH_REMATCH[1]}"
+            local val="${BASH_REMATCH[2]}"
+            if [[ "$val" =~ ^\"(.*)\"$ ]]; then
+                val="${BASH_REMATCH[1]}"
+            elif [[ "$val" =~ ^\'(.*)\'$ ]]; then
+                val="${BASH_REMATCH[1]}"
+            fi
+            export "$key=$val"
+        fi
+    done < "$env_file"
+}
 
 if [ ! -f .env ]; then
     echo "Error: .env file not found."
     exit 1
 fi
+load_dotenv .env
 
-export $(grep -v '^#' .env | sed 's/\r$//' | xargs)
-
-if [ "$1" = "--server" ] && [ "$2" = "2" ]; then
+if [ "${1:-}" = "--server" ] && [ "${2:-}" = "2" ]; then
     shift 2
-    target_ssh="$ssh2"
-    target_pass="$pass2"
+    target_ssh="${ssh2:-}"
+    target_pass="${pass2:-}"
 else
-    target_ssh="$ssh"
-    target_pass="$pass"
+    target_ssh="${ssh:-}"
+    target_pass="${pass:-}"
 fi
 
-if [ -z "$target_ssh" ] || [ -z "$target_pass" ]; then
-    echo "Error: ssh or pass variables are missing in .env."
+if [ -z "$target_ssh" ]; then
+    echo "Error: ssh variable is missing in .env."
     exit 1
 fi
 
-SSH_USER=$(echo "$target_ssh" | cut -d'@' -f1)
-SSH_HOST=$(echo "$target_ssh" | cut -d'@' -f2)
-pass="$target_pass"
-
-CMD="$@"
+CMD="$*"
 if [ -z "$CMD" ]; then
     CMD="uptime"
 fi
 
-export SSH_USER SSH_HOST pass CMD
-
-expect -c '
-    set timeout 60
-    log_user 1
-    set user $env(SSH_USER)
-    set host $env(SSH_HOST)
-    set pass $env(pass)
-    set cmd $env(CMD)
-    spawn ssh -o StrictHostKeyChecking=no $user@$host $cmd
-    expect {
-        "*password:" {
-            send "$pass\r"
-            exp_continue
+if [ -n "$target_pass" ]; then
+    export SSH_TARGET="$target_ssh" SSH_PASS="$target_pass" CMD
+    expect -c '
+        set timeout 60
+        log_user 1
+        set target $env(SSH_TARGET)
+        set password $env(SSH_PASS)
+        set cmd $env(CMD)
+        spawn ssh -o StrictHostKeyChecking=accept-new -- $target $cmd
+        expect {
+            "*password:" {
+                send -- "$password\r"
+                exp_continue
+            }
+            eof
         }
-        eof
-    }
-'
+        catch wait result
+        exit [lindex $result 3]
+    '
+else
+    ssh -o StrictHostKeyChecking=accept-new -- "$target_ssh" "$CMD"
+fi

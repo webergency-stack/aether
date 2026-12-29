@@ -1,7 +1,10 @@
 use super::scale::publish_nginx_after_health_gate;
 use crate::system::config::{get_instances_path, load_daemon_config};
 use crate::system::metrics::{get_process_list, is_process_alive};
-use crate::system::nginx::{defer_nginx_until_probe, generate_nginx_config, setup_nginx_proxy};
+use crate::system::nginx::{
+    defer_nginx_until_probe, generate_nginx_config_for_sandbox, remove_nginx_proxy,
+    setup_nginx_proxy,
+};
 use crate::system::registry::{load_instance_registry, save_instance_registry};
 use crate::system::utils::{allocate_sandbox_id, get_current_iso_time};
 use std::fs;
@@ -488,6 +491,78 @@ pub fn start_pod(instance_id: &str, image: &str, command: &[String]) -> bool {
     let registry = load_instance_registry();
     let entry_opt = registry.get(instance_id).cloned();
     let sb_opt = entry_opt.as_ref().and_then(|e| e.sandbox.as_ref());
+
+    // Pure static mode: no container, no sandbox — activate release symlink and configure Nginx directly.
+    if let Some(sb) = sb_opt
+        && sb.is_pure_static()
+    {
+        let version = entry_opt
+            .as_ref()
+            .map(|e| e.version.as_str())
+            .unwrap_or("1.0.0");
+        if let Ok(rel_dir) = crate::system::static_assets::static_release_dir(instance_id, version)
+        {
+            let parked = crate::system::static_assets::static_releases_dir(instance_id)
+                .join(format!(".staging-{}", version));
+            if rel_dir.is_dir() || parked.is_dir() {
+                if let Err(err) =
+                    crate::system::static_assets::activate_static_release(instance_id, version)
+                {
+                    log_aether_event(
+                        instance_id,
+                        &format!("Failed to activate static release '{}': {}", version, err),
+                    );
+                    return false;
+                }
+            }
+        }
+        if !crate::system::static_assets::static_link_path(instance_id).exists() {
+            log_aether_event(
+                instance_id,
+                "Cannot start pure static instance: no staged static release found.",
+            );
+            return false;
+        }
+        let nginx_ok = if let Some(conf) = generate_nginx_config_for_sandbox(instance_id, sb, &[]) {
+            setup_nginx_proxy(instance_id, &conf)
+        } else {
+            log_aether_event(
+                instance_id,
+                "Pure static instance started without Nginx config (no valid domain configured).",
+            );
+            true
+        };
+        if !nginx_ok {
+            return false;
+        }
+        let mut reg_update = load_instance_registry();
+        if let Some(entry) = reg_update.get_mut(instance_id) {
+            entry.enabled = true;
+            entry.events.started = Some(get_current_iso_time());
+            entry.events.stopped = None;
+            entry.consecutive_failures = Some(0);
+            entry.health_status = Some("HEALTHY".to_string());
+            save_instance_registry(&reg_update);
+        }
+        log_aether_event(
+            instance_id,
+            &format!("Pure static site active (version {}).", version),
+        );
+        return true;
+    }
+
+    // Hybrid mode: ensure static symlink points to current version before starting container
+    if let Some(sb) = sb_opt
+        && sb.has_static_assets()
+        && !crate::system::static_assets::static_link_path(instance_id).exists()
+    {
+        let version = entry_opt
+            .as_ref()
+            .map(|e| e.version.as_str())
+            .unwrap_or("1.0.0");
+        let _ = crate::system::static_assets::activate_static_release(instance_id, version);
+    }
+
     let replicas_opt = sb_opt.and_then(|s| s.replicas.as_ref());
     let hold_nginx =
         defer_nginx_until_probe(sb_opt.and_then(|s| s.health_check.as_ref()).is_some());
@@ -546,16 +621,15 @@ pub fn start_pod(instance_id: &str, image: &str, command: &[String]) -> bool {
             if !hold_nginx
                 && let Some(sb) = sb_opt
                 && !sb.ports.is_empty()
-                && let Some(conf) = generate_nginx_config(
-                    instance_id,
-                    primary_id,
-                    &sb.ports,
-                    sb.ingress.as_ref(),
-                    Some(rep),
-                    Some(&pod_sandbox_ids),
-                )
             {
-                setup_nginx_proxy(instance_id, &conf);
+                let mut sb_for_nginx = sb.clone();
+                sb_for_nginx.id = primary_id;
+                sb_for_nginx.replicas = Some(rep.clone());
+                sb_for_nginx.replica_sandboxes = Some(pod_sandbox_ids.clone());
+                if let Some(conf) = generate_nginx_config_for_sandbox(instance_id, &sb_for_nginx, &[])
+                {
+                    setup_nginx_proxy(instance_id, &conf);
+                }
             }
 
             all_ok
@@ -734,6 +808,11 @@ pub fn stop_pod(pid: u32, instance_id: &str) -> bool {
     if let Some(entry) = registry.get(instance_id)
         && let Some(ref sb) = entry.sandbox
     {
+        if sb.is_pure_static() {
+            let _ = remove_nginx_proxy(instance_id);
+            log_aether_event(instance_id, "Pure static site stopped (Nginx config removed).");
+            return true;
+        }
         sb_id = sb.id;
         replica_sbxs = sb.replica_sandboxes.clone();
     }

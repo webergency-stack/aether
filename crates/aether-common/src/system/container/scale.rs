@@ -4,8 +4,7 @@ use super::spawn::{
 use crate::system::config::load_daemon_config;
 use crate::system::metrics::{get_process_list, is_process_alive};
 use crate::system::nginx::{
-    down_indexes_from_probe, generate_nginx_config, generate_nginx_config_with_health,
-    setup_nginx_proxy,
+    down_indexes_from_probe, generate_nginx_config_for_sandbox, setup_nginx_proxy,
 };
 use crate::system::registry::{load_instance_registry, save_instance_registry};
 use crate::system::utils::{allocate_sandbox_id, get_current_iso_time, get_sandbox_ips};
@@ -55,24 +54,10 @@ pub(crate) fn write_nginx_for_entry(
     sb: &crate::system::registry::SandboxRegistryConfig,
     down: &[usize],
 ) {
-    if sb.ports.is_empty() {
+    if sb.ports.is_empty() && !sb.is_pure_static() {
         return;
     }
-    let replica_sandboxes = sb.replica_sandboxes.clone().unwrap_or_default();
-    let replica_sandboxes_ref = if replica_sandboxes.is_empty() {
-        None
-    } else {
-        Some(replica_sandboxes.as_slice())
-    };
-    if let Some(conf) = generate_nginx_config_with_health(
-        instance_id,
-        sb.id,
-        &sb.ports,
-        sb.ingress.as_ref(),
-        sb.replicas.as_ref(),
-        replica_sandboxes_ref,
-        down,
-    ) {
+    if let Some(conf) = generate_nginx_config_for_sandbox(instance_id, sb, down) {
         setup_nginx_proxy(instance_id, &conf);
     }
 }
@@ -517,19 +502,43 @@ pub fn rollout_pod_blue_green(
             save_instance_registry(&reg_update);
         }
 
-        // 2. Safe atomic Nginx reload pointing to candidate set
-        let ports = sb.ports.clone();
-        let ingress = sb.ingress.as_ref();
-        let replicas = sb.replicas.as_ref();
-        if !ports.is_empty()
-            && let Some(nginx_config) = generate_nginx_config(
-                instance_id,
-                candidate_sandbox_id,
-                &ports,
-                ingress,
-                replicas,
-                Some(&cand_sandbox_ids),
-            )
+        // 2. For hybrid instances, atomically flip `static` symlink at cutover before reloading Nginx
+        if sb.has_static_assets() {
+            let target_version = load_instance_registry()
+                .get(instance_id)
+                .map(|e| e.version.clone())
+                .unwrap_or_default();
+            if !target_version.is_empty() {
+                if let Err(err) = crate::system::static_assets::activate_static_release(
+                    instance_id,
+                    &target_version,
+                ) {
+                    log_aether_event(
+                        instance_id,
+                        &format!(
+                            "Warning: Failed to flip static symlink to '{}' during cutover: {}",
+                            target_version, err
+                        ),
+                    );
+                } else {
+                    log_aether_event(
+                        instance_id,
+                        &format!(
+                            "[Blue-Green] Static symlink flipped to version '{}'.",
+                            target_version
+                        ),
+                    );
+                }
+            }
+        }
+
+        // 3. Safe atomic Nginx reload pointing to candidate set
+        let mut updated_sb = sb.clone();
+        updated_sb.id = candidate_sandbox_id;
+        updated_sb.replica_sandboxes = Some(cand_sandbox_ids.clone());
+        if (!updated_sb.ports.is_empty() || updated_sb.is_pure_static())
+            && let Some(nginx_config) =
+                generate_nginx_config_for_sandbox(instance_id, &updated_sb, &[])
         {
             let reloaded = setup_nginx_proxy(instance_id, &nginx_config);
             if reloaded {
@@ -630,6 +639,16 @@ pub fn rollout_pod_blue_green(
                 let old_rep_id = format!("{}_{}", old_effective_id, idx);
                 let _ = crate::system::nftables::teardown_nftables_pod(&old_rep_id);
                 let _ = crate::system::netlink::teardown_sandbox_network(&old_rep_id, sid);
+            }
+        }
+
+        if sb.has_static_assets() {
+            let pruned = crate::system::static_assets::prune_static_releases(instance_id, 3);
+            if !pruned.is_empty() {
+                log_aether_event(
+                    instance_id,
+                    &format!("Pruned old static releases: {}", pruned.join(", ")),
+                );
             }
         }
 

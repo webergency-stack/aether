@@ -335,6 +335,82 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
         .unwrap_or_default();
     let existing_workdir = existing_sandbox.as_ref().and_then(|s| s.workdir.clone());
 
+    // Extract static config (pure static or hybrid host-served routes)
+    let mut resolved_static_config = existing_sandbox
+        .as_ref()
+        .and_then(|s| s.static_config.clone());
+    if config_path.exists()
+        && let Ok(content) = fs::read_to_string(&config_path)
+        && let Ok(config_json) =
+            webergency_stack_core::codec::json::from_str::<ConfigValue>(&content)
+        && let Some(sc) = crate::system::manifest::extract_static_config(&config_json)
+    {
+        resolved_static_config = Some(sc);
+    }
+    if resolved_static_config.is_none()
+        && let Some(ref ypath) = yaml_file
+        && let Ok(content) = fs::read_to_string(ypath)
+        && let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<ConfigValue>(&content)
+    {
+        let container = crate::system::manifest::container_section(&yaml_val);
+        resolved_static_config = crate::system::manifest::extract_static_config(&container);
+    }
+    if resolved_static_config.is_none()
+        && pkg_path.exists()
+        && let Ok(content) = fs::read_to_string(&pkg_path)
+        && let Ok(pkg_json) = webergency_stack_core::codec::json::from_str::<ConfigValue>(&content)
+        && let Some(container) = pkg_json.get("container")
+    {
+        resolved_static_config = crate::system::manifest::extract_static_config(container);
+    }
+    if let Some(ref mut sc) = resolved_static_config
+        && let Some(ref d) = sc.domain
+    {
+        sc.domain = Some(crate::system::utils::resolve_variables(d, &variables));
+    }
+
+    let mut resolved_isolation = existing_sandbox.as_ref().and_then(|s| s.isolation.clone());
+    if config_path.exists()
+        && let Ok(content) = fs::read_to_string(&config_path)
+        && let Ok(config_json) =
+            webergency_stack_core::codec::json::from_str::<ConfigValue>(&content)
+        && let Some(iso) = config_json
+            .get("isolation")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    {
+        resolved_isolation = Some(iso);
+    }
+    if resolved_isolation.is_none()
+        && let Some(ref ypath) = yaml_file
+        && let Ok(content) = fs::read_to_string(ypath)
+        && let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<ConfigValue>(&content)
+    {
+        let container = crate::system::manifest::container_section(&yaml_val);
+        if let Some(iso) = container
+            .get("isolation")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            resolved_isolation = Some(iso);
+        }
+    }
+    if resolved_isolation.is_none()
+        && pkg_path.exists()
+        && let Ok(content) = fs::read_to_string(&pkg_path)
+        && let Ok(pkg_json) = webergency_stack_core::codec::json::from_str::<ConfigValue>(&content)
+        && let Some(container) = pkg_json.get("container")
+        && let Some(iso) = container
+            .get("isolation")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    {
+        resolved_isolation = Some(iso);
+    }
+
     if let Some(entry) = registry.get_mut(instance_id) {
         if resolved_restart_policy.is_some() {
             entry.restart_policy = resolved_restart_policy;
@@ -357,6 +433,8 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
             ingress: resolved_ingress,
             replicas: resolved_replicas,
             replica_sandboxes: existing_replica_sandboxes,
+            static_config: resolved_static_config,
+            isolation: resolved_isolation,
         });
     }
 

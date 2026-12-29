@@ -4,8 +4,8 @@ use crate::state::{
     ActionResponse, DaemonEvent, DaemonState, UsageSample, broadcast_event, read_state,
 };
 use crate::web::{
-    CancellationToken, IntoResponse, Json, KeepAlive, Query, Request, Response, Sse, State,
-    StatusCode, header,
+    CancellationToken, IntoResponse, Json, KeepAlive, Path as RoutePath, Query, Request, Response,
+    Sse, State, StatusCode, header,
 };
 use aether_common::system::System;
 use aether_common::{npm, system};
@@ -274,28 +274,6 @@ pub(crate) async fn create_log_stream_filtered(
         .into_response()
 }
 
-pub async fn handle_dashboard_index() -> Response {
-    let dist = std::path::PathBuf::from(
-        std::env::var("AETHER_DASHBOARD_DIST")
-            .unwrap_or_else(|_| "aether-dashboard/dist".to_string()),
-    );
-    let index = dist.join("index.html");
-    if let Ok(raw) = spawn_blocking(move || std::fs::read_to_string(&index))
-        .await
-        .unwrap_or(Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "missing",
-        )))
-    {
-        return ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], raw).into_response();
-    }
-    (
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        "<!doctype html><title>Aether</title><p>Sign in</p>",
-    )
-        .into_response()
-}
-
 pub async fn handle_events_sse(State(state): State<Arc<RwLock<DaemonState>>>) -> Response {
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -357,13 +335,8 @@ pub async fn handle_events_sse(State(state): State<Arc<RwLock<DaemonState>>>) ->
 pub async fn handle_state(
     State(state): State<Arc<RwLock<DaemonState>>>,
     Query(params): Query<StateQuery>,
-    req: Request,
+    caller: Caller,
 ) -> Json<ConfigValue> {
-    let caller = req
-        .extensions()
-        .get::<Caller>()
-        .cloned()
-        .unwrap_or(Caller::Root);
     let is_readonly = caller.is_readonly();
     let requested_tenant = params.tenant.clone();
 
@@ -566,15 +539,24 @@ pub async fn handle_state(
     Json(value)
 }
 
+pub(crate) fn escape_prom_label(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 pub async fn handle_metrics(
     State(state): State<Arc<RwLock<DaemonState>>>,
+    caller: Caller,
     req: Request,
 ) -> Response {
-    let caller = req
-        .extensions()
-        .get::<Caller>()
-        .cloned()
-        .unwrap_or(Caller::Root);
     let path = req.uri().path().to_string();
     let wants_json = path == "/api/metrics"
         || req
@@ -615,17 +597,20 @@ pub async fn handle_metrics(
         let up = if inst.status == "RUNNING" { 1 } else { 0 };
         let pkg = inst.package.as_deref().unwrap_or("-");
         let mem_bytes = inst.rss * 1024;
+        let esc_id = escape_prom_label(&inst.id);
+        let esc_tenant = escape_prom_label(&tenant);
+        let esc_pkg = escape_prom_label(pkg);
         prom.push_str(&format!(
             "aether_instance_up{{id=\"{}\",tenant=\"{}\",package=\"{}\"}} {}\n",
-            inst.id, tenant, pkg, up
+            esc_id, esc_tenant, esc_pkg, up
         ));
         prom.push_str(&format!(
             "aether_instance_cpu_percent{{id=\"{}\",tenant=\"{}\"}} {:.2}\n",
-            inst.id, tenant, inst.cpu
+            esc_id, esc_tenant, inst.cpu
         ));
         prom.push_str(&format!(
             "aether_instance_memory_bytes{{id=\"{}\",tenant=\"{}\"}} {}\n",
-            inst.id, tenant, mem_bytes
+            esc_id, esc_tenant, mem_bytes
         ));
         metrics_items.push(json!({
             "id": inst.id,
@@ -651,17 +636,20 @@ pub async fn handle_metrics(
         if !caller.can_access_tenant(&tenant) {
             continue;
         }
+        let esc_id = escape_prom_label(id);
+        let esc_tenant = escape_prom_label(&tenant);
+        let esc_pkg = escape_prom_label(&entry.package);
         prom.push_str(&format!(
             "aether_instance_up{{id=\"{}\",tenant=\"{}\",package=\"{}\"}} 0\n",
-            id, tenant, entry.package
+            esc_id, esc_tenant, esc_pkg
         ));
         prom.push_str(&format!(
             "aether_instance_cpu_percent{{id=\"{}\",tenant=\"{}\"}} 0.00\n",
-            id, tenant
+            esc_id, esc_tenant
         ));
         prom.push_str(&format!(
             "aether_instance_memory_bytes{{id=\"{}\",tenant=\"{}\"}} 0\n",
-            id, tenant
+            esc_id, esc_tenant
         ));
         metrics_items.push(json!({
             "id": id,
@@ -676,6 +664,73 @@ pub async fn handle_metrics(
     }
 
     prom.push_str(&format!("aether_instances_total {}\n", metrics_items.len()));
+
+    // Enterprise sandbox, job queue & metering metrics (tenant-scoped)
+    let (quota_arc, job_store_arc, metering_arc) = {
+        let g = read_state(&state);
+        (g.task_quota.clone(), g.job_store.clone(), g.metering.clone())
+    };
+    prom.push_str("# HELP aether_tasks_active_sessions Active ephemeral task sessions.\n");
+    prom.push_str("# TYPE aether_tasks_active_sessions gauge\n");
+    for (t, count) in quota_arc.all_tenant_active_sessions() {
+        if caller.can_access_tenant(&t) {
+            prom.push_str(&format!(
+                "aether_tasks_active_sessions{{tenant=\"{}\"}} {}\n",
+                escape_prom_label(&t),
+                count
+            ));
+        }
+    }
+    let (queued_map, running_map) = job_store_arc.counts_by_tenant();
+    prom.push_str("# HELP aether_jobs_queued Queued or retrying async jobs.\n");
+    prom.push_str("# TYPE aether_jobs_queued gauge\n");
+    for (t, count) in queued_map {
+        if caller.can_access_tenant(&t) {
+            prom.push_str(&format!(
+                "aether_jobs_queued{{tenant=\"{}\"}} {}\n",
+                escape_prom_label(&t),
+                count
+            ));
+        }
+    }
+    prom.push_str("# HELP aether_jobs_running Currently running async jobs.\n");
+    prom.push_str("# TYPE aether_jobs_running gauge\n");
+    for (t, count) in running_map {
+        if caller.can_access_tenant(&t) {
+            prom.push_str(&format!(
+                "aether_jobs_running{{tenant=\"{}\"}} {}\n",
+                escape_prom_label(&t),
+                count
+            ));
+        }
+    }
+    prom.push_str("# HELP aether_tasks_cpu_ms_total Billed task CPU milliseconds.\n");
+    prom.push_str("# TYPE aether_tasks_cpu_ms_total counter\n");
+    prom.push_str("# HELP aether_tasks_memory_mb_seconds_total Billed task memory MB-seconds.\n");
+    prom.push_str("# TYPE aether_tasks_memory_mb_seconds_total counter\n");
+    prom.push_str("# HELP aether_tasks_runs_total Task/job executions by outcome.\n");
+    prom.push_str("# TYPE aether_tasks_runs_total counter\n");
+    for sum in metering_arc.summarize(None, None, None) {
+        if caller.can_access_tenant(&sum.tenant_id) {
+            let esc_t = escape_prom_label(&sum.tenant_id);
+            prom.push_str(&format!(
+                "aether_tasks_runs_total{{tenant=\"{}\",outcome=\"succeeded\"}} {}\n",
+                esc_t, sum.succeeded_runs
+            ));
+            prom.push_str(&format!(
+                "aether_tasks_runs_total{{tenant=\"{}\",outcome=\"failed\"}} {}\n",
+                esc_t, sum.failed_runs
+            ));
+            prom.push_str(&format!(
+                "aether_tasks_cpu_ms_total{{tenant=\"{}\"}} {}\n",
+                esc_t, sum.total_cpu_ms_billed
+            ));
+            prom.push_str(&format!(
+                "aether_tasks_memory_mb_seconds_total{{tenant=\"{}\"}} {}\n",
+                esc_t, sum.total_memory_mb_seconds_billed
+            ));
+        }
+    }
 
     if wants_json {
         let mem = snapshot
@@ -702,29 +757,95 @@ pub async fn handle_metrics(
     }
 }
 
+fn run_pkg_cmd_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<(), String> {
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .env("DEBIAN_FRONTEND", "noninteractive")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to spawn {} {:?}: {}", program, args, e))?;
+
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.by_ref().take(8192).read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            let mut sink = std::io::sink();
+            let _ = std::io::copy(&mut out, &mut sink);
+        })
+    });
+
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.map(|h| h.join());
+                    let _ = stderr_handle.map(|h| h.join());
+                    return Err(format!(
+                        "{} {:?} timed out after {}s",
+                        program,
+                        args,
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.map(|h| h.join());
+                let _ = stderr_handle.map(|h| h.join());
+                return Err(format!(
+                    "Failed waiting on {} {:?}: {}",
+                    program, args, e
+                ));
+            }
+        }
+    };
+
+    let _ = stdout_handle.map(|h| h.join());
+    let stderr_text = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if status.success() {
+        Ok(())
+    } else if stderr_text.is_empty() {
+        Err(format!(
+            "{} {:?} failed with status {}",
+            program, args, status
+        ))
+    } else {
+        Err(format!(
+            "{} {:?} failed with status {}: {}",
+            program, args, status, stderr_text
+        ))
+    }
+}
+
 pub async fn handle_install_container_tool() -> Json<ActionResponse> {
     let res = spawn_blocking(|| {
+        let timeout = Duration::from_secs(300);
         if std::path::Path::new("/usr/bin/apt-get").exists() {
-            let _ = std::process::Command::new("/usr/bin/apt-get")
-                .arg("update")
-                .status();
-            std::process::Command::new("/usr/bin/apt-get")
-                .args(["install", "-y", "podman"])
-                .status()
-                .map(|s| s.success())
-                .map_err(|e| e.to_string())
+            run_pkg_cmd_with_timeout("/usr/bin/apt-get", &["update"], timeout)?;
+            run_pkg_cmd_with_timeout("/usr/bin/apt-get", &["install", "-y", "podman"], timeout)
         } else if std::path::Path::new("/usr/bin/dnf").exists() {
-            std::process::Command::new("/usr/bin/dnf")
-                .args(["install", "-y", "podman"])
-                .status()
-                .map(|s| s.success())
-                .map_err(|e| e.to_string())
+            run_pkg_cmd_with_timeout("/usr/bin/dnf", &["install", "-y", "podman"], timeout)
         } else if std::path::Path::new("/usr/bin/yum").exists() {
-            std::process::Command::new("/usr/bin/yum")
-                .args(["install", "-y", "podman"])
-                .status()
-                .map(|s| s.success())
-                .map_err(|e| e.to_string())
+            run_pkg_cmd_with_timeout("/usr/bin/yum", &["install", "-y", "podman"], timeout)
         } else {
             Err("No supported package manager found on host".to_string())
         }
@@ -732,13 +853,9 @@ pub async fn handle_install_container_tool() -> Json<ActionResponse> {
     .await;
 
     match res {
-        Ok(Ok(true)) => Json(ActionResponse {
+        Ok(Ok(())) => Json(ActionResponse {
             success: true,
             error: None,
-        }),
-        Ok(Ok(false)) => Json(ActionResponse {
-            success: false,
-            error: Some("Installation command failed".to_string()),
         }),
         Ok(Err(e)) => Json(ActionResponse {
             success: false,
@@ -765,80 +882,362 @@ impl FromJson for ConfigRuntimePayload {
 
 pub async fn handle_configure_runtime(
     Json(payload): Json<ConfigRuntimePayload>,
-) -> Json<ActionResponse> {
-    let success = spawn_blocking(move || {
-        let mut config = system::load_daemon_config();
-        config.runtime = payload.runtime;
-        system::save_daemon_config(&config)
+) -> Response {
+    let res = spawn_blocking(move || {
+        system::with_config_write_lock(|| {
+            let mut config = system::load_daemon_config();
+            config.runtime = payload.runtime;
+            if let Err(err) = system::validate_daemon_config(&config) {
+                return Err((StatusCode::BAD_REQUEST, err));
+            }
+            if system::save_daemon_config(&config) {
+                Ok(())
+            } else {
+                Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to save daemon configuration".to_string(),
+                ))
+            }
+        })
     })
-    .await
-    .unwrap_or(false);
+    .await;
 
-    if success {
-        Json(ActionResponse {
+    match res {
+        Ok(Ok(())) => Json(ActionResponse {
             success: true,
             error: None,
         })
-    } else {
-        Json(ActionResponse {
-            success: false,
-            error: Some("Failed to save daemon configuration".to_string()),
-        })
+        .into_response(),
+        Ok(Err((status, err))) => (
+            status,
+            Json(ActionResponse {
+                success: false,
+                error: Some(err),
+            }),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ActionResponse {
+                success: false,
+                error: Some(format!("Join error: {}", e)),
+            }),
+        )
+            .into_response(),
     }
 }
 
 #[derive(Debug, Clone)]
-pub struct SaveConfigPayload {
-    pub runtime: String,
-    pub api_bind: String,
-    pub instances_path: String,
-    pub cpu_limit: Option<f64>,
-    pub memory_limit: Option<String>,
+pub struct RuntimeInstallPayload {
+    pub isolation: String,
 }
 
-impl FromJson for SaveConfigPayload {
+impl FromJson for RuntimeInstallPayload {
     fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
-        Ok(SaveConfigPayload {
-            runtime: val.get_or_default("runtime"),
-            api_bind: val
-                .get_flexible("apiBind")
-                .or_else(|| val.get_flexible("api_bind"))
-                .and_then(|v| v.as_str().map(|s| s.to_string()))
-                .unwrap_or_default(),
-            instances_path: val
-                .get_flexible("instancesPath")
-                .or_else(|| val.get_flexible("instances_path"))
-                .and_then(|v| v.as_str().map(|s| s.to_string()))
-                .unwrap_or_default(),
-            cpu_limit: val.get_as_opt("cpuLimit")?,
-            memory_limit: val.get_as_opt("memoryLimit")?,
+        Ok(RuntimeInstallPayload {
+            isolation: val.get_as("isolation")?,
         })
     }
 }
 
-pub async fn handle_save_config(Json(payload): Json<SaveConfigPayload>) -> Json<ActionResponse> {
-    let success = spawn_blocking(move || {
-        let mut config = system::load_daemon_config();
-        config.runtime = payload.runtime;
-        config.api_bind = payload.api_bind;
-        config.instances_path = payload.instances_path;
-        config.cpu_limit = payload.cpu_limit;
-        config.memory_limit = payload.memory_limit;
-        system::save_daemon_config(&config)
-    })
-    .await
-    .unwrap_or(false);
+pub async fn handle_runtime_status(caller: Caller) -> Response {
+    if !caller.has_capability(system::Capability::StateRead) || !caller.is_global_scope() {
+        return crate::auth::forbidden();
+    }
 
-    if success {
-        Json(ActionResponse {
+    let res = spawn_blocking(|| {
+        let runtimes = system::get_isolation_runtime_statuses();
+        let auto_install = system::load_daemon_config()
+            .task_policy
+            .auto_install_isolation;
+        json!({
+            "runtimes": runtimes.to_json(),
+            "autoInstallIsolation": auto_install,
+        })
+    })
+    .await;
+
+    match res {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "success": false,
+                "error": format!("Join error: {}", e),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+pub(crate) fn parse_installable_isolation(raw: &str) -> Result<system::TaskIsolation, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "gvisor" | "runsc" => Ok(system::TaskIsolation::Gvisor),
+        "krun" | "libkrun" => Ok(system::TaskIsolation::Krun),
+        "oci" | "default" => Err(
+            "OCI runtime is built-in and does not require installation; expected 'gvisor' or 'krun'"
+                .to_string(),
+        ),
+        "kata" => Err(
+            "Isolation runtime 'kata' is no longer supported; expected 'gvisor' or 'krun'"
+                .to_string(),
+        ),
+        other => Err(format!(
+            "Invalid isolation '{}'; expected 'gvisor' or 'krun'",
+            other
+        )),
+    }
+}
+
+pub async fn handle_runtime_install(
+    caller: Caller,
+    Json(payload): Json<RuntimeInstallPayload>,
+) -> Response {
+    if !caller.has_capability(system::Capability::TenantAdmin) || !caller.is_global_scope() {
+        return crate::auth::forbidden();
+    }
+
+    let iso = match parse_installable_isolation(&payload.isolation) {
+        Ok(i) => i,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "success": false,
+                    "error": msg,
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let iso_name = iso.as_str();
+    let res = spawn_blocking(move || system::install_isolation_runtime(iso)).await;
+    match res {
+        Ok(Ok(status)) => {
+            system::log_audit(
+                "RUNTIME_INSTALL",
+                "client",
+                Some(iso_name),
+                "SUCCESS",
+                None,
+                None,
+            );
+            Json(status.to_json()).into_response()
+        }
+        Ok(Err(err)) => {
+            system::log_audit(
+                "RUNTIME_INSTALL",
+                "client",
+                Some(iso_name),
+                "FAILURE",
+                Some(&err),
+                None,
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "success": false,
+                    "error": err,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "success": false,
+                "error": format!("Join error: {}", e),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SaveConfigPayload {
+    pub runtime: Option<String>,
+    pub api_bind: Option<String>,
+    pub instances_path: Option<String>,
+    pub cpu_limit: Option<Option<f64>>,
+    pub memory_limit: Option<Option<String>>,
+    pub domain: Option<Option<String>>,
+    pub task_policy: Option<ConfigValue>,
+}
+
+fn snake_to_camel_key(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    let mut upper_next = false;
+    for ch in key.chars() {
+        if ch == '_' {
+            upper_next = true;
+        } else if upper_next {
+            out.push(ch.to_ascii_uppercase());
+            upper_next = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn merge_task_policy_patch(
+    existing: &system::TaskPolicy,
+    patch: &ConfigValue,
+) -> Result<system::TaskPolicy, String> {
+    let patch_obj = patch
+        .as_object()
+        .ok_or_else(|| "task_policy must be an object".to_string())?;
+    let mut merged = existing.to_json();
+    let base_obj = merged
+        .as_object_mut()
+        .ok_or_else(|| "Failed to serialize existing task_policy".to_string())?;
+
+    for (raw_k, v) in patch_obj {
+        let camel_k = snake_to_camel_key(raw_k);
+        base_obj.insert(camel_k, v.clone());
+    }
+
+    let updated = system::TaskPolicy::from_json(&merged)
+        .map_err(|e| format!("Invalid task_policy: {}", e))?;
+    if let Some(ref min_iso) = updated.min_isolation
+        && !min_iso.trim().is_empty()
+    {
+        system::parse_task_isolation(min_iso)
+            .map_err(|e| format!("Invalid task_policy.min_isolation: {}", e))?;
+    }
+    Ok(updated)
+}
+
+impl FromJson for SaveConfigPayload {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
+        let runtime = val
+            .get_flexible("runtime")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty());
+        let api_bind = val
+            .get_flexible("apiBind")
+            .or_else(|| val.get_flexible("api_bind"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty());
+        let instances_path = val
+            .get_flexible("instancesPath")
+            .or_else(|| val.get_flexible("instances_path"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty());
+        let cpu_limit = match val
+            .get_flexible("cpuLimit")
+            .or_else(|| val.get_flexible("cpu_limit"))
+        {
+            None => None,
+            Some(v) if v.is_null() => Some(None),
+            Some(v) => Some(Some(f64::from_json(v)?)),
+        };
+        let memory_limit = match val
+            .get_flexible("memoryLimit")
+            .or_else(|| val.get_flexible("memory_limit"))
+        {
+            None => None,
+            Some(v) if v.is_null() => Some(None),
+            Some(v) => Some(Some(String::from_json(v)?)),
+        };
+        let domain = match val.get_flexible("domain") {
+            None => None,
+            Some(v) if v.is_null() => Some(None),
+            Some(v) => {
+                let s = String::from_json(v)?;
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    Some(None)
+                } else {
+                    Some(Some(trimmed.to_string()))
+                }
+            }
+        };
+        let task_policy = val
+            .get_flexible("taskPolicy")
+            .or_else(|| val.get_flexible("task_policy"))
+            .cloned();
+        Ok(SaveConfigPayload {
+            runtime,
+            api_bind,
+            instances_path,
+            cpu_limit,
+            memory_limit,
+            domain,
+            task_policy,
+        })
+    }
+}
+
+pub async fn handle_save_config(Json(payload): Json<SaveConfigPayload>) -> Response {
+    let res = spawn_blocking(move || {
+        system::with_config_write_lock(|| {
+            let mut config = system::load_daemon_config();
+            if let Some(runtime) = payload.runtime {
+                config.runtime = runtime;
+            }
+            if let Some(api_bind) = payload.api_bind {
+                config.api_bind = api_bind;
+            }
+            if let Some(instances_path) = payload.instances_path {
+                config.instances_path = instances_path;
+            }
+            if let Some(cpu_limit) = payload.cpu_limit {
+                config.cpu_limit = cpu_limit;
+            }
+            if let Some(memory_limit) = payload.memory_limit {
+                config.memory_limit = memory_limit;
+            }
+            if let Some(domain) = payload.domain {
+                config.domain = domain;
+            }
+            if let Some(ref patch) = payload.task_policy {
+                match merge_task_policy_patch(&config.task_policy, patch) {
+                    Ok(updated) => config.task_policy = updated,
+                    Err(err) => return Err((StatusCode::BAD_REQUEST, err)),
+                }
+            }
+            if let Err(err) = system::validate_daemon_config(&config) {
+                return Err((StatusCode::BAD_REQUEST, err));
+            }
+            if system::save_daemon_config(&config) {
+                Ok(())
+            } else {
+                Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to save daemon configuration".to_string(),
+                ))
+            }
+        })
+    })
+    .await;
+
+    match res {
+        Ok(Ok(())) => Json(ActionResponse {
             success: true,
             error: None,
         })
-    } else {
-        Json(ActionResponse {
-            success: false,
-            error: Some("Failed to save daemon configuration".to_string()),
-        })
+        .into_response(),
+        Ok(Err((status, err))) => (
+            status,
+            Json(ActionResponse {
+                success: false,
+                error: Some(err),
+            }),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ActionResponse {
+                success: false,
+                error: Some(format!("Join error: {}", e)),
+            }),
+        )
+            .into_response(),
     }
 }
 
@@ -877,7 +1276,7 @@ impl FromJson for SaveRawConfigPayload {
 
 pub async fn handle_get_daemon_config_raw() -> Json<GetRawConfigResponse> {
     let res = spawn_blocking(|| {
-        let path = std::path::Path::new("/etc/aether/aether.yml");
+        let path = system::get_config_path();
         if !path.exists() {
             return GetRawConfigResponse {
                 success: false,
@@ -912,22 +1311,39 @@ pub async fn handle_get_daemon_config_raw() -> Json<GetRawConfigResponse> {
 
 pub async fn handle_post_daemon_config_raw(
     Json(payload): Json<SaveRawConfigPayload>,
-) -> Json<ActionResponse> {
+) -> Response {
     let content = payload.content;
-    let res = spawn_blocking(move || system::save_daemon_config_raw(&content)).await;
+    let res = spawn_blocking(move || {
+        system::with_config_write_lock(|| {
+            let parsed = system::yaml::from_yaml_str::<system::AetherConfig>(&content)
+                .map_err(|e| format!("Invalid daemon YAML configuration: {}", e))?;
+            system::validate_daemon_config(&parsed)?;
+            system::save_daemon_config_raw(&content)
+        })
+    })
+    .await;
     match res {
         Ok(Ok(())) => Json(ActionResponse {
             success: true,
             error: None,
-        }),
-        Ok(Err(e)) => Json(ActionResponse {
-            success: false,
-            error: Some(e),
-        }),
-        Err(e) => Json(ActionResponse {
-            success: false,
-            error: Some(format!("Join error: {}", e)),
-        }),
+        })
+        .into_response(),
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(ActionResponse {
+                success: false,
+                error: Some(e),
+            }),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ActionResponse {
+                success: false,
+                error: Some(format!("Join error: {}", e)),
+            }),
+        )
+            .into_response(),
     }
 }
 
@@ -989,15 +1405,17 @@ pub async fn handle_save_registry(
     Json(payload): Json<SaveRegistryPayload>,
 ) -> Json<ActionResponse> {
     let success = spawn_blocking(move || {
-        let mut config = system::load_daemon_config();
-        config.npm.registries.insert(
-            payload.name,
-            system::NpmRegistryConfig {
-                url: payload.url,
-                token: payload.token,
-            },
-        );
-        system::save_daemon_config(&config)
+        system::with_config_write_lock(|| {
+            let mut config = system::load_daemon_config();
+            config.npm.registries.insert(
+                payload.name,
+                system::NpmRegistryConfig {
+                    url: payload.url,
+                    token: payload.token,
+                },
+            );
+            system::save_daemon_config(&config)
+        })
     })
     .await
     .unwrap_or(false);
@@ -1019,9 +1437,11 @@ pub async fn handle_delete_registry(
     Json(payload): Json<DeleteRegistryPayload>,
 ) -> Json<ActionResponse> {
     let success = spawn_blocking(move || {
-        let mut config = system::load_daemon_config();
-        config.npm.registries.remove(&payload.name);
-        system::save_daemon_config(&config)
+        system::with_config_write_lock(|| {
+            let mut config = system::load_daemon_config();
+            config.npm.registries.remove(&payload.name);
+            system::save_daemon_config(&config)
+        })
     })
     .await
     .unwrap_or(false);
@@ -1043,18 +1463,15 @@ pub async fn handle_save_organization(
     Json(payload): Json<SaveOrganizationPayload>,
 ) -> Json<ActionResponse> {
     let success = spawn_blocking(move || {
-        let mut config = system::load_daemon_config();
-        let scope_clean = payload
-            .scope
-            .trim()
-            .strip_prefix('@')
-            .unwrap_or(payload.scope.trim())
-            .to_string();
-        config
-            .npm
-            .organizations
-            .insert(scope_clean, payload.registry);
-        system::save_daemon_config(&config)
+        system::with_config_write_lock(|| {
+            let mut config = system::load_daemon_config();
+            let scope_clean = payload.scope.trim().to_string();
+            config
+                .npm
+                .organizations
+                .insert(scope_clean, payload.registry);
+            system::save_daemon_config(&config)
+        })
     })
     .await
     .unwrap_or(false);
@@ -1076,15 +1493,19 @@ pub async fn handle_delete_organization(
     Json(payload): Json<DeleteOrganizationPayload>,
 ) -> Json<ActionResponse> {
     let success = spawn_blocking(move || {
-        let mut config = system::load_daemon_config();
-        let scope_clean = payload
-            .scope
-            .trim()
-            .strip_prefix('@')
-            .unwrap_or(payload.scope.trim())
-            .to_string();
-        config.npm.organizations.remove(&scope_clean);
-        system::save_daemon_config(&config)
+        system::with_config_write_lock(|| {
+            let mut config = system::load_daemon_config();
+            let trimmed = payload.scope.trim();
+            if config.npm.organizations.remove(trimmed).is_none() {
+                let alt = if let Some(stripped) = trimmed.strip_prefix('@') {
+                    stripped.to_string()
+                } else {
+                    format!("@{}", trimmed)
+                };
+                config.npm.organizations.remove(&alt);
+            }
+            system::save_daemon_config(&config)
+        })
     })
     .await
     .unwrap_or(false);
@@ -1388,4 +1809,609 @@ pub async fn handle_system_prune(
     }
 
     Json(res)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GcPayload {
+    pub dry_run: bool,
+}
+
+impl FromJson for GcPayload {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
+        let dry_run = val
+            .get_flexible("dryRun")
+            .or_else(|| val.get_flexible("dry_run"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        Ok(GcPayload { dry_run })
+    }
+}
+
+pub async fn handle_doctor(caller: Caller) -> Response {
+    if !caller.has_capability(system::Capability::StateRead) || !caller.is_global_scope() {
+        return crate::auth::forbidden();
+    }
+
+    let res = spawn_blocking(system::doctor::run_doctor).await;
+    match res {
+        Ok(report) => Json(report.to_json()).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "success": false,
+                "error": format!("Join error: {}", e),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn handle_gc(
+    State(state): State<Arc<RwLock<DaemonState>>>,
+    caller: Caller,
+    payload: Option<Json<GcPayload>>,
+) -> Response {
+    if !caller.has_capability(system::Capability::TenantAdmin) || !caller.is_global_scope() {
+        return crate::auth::forbidden();
+    }
+
+    let dry_run = payload.map(|Json(p)| p.dry_run).unwrap_or(false);
+    let active_ids: Vec<String> = {
+        let sessions_arc = read_state(&state).task_sessions.clone();
+        let guard = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
+        guard.keys().cloned().collect()
+    };
+
+    let res = spawn_blocking(move || system::doctor::run_system_gc(dry_run, 3600, &active_ids))
+        .await;
+    match res {
+        Ok(report) => {
+            system::log_audit(
+                "SYSTEM_GC",
+                "client",
+                None,
+                "SUCCESS",
+                None,
+                Some(json!({
+                    "dryRun": report.dry_run,
+                    "removedStaticTempDirs": report.removed_static_temp_dirs.len(),
+                    "removedContainers": report.removed_containers.len(),
+                    "removedNetns": report.removed_netns.len(),
+                    "removedNftTables": report.removed_nft_tables.len(),
+                    "removedJobLogFiles": report.removed_job_log_files.len(),
+                    "freedBytes": report.freed_bytes,
+                    "errorCount": report.errors.len(),
+                })),
+            );
+            Json(report.to_json()).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "success": false,
+                "error": format!("Join error: {}", e),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+fn normalize_ingress_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_port = if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            &trimmed[..=end + 1]
+        } else {
+            trimmed
+        }
+    } else if let Some((host, port)) = trimmed.rsplit_once(':')
+        && !host.contains(':')
+        && port.chars().all(|c| c.is_ascii_digit())
+    {
+        host
+    } else {
+        trimmed
+    };
+    without_port.trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn percent_decode_route_param(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn extract_der_common_name(name_der: &[u8]) -> Option<String> {
+    // Scan RDN Sequence for OID 2.5.4.3 (commonName: 0x06 0x03 0x55 0x04 0x03)
+    const CN_OID: [u8; 5] = [0x06, 0x03, 0x55, 0x04, 0x03];
+    let pos = name_der
+        .windows(CN_OID.len())
+        .position(|w| w == CN_OID)?;
+    let after = name_der.get(pos + CN_OID.len()..)?;
+    if after.len() < 2 {
+        return None;
+    }
+    let tag = after[0];
+    // UTF8String (0x0c), PrintableString (0x13), IA5String (0x16), TeletexString (0x14)
+    if !matches!(tag, 0x0c | 0x13 | 0x14 | 0x16) {
+        return None;
+    }
+    let (len, offset) = if after[1] & 0x80 == 0 {
+        (after[1] as usize, 2)
+    } else {
+        let len_bytes = (after[1] & 0x7f) as usize;
+        if len_bytes == 0 || len_bytes > 2 || after.len() < 2 + len_bytes {
+            return None;
+        }
+        let mut l = 0usize;
+        for &b in &after[2..2 + len_bytes] {
+            l = (l << 8) | (b as usize);
+        }
+        (l, 2 + len_bytes)
+    };
+    let val = after.get(offset..offset + len)?;
+    let s = std::str::from_utf8(val).ok()?.trim();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+fn classify_cert_mode(path: &Path, storage_dir: &Path) -> &'static str {
+    let rel = path.strip_prefix(storage_dir).unwrap_or(path);
+    let mut comps = rel.components();
+    if let Some(first) = comps.next() {
+        let s = first.as_os_str().to_string_lossy().to_ascii_lowercase();
+        if s == "ca" {
+            return "self_ca";
+        }
+        if s == "acme" {
+            return "acme";
+        }
+        if s == "custom" {
+            return "custom";
+        }
+    }
+    "auto"
+}
+
+fn scan_pem_cert_file(
+    path: &Path,
+    mode: &str,
+    now_secs: u64,
+    out: &mut Vec<system::ingress::IngressCertSummary>,
+) {
+    use webergency_stack_core::security::crypto::x509::X509Certificate;
+
+    let Ok(pem) = fs::read_to_string(path) else {
+        return;
+    };
+    if !pem.contains("-----BEGIN CERTIFICATE-----") {
+        return;
+    }
+    let Ok(certs) = X509Certificate::from_pem_bundle(&pem) else {
+        return;
+    };
+    let Some(leaf) = certs.first() else {
+        return;
+    };
+    // Re-validate leaf via X509Certificate::from_der for canonical metadata extraction
+    let cert = match X509Certificate::from_der(&leaf.raw_der) {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let domain = cert
+        .san_dns_names
+        .first()
+        .cloned()
+        .or_else(|| cert.common_name.clone())
+        .or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "unknown".to_string());
+    let days_remaining = ((cert.not_after as i128 - now_secs as i128) / 86_400) as i64;
+    let issuer = extract_der_common_name(&cert.issuer_der);
+    out.push(system::ingress::IngressCertSummary {
+        domain,
+        mode: mode.to_string(),
+        not_after_unix: cert.not_after,
+        days_remaining,
+        issuer,
+        path: Some(path.display().to_string()),
+    });
+}
+
+fn collect_ingress_cert_summaries(
+    cfg: &system::ingress::IngressConfig,
+) -> Vec<system::ingress::IngressCertSummary> {
+    let mut summaries = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
+    let now_secs = system::unix_now();
+    let storage_dir = Path::new(&cfg.cert_storage_dir);
+
+    fn walk(
+        dir: &Path,
+        storage_dir: &Path,
+        depth: usize,
+        now_secs: u64,
+        seen: &mut std::collections::HashSet<std::path::PathBuf>,
+        out: &mut Vec<system::ingress::IngressCertSummary>,
+    ) {
+        if depth > 3 {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut paths: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for path in paths {
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                walk(&path, storage_dir, depth + 1, now_secs, seen, out);
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if !matches!(ext.as_str(), "pem" | "crt" | "cer") {
+                continue;
+            }
+            let fname = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if fname.ends_with(".key.pem") || fname == "privkey.pem" || fname == "key.pem" {
+                continue;
+            }
+            if seen.insert(path.clone()) {
+                let mode = classify_cert_mode(&path, storage_dir);
+                scan_pem_cert_file(&path, mode, now_secs, out);
+            }
+        }
+    }
+
+    if storage_dir.is_dir() {
+        walk(
+            storage_dir,
+            storage_dir,
+            0,
+            now_secs,
+            &mut seen_paths,
+            &mut summaries,
+        );
+    }
+
+    for entry in &cfg.custom_certs {
+        let cert_path = Path::new(&entry.cert_path);
+        if cert_path.is_file() && seen_paths.insert(cert_path.to_path_buf()) {
+            scan_pem_cert_file(cert_path, "custom", now_secs, &mut summaries);
+        }
+    }
+
+    summaries
+}
+
+pub async fn handle_ingress_status(caller: Caller) -> Response {
+    if !caller.has_capability(system::Capability::StateRead) || !caller.is_global_scope() {
+        return crate::auth::forbidden();
+    }
+
+    let res = spawn_blocking(|| {
+        let cfg = system::load_daemon_config();
+        let redacted_cfg = cfg.ingress.to_redacted_json();
+        let resolved_routes: Vec<ConfigValue> = cfg
+            .ingress
+            .routes
+            .iter()
+            .map(ToJson::to_json)
+            .collect();
+        let certs: Vec<ConfigValue> = collect_ingress_cert_summaries(&cfg.ingress)
+            .iter()
+            .map(ToJson::to_json)
+            .collect();
+        json!({
+            "config": redacted_cfg,
+            "routes": resolved_routes,
+            "certs": certs,
+        })
+    })
+    .await;
+
+    match res {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "success": false,
+                "error": format!("Join error: {}", e),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn handle_ingress_route_upsert(
+    caller: Caller,
+    Json(route): Json<system::ingress::IngressRoute>,
+) -> Response {
+    if !caller.has_capability(system::Capability::TenantAdmin) || !caller.is_global_scope() {
+        return crate::auth::forbidden();
+    }
+
+    let actor = match &caller {
+        Caller::Root => "root".to_string(),
+        Caller::User(p) => p.name.clone(),
+    };
+
+    let res = spawn_blocking(move || {
+        system::with_config_write_lock(|| {
+            let mut config = system::load_daemon_config();
+            let norm_host = normalize_ingress_host(&route.host);
+            let mut normalized_route = route.clone();
+            normalized_route.host = norm_host.clone();
+
+            let action = if let Some(existing) = config
+                .ingress
+                .routes
+                .iter_mut()
+                .find(|r| normalize_ingress_host(&r.host) == norm_host)
+            {
+                *existing = normalized_route.clone();
+                "updated"
+            } else {
+                config.ingress.routes.push(normalized_route.clone());
+                "created"
+            };
+
+            if let Err(err) = system::validate_daemon_config(&config) {
+                return Err((StatusCode::BAD_REQUEST, err));
+            }
+            if !system::save_daemon_config(&config) {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to save daemon configuration".to_string(),
+                ));
+            }
+
+            system::log_audit(
+                "INGRESS_ROUTE_UPSERT",
+                &actor,
+                Some(&norm_host),
+                "SUCCESS",
+                None,
+                Some(json!({
+                    "action": action,
+                    "host": norm_host,
+                    "upstream": normalized_route.upstream,
+                    "tlsPassthrough": normalized_route.tls_passthrough,
+                })),
+            );
+
+            Ok(json!({
+                "success": true,
+                "action": action,
+                "route": normalized_route.to_json(),
+            }))
+        })
+    })
+    .await;
+
+    match res {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err((status, err))) => (
+            status,
+            Json(json!({
+                "success": false,
+                "error": err,
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "success": false,
+                "error": format!("Join error: {}", e),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn handle_ingress_route_delete(
+    caller: Caller,
+    RoutePath(raw_host): RoutePath<String>,
+) -> Response {
+    if !caller.has_capability(system::Capability::TenantAdmin) || !caller.is_global_scope() {
+        return crate::auth::forbidden();
+    }
+
+    let decoded_host = percent_decode_route_param(&raw_host);
+    let norm_host = normalize_ingress_host(&decoded_host);
+    let actor = match &caller {
+        Caller::Root => "root".to_string(),
+        Caller::User(p) => p.name.clone(),
+    };
+
+    let res = spawn_blocking(move || {
+        system::with_config_write_lock(|| {
+            let mut config = system::load_daemon_config();
+            let before_len = config.ingress.routes.len();
+            config
+                .ingress
+                .routes
+                .retain(|r| normalize_ingress_host(&r.host) != norm_host);
+            if config.ingress.routes.len() == before_len {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    format!("Ingress route '{}' not found", norm_host),
+                ));
+            }
+            if let Err(err) = system::validate_daemon_config(&config) {
+                return Err((StatusCode::BAD_REQUEST, err));
+            }
+            if !system::save_daemon_config(&config) {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to save daemon configuration".to_string(),
+                ));
+            }
+
+            system::log_audit(
+                "INGRESS_ROUTE_DELETE",
+                &actor,
+                Some(&norm_host),
+                "SUCCESS",
+                None,
+                Some(json!({ "host": norm_host })),
+            );
+
+            Ok(json!({
+                "success": true,
+                "removed": norm_host,
+            }))
+        })
+    })
+    .await;
+
+    match res {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err((status, err))) => (
+            status,
+            Json(json!({
+                "success": false,
+                "error": err,
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "success": false,
+                "error": format!("Join error: {}", e),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn handle_ingress_ca(caller: Caller) -> Response {
+    if !caller.has_capability(system::Capability::StateRead) || !caller.is_global_scope() {
+        return crate::auth::forbidden();
+    }
+
+    let res = spawn_blocking(|| {
+        let cfg = system::load_daemon_config();
+        let storage_dir = Path::new(&cfg.ingress.cert_storage_dir);
+        let ca_path = storage_dir.join("ca").join("root-ca.crt");
+        if !ca_path.is_file() {
+            return None;
+        }
+        fs::read_to_string(&ca_path).ok()
+    })
+    .await;
+
+    match res {
+        Ok(Some(pem)) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/x-pem-file")],
+            pem,
+        )
+            .into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "success": false,
+                "error": "Ingress Root CA certificate has not been generated yet",
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "success": false,
+                "error": format!("Join error: {}", e),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_config_payload_accepts_both_cases_and_preserves_omitted() {
+        let camel: SaveConfigPayload =
+            json_engine::from_str(r#"{"runtime":"docker","apiBind":"0.0.0.0:9090","cpuLimit":2.5}"#)
+                .unwrap();
+        assert_eq!(camel.runtime.as_deref(), Some("docker"));
+        assert_eq!(camel.api_bind.as_deref(), Some("0.0.0.0:9090"));
+        assert_eq!(camel.instances_path, None);
+        assert_eq!(camel.cpu_limit, Some(Some(2.5)));
+        assert_eq!(camel.memory_limit, None);
+
+        let snake: SaveConfigPayload = json_engine::from_str(
+            r#"{"api_bind":"127.0.0.1:8585","instances_path":"/data/inst","cpu_limit":null,"memory_limit":"1g"}"#,
+        )
+        .unwrap();
+        assert_eq!(snake.runtime, None);
+        assert_eq!(snake.api_bind.as_deref(), Some("127.0.0.1:8585"));
+        assert_eq!(snake.instances_path.as_deref(), Some("/data/inst"));
+        assert_eq!(snake.cpu_limit, Some(None));
+        assert_eq!(snake.memory_limit, Some(Some("1g".to_string())));
+
+        let empty_str: SaveConfigPayload =
+            json_engine::from_str(r#"{"runtime":"","apiBind":"  ","instances_path":""}"#).unwrap();
+        assert_eq!(empty_str.runtime, None);
+        assert_eq!(empty_str.api_bind, None);
+        assert_eq!(empty_str.instances_path, None);
+
+        let extended: SaveConfigPayload = json_engine::from_str(
+            r#"{"domain":"app.example.com","task_policy":{"auto_install_isolation":false,"job_worker_concurrency":6}}"#,
+        )
+        .unwrap();
+        assert_eq!(extended.domain, Some(Some("app.example.com".to_string())));
+        let mut base = system::TaskPolicy::default();
+        base.max_tenant_sessions = 12;
+        let merged = merge_task_policy_patch(&base, extended.task_policy.as_ref().unwrap()).unwrap();
+        assert!(!merged.auto_install_isolation);
+        assert_eq!(merged.job_worker_concurrency, 6);
+        assert_eq!(merged.max_tenant_sessions, 12);
+    }
+
+    #[test]
+    fn gc_payload_accepts_camel_and_snake_case() {
+        let camel: GcPayload = json_engine::from_str(r#"{"dryRun":true}"#).unwrap();
+        assert!(camel.dry_run);
+        let snake: GcPayload = json_engine::from_str(r#"{"dry_run":true}"#).unwrap();
+        assert!(snake.dry_run);
+        let empty: GcPayload = json_engine::from_str(r#"{}"#).unwrap();
+        assert!(!empty.dry_run);
+    }
 }

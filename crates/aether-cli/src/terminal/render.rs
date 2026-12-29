@@ -20,6 +20,7 @@ fn build_top_tabs(active_mode: ViewMode) -> Vec<TuiTab<ClickAction>> {
         (ViewMode::OS, "OS", "\x1b[1;95m"),
         (ViewMode::Settings, "Settings", "\x1b[1;94m"),
         (ViewMode::Certificates, "Certificates", "\x1b[1;91m"),
+        (ViewMode::Platform, "7:Platform", "\x1b[1;96m"),
     ];
     tabs.into_iter()
         .map(|(mode, label, color)| TuiTab {
@@ -263,6 +264,86 @@ fn build_footer_node(mgr: &TerminalManager) -> UiNode<ClickAction> {
                 on_click: ClickAction::TriggerKey('q'),
             },
         ],
+        ViewMode::Platform => {
+            use crate::terminal::views::platform::PlatformTab;
+            let mut b = vec![FooterBinding {
+                key: "1-5",
+                label: "Tab",
+                on_click: ClickAction::TriggerKey(']'),
+            }];
+            match mgr.platform.active_tab {
+                PlatformTab::Runtimes => {
+                    b.push(FooterBinding {
+                        key: "i",
+                        label: "Install",
+                        on_click: ClickAction::TriggerKey('i'),
+                    });
+                    b.push(FooterBinding {
+                        key: "d",
+                        label: "Doctor",
+                        on_click: ClickAction::TriggerKey('d'),
+                    });
+                    b.push(FooterBinding {
+                        key: "g",
+                        label: "GC Dry",
+                        on_click: ClickAction::TriggerKey('g'),
+                    });
+                    b.push(FooterBinding {
+                        key: "G",
+                        label: "GC Run",
+                        on_click: ClickAction::TriggerKey('G'),
+                    });
+                }
+                PlatformTab::Tasks => {
+                    b.push(FooterBinding {
+                        key: "x",
+                        label: "Stop",
+                        on_click: ClickAction::TriggerKey('x'),
+                    });
+                }
+                PlatformTab::Jobs => {
+                    b.push(FooterBinding {
+                        key: "c",
+                        label: "Cancel",
+                        on_click: ClickAction::TriggerKey('c'),
+                    });
+                    b.push(FooterBinding {
+                        key: "x",
+                        label: "Delete",
+                        on_click: ClickAction::TriggerKey('x'),
+                    });
+                }
+                PlatformTab::Schedules => {
+                    b.push(FooterBinding {
+                        key: "p",
+                        label: "Pause/Resume",
+                        on_click: ClickAction::TriggerKey('p'),
+                    });
+                    b.push(FooterBinding {
+                        key: "t",
+                        label: "Trigger",
+                        on_click: ClickAction::TriggerKey('t'),
+                    });
+                    b.push(FooterBinding {
+                        key: "x",
+                        label: "Delete",
+                        on_click: ClickAction::TriggerKey('x'),
+                    });
+                }
+                PlatformTab::Usage => {}
+            }
+            b.push(FooterBinding {
+                key: "R",
+                label: "Refresh",
+                on_click: ClickAction::TriggerKey('R'),
+            });
+            b.push(FooterBinding {
+                key: "q",
+                label: "Quit",
+                on_click: ClickAction::TriggerKey('q'),
+            });
+            b
+        }
         ViewMode::LogInspect => Vec::new(),
     };
 
@@ -459,6 +540,10 @@ pub fn render(mgr: &mut TerminalManager, touch_regions: &mut Vec<TouchRegion>) -
                 "CERTIFICATE DETAILS & COVERED DOMAINS".pad_end(right_width)
             )),
         ),
+        ViewMode::Platform => (
+            views::platform::screen::build_left_header(mgr, left_width),
+            views::platform::screen::build_right_header(mgr, right_width),
+        ),
         ViewMode::LogInspect => (InteractiveHeader::new(), InteractiveHeader::new()),
     };
 
@@ -478,6 +563,9 @@ pub fn render(mgr: &mut TerminalManager, touch_regions: &mut Vec<TouchRegion>) -
         }
         ViewMode::Certificates => {
             views::certificates::screen::build_left_pane(mgr, left_width, view_height)
+        }
+        ViewMode::Platform => {
+            views::platform::screen::build_left_pane(mgr, left_width, view_height)
         }
         ViewMode::LogInspect => UiNode::Empty,
     };
@@ -499,6 +587,9 @@ pub fn render(mgr: &mut TerminalManager, touch_regions: &mut Vec<TouchRegion>) -
             }
             ViewMode::Certificates => {
                 views::certificates::screen::build_right_pane(mgr, right_width, view_height)
+            }
+            ViewMode::Platform => {
+                views::platform::screen::build_right_pane(mgr, right_width, view_height)
             }
             ViewMode::LogInspect => UiNode::Empty,
         }
@@ -577,6 +668,10 @@ fn build_active_modal(mgr: &TerminalManager) -> Option<UiNode<ClickAction>> {
             max_visible: 10,
             z_index: 30,
         }));
+    }
+
+    if let Some(ref pconfirm) = mgr.platform.pending_confirm {
+        return Some(pconfirm.build_modal_node());
     }
 
     if let Some(ref confirm) = mgr.active_confirm {
@@ -662,6 +757,16 @@ fn build_help_modal_spec(mgr: &TerminalManager) -> HelpModalSpec<ClickAction> {
         ViewMode::Certificates => HelpSection::new(
             "SSL Certificates View",
             vec![("x / Del", "Clear/Delete selected Let's Encrypt certificate")],
+        ),
+        ViewMode::Platform => HelpSection::new(
+            "Platform View (Runtimes / Tasks / Jobs / Schedules / Usage)",
+            vec![
+                ("1-5 / [ / ]", "Switch sub-tab"),
+                ("R", "Refresh active sub-tab asynchronously"),
+                ("i / d / g / G", "Runtimes: Install, Doctor, GC dry-run, GC run"),
+                ("c / x", "Jobs: Cancel / Delete; Tasks: Stop"),
+                ("p / t / x", "Schedules: Pause/Resume, Trigger now, Delete"),
+            ],
         ),
         ViewMode::LogInspect => HelpSection::new(
             "Full-Screen Log Inspector",

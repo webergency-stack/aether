@@ -325,8 +325,20 @@ pub fn generate_atomic_nftables_transaction(
 
     let egress_action = if allowed_domains.iter().any(|d| d == "*") {
         format!(
-            "        iifname \"{}\" ip daddr 169.254.169.254 drop\n        iifname \"{}\" ip daddr 10.200.0.0/11 drop\n        iifname \"{}\" ip6 daddr fe80::/10 drop\n        iifname \"{}\" ip6 daddr fc00::/7 drop\n        iifname \"{}\" ip6 daddr ::ffff:169.254.169.254 drop\n        iifname \"{}\" accept\n",
-            veth_host, veth_host, veth_host, veth_host, veth_host, veth_host
+            concat!(
+                "        iifname \"{v}\" ip daddr 127.0.0.0/8 drop\n",
+                "        iifname \"{v}\" ip daddr 10.0.0.0/8 drop\n",
+                "        iifname \"{v}\" ip daddr 172.16.0.0/12 drop\n",
+                "        iifname \"{v}\" ip daddr 192.168.0.0/16 drop\n",
+                "        iifname \"{v}\" ip daddr 100.64.0.0/10 drop\n",
+                "        iifname \"{v}\" ip daddr 169.254.0.0/16 drop\n",
+                "        iifname \"{v}\" ip6 daddr ::1 drop\n",
+                "        iifname \"{v}\" ip6 daddr fc00::/7 drop\n",
+                "        iifname \"{v}\" ip6 daddr fe80::/10 drop\n",
+                "        iifname \"{v}\" ip6 daddr ::ffff:0:0/96 drop\n",
+                "        iifname \"{v}\" accept\n",
+            ),
+            v = veth_host
         )
     } else {
         format!(
@@ -383,7 +395,10 @@ table inet {table_name} {{
 
     chain forward {{
         type filter hook forward priority filter; policy accept;
-        iifname "{veth_host}" ip daddr {gw_ip} accept
+        iifname "{veth_host}" ip daddr 169.254.0.0/16 drop
+        iifname "{veth_host}" ip daddr 100.100.100.200 drop
+        iifname "{veth_host}" ip6 daddr fd00:ec2::254 drop
+        iifname "{veth_host}" ip6 daddr ::ffff:169.254.0.0/112 drop
         iifname "{veth_host}" ip daddr @allowed_ips ct state new log prefix "aether-egress: ALLOW instance={instance_id} "
         iifname "{veth_host}" ip daddr @allowed_ips accept
         iifname "{veth_host}" ip daddr . tcp dport @allowed_ports ct state new log prefix "aether-egress: ALLOW instance={instance_id} "
@@ -1308,7 +1323,7 @@ mod tests {
         assert!(rules.contains("iifname \"veth_h1_testpod\" udp dport 53 accept"));
         assert!(rules.contains("iifname \"veth_h1_testpod\" tcp dport 53 accept"));
         assert!(rules.contains("iifname \"veth_h1_testpod\" drop"));
-        assert!(rules.contains("iifname \"veth_h1_testpod\" ip daddr 10.200.1.1 accept"));
+        assert!(!rules.contains("iifname \"veth_h1_testpod\" ip daddr 10.200.1.1 accept"));
         assert!(rules.contains("iifname \"veth_h1_testpod\" ip daddr @allowed_ips accept"));
         assert!(
             rules.contains("iifname \"veth_h1_testpod\" reject with icmpx type admin-prohibited")
@@ -1327,8 +1342,17 @@ mod tests {
         assert!(rules.contains("chain input {"));
         assert!(rules.contains("iifname \"veth_h2_testwil\" udp dport 5302 accept"));
         assert!(rules.contains("iifname \"veth_h2_testwil\" tcp dport 5302 accept"));
-        assert!(rules.contains("iifname \"veth_h2_testwil\" ip daddr 169.254.169.254 drop"));
-        assert!(rules.contains("iifname \"veth_h2_testwil\" ip daddr 10.200.0.0/11 drop"));
+        assert!(!rules.contains("10.200.0.0/11"));
+        assert!(rules.contains("iifname \"veth_h2_testwil\" ip daddr 127.0.0.0/8 drop"));
+        assert!(rules.contains("iifname \"veth_h2_testwil\" ip daddr 10.0.0.0/8 drop"));
+        assert!(rules.contains("iifname \"veth_h2_testwil\" ip daddr 172.16.0.0/12 drop"));
+        assert!(rules.contains("iifname \"veth_h2_testwil\" ip daddr 192.168.0.0/16 drop"));
+        assert!(rules.contains("iifname \"veth_h2_testwil\" ip daddr 100.64.0.0/10 drop"));
+        assert!(rules.contains("iifname \"veth_h2_testwil\" ip daddr 169.254.0.0/16 drop"));
+        assert!(rules.contains("iifname \"veth_h2_testwil\" ip6 daddr ::1 drop"));
+        assert!(rules.contains("iifname \"veth_h2_testwil\" ip6 daddr fc00::/7 drop"));
+        assert!(rules.contains("iifname \"veth_h2_testwil\" ip6 daddr fe80::/10 drop"));
+        assert!(rules.contains("iifname \"veth_h2_testwil\" ip6 daddr ::ffff:0:0/96 drop"));
         assert!(rules.contains("iifname \"veth_h2_testwil\" accept"));
         assert!(!rules.contains("reject with icmpx"));
     }
@@ -1694,6 +1718,10 @@ mod tests {
         let wildcard_rules =
             generate_nftables_rules("testipv6", 12, 5312, &[], None, &["*".to_string()]).unwrap();
         assert!(wildcard_rules.contains(&format!(
+            "iifname \"{}\" ip6 daddr ::1 drop",
+            veth_host
+        )));
+        assert!(wildcard_rules.contains(&format!(
             "iifname \"{}\" ip6 daddr fe80::/10 drop",
             veth_host
         )));
@@ -1702,7 +1730,7 @@ mod tests {
             veth_host
         )));
         assert!(wildcard_rules.contains(&format!(
-            "iifname \"{}\" ip6 daddr ::ffff:169.254.169.254 drop",
+            "iifname \"{}\" ip6 daddr ::ffff:0:0/96 drop",
             veth_host
         )));
     }
@@ -1881,5 +1909,39 @@ mod tests {
 
         ensure_host_firewall_rules();
         assert_eq!(HOST_FIREWALL_RULES_APPLIED.get(), Some(&true));
+    }
+
+    #[test]
+    fn test_forward_chain_unconditionally_drops_cloud_metadata_before_allowed_ips() {
+        let rules = generate_nftables_rules(
+            "metapod",
+            7,
+            5307,
+            &["169.254.169.254".to_string(), "1.1.1.1".to_string()],
+            None,
+            &[],
+        )
+        .unwrap();
+        let (veth_host, _) = get_veth_names("metapod", 7);
+
+        let allow_pos = rules
+            .find(&format!("iifname \"{}\" ip daddr @allowed_ips accept", veth_host))
+            .expect("allowed_ips accept rule must exist");
+
+        for drop_rule in [
+            format!("iifname \"{}\" ip daddr 169.254.0.0/16 drop", veth_host),
+            format!("iifname \"{}\" ip daddr 100.100.100.200 drop", veth_host),
+            format!("iifname \"{}\" ip6 daddr fd00:ec2::254 drop", veth_host),
+            format!("iifname \"{}\" ip6 daddr ::ffff:169.254.0.0/112 drop", veth_host),
+        ] {
+            let pos = rules
+                .find(&drop_rule)
+                .unwrap_or_else(|| panic!("Missing unconditional metadata drop rule: {}", drop_rule));
+            assert!(
+                pos < allow_pos,
+                "Metadata drop rule '{}' must appear before @allowed_ips accept",
+                drop_rule
+            );
+        }
     }
 }

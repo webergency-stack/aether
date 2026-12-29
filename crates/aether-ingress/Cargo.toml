@@ -1,0 +1,12 @@
+[package]
+name = "aether-ingress"
+version = "0.2.0"
+edition = "2024"
+
+[[bin]]
+name = "aether-ingress"
+path = "src/main.rs"
+
+[dependencies]
+aether-common = { workspace = true }
+webergency-stack-core = { workspace = true, features = ["codec", "security", "rt", "net", "sys"] }

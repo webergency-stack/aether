@@ -937,6 +937,338 @@ impl TerminalManager {
             }
         });
     }
+
+    pub(crate) fn refresh_platform_active_tab(&mut self) {
+        let tab = self.platform.active_tab;
+        self.platform.loading = true;
+        self.platform.last_error = None;
+        let client = self.client.clone();
+        let tx = self.task_tx.clone();
+        std::thread::spawn(move || {
+            use crate::terminal::views::platform::{
+                PlatformDataPayload, parse_jobs_json, parse_receipts_json, parse_runtimes_json,
+                parse_schedules_json, parse_usage_json,
+            };
+            let result = match tab {
+                crate::terminal::views::platform::PlatformTab::Runtimes => client
+                    .get_runtime_status()
+                    .map(|v| PlatformDataPayload::Runtimes(parse_runtimes_json(&v))),
+                crate::terminal::views::platform::PlatformTab::Tasks => client
+                    .list_tasks()
+                    .map(PlatformDataPayload::Tasks),
+                crate::terminal::views::platform::PlatformTab::Jobs => client
+                    .list_jobs(None)
+                    .map(|v| PlatformDataPayload::Jobs(parse_jobs_json(&v))),
+                crate::terminal::views::platform::PlatformTab::Schedules => client
+                    .list_schedules()
+                    .map(|v| PlatformDataPayload::Schedules(parse_schedules_json(&v))),
+                crate::terminal::views::platform::PlatformTab::Usage => {
+                    match client.get_usage(None) {
+                        Ok(usage_val) => {
+                            let (quota, summaries) = parse_usage_json(&usage_val);
+                            let receipts = client
+                                .get_receipts(None, Some(50))
+                                .map(|v| parse_receipts_json(&v))
+                                .unwrap_or_default();
+                            Ok(PlatformDataPayload::Usage {
+                                quota,
+                                summaries,
+                                receipts,
+                            })
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+            match result {
+                Ok(payload) => {
+                    let _ = tx.send(TaskResult::PlatformDataLoaded(payload));
+                }
+                Err(err) => {
+                    let _ = tx.send(TaskResult::PlatformLoadError(err));
+                }
+            }
+        });
+    }
+
+    pub(crate) fn execute_platform_install_runtime(&mut self, isolation: &str) {
+        let iso = isolation.to_string();
+        self.platform.loading = true;
+        self.show_status(&format!("INSTALLING RUNTIME '{}'...", iso), 15000);
+        let client = self.client.clone();
+        let tx = self.task_tx.clone();
+        std::thread::spawn(move || {
+            match client.install_runtime(&iso) {
+                Ok(_) => {
+                    if let Ok(v) = client.get_runtime_status() {
+                        let rows = crate::terminal::views::platform::parse_runtimes_json(&v);
+                        let _ = tx.send(TaskResult::PlatformDataLoaded(
+                            crate::terminal::views::platform::PlatformDataPayload::Runtimes(rows),
+                        ));
+                    }
+                    let _ = tx.send(TaskResult::QuickActionComplete {
+                        status_msg: format!("RUNTIME '{}' INSTALLED", iso),
+                        duration_ms: 4000,
+                        refresh: false,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(TaskResult::PlatformLoadError(format!(
+                        "Install '{}' failed: {}",
+                        iso, e
+                    )));
+                }
+            }
+        });
+    }
+
+    pub(crate) fn execute_platform_doctor(&mut self) {
+        self.platform.loading = true;
+        self.show_status("RUNNING DOCTOR PREFLIGHT...", 5000);
+        let client = self.client.clone();
+        let tx = self.task_tx.clone();
+        std::thread::spawn(move || {
+            use crate::terminal::views::platform::{PlatformDataPayload, parse_doctor_json};
+            let report = match client.run_doctor() {
+                Ok(v) => parse_doctor_json(&v, "daemon"),
+                Err(err) => {
+                    if crate::is_doctor_auth_error(&err) {
+                        let _ = tx.send(TaskResult::PlatformLoadError(format!(
+                            "Doctor failed: {}",
+                            err
+                        )));
+                        return;
+                    }
+                    use webergency_stack_core::codec::ToJson;
+                    let local_val = aether_common::system::doctor::run_doctor().to_json();
+                    parse_doctor_json(&local_val, "local")
+                }
+            };
+            let overall = report.overall.to_uppercase();
+            let _ = tx.send(TaskResult::PlatformDataLoaded(PlatformDataPayload::Doctor(
+                report,
+            )));
+            let _ = tx.send(TaskResult::QuickActionComplete {
+                status_msg: format!("DOCTOR COMPLETE: {}", overall),
+                duration_ms: 4000,
+                refresh: false,
+            });
+        });
+    }
+
+    pub(crate) fn execute_platform_gc(&mut self, dry_run: bool) {
+        self.platform.loading = true;
+        let label = if dry_run { "DRY-RUN" } else { "APPLY" };
+        self.show_status(&format!("RUNNING GC ({})...", label), 5000);
+        let client = self.client.clone();
+        let tx = self.task_tx.clone();
+        std::thread::spawn(move || {
+            use crate::terminal::views::platform::{PlatformDataPayload, parse_gc_json};
+            match client.run_gc(dry_run) {
+                Ok(v) => {
+                    let report = parse_gc_json(&v);
+                    let summary = format!(
+                        "GC {} DONE: {} freed",
+                        label,
+                        webergency_stack_core::cli::tui::format_bytes(report.freed_bytes)
+                    );
+                    let _ = tx.send(TaskResult::PlatformDataLoaded(PlatformDataPayload::Gc(
+                        report,
+                    )));
+                    let _ = tx.send(TaskResult::QuickActionComplete {
+                        status_msg: summary,
+                        duration_ms: 4000,
+                        refresh: false,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(TaskResult::PlatformLoadError(format!("GC failed: {}", e)));
+                }
+            }
+        });
+    }
+
+    pub(crate) fn execute_platform_stop_task(&mut self, task_id: &str) {
+        let id = task_id.to_string();
+        self.platform.loading = true;
+        self.show_status(&format!("STOPPING TASK {}...", id), 5000);
+        let client = self.client.clone();
+        let tx = self.task_tx.clone();
+        std::thread::spawn(move || match client.destroy_task(&id) {
+            Ok(()) => {
+                if let Ok(tasks) = client.list_tasks() {
+                    let _ = tx.send(TaskResult::PlatformDataLoaded(
+                        crate::terminal::views::platform::PlatformDataPayload::Tasks(tasks),
+                    ));
+                }
+                let _ = tx.send(TaskResult::QuickActionComplete {
+                    status_msg: format!("TASK {} STOPPED", id),
+                    duration_ms: 3500,
+                    refresh: false,
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(TaskResult::PlatformLoadError(format!(
+                    "Stop task failed: {}",
+                    e
+                )));
+            }
+        });
+    }
+
+    pub(crate) fn execute_platform_cancel_job(&mut self, job_id: &str) {
+        let id = job_id.to_string();
+        self.platform.loading = true;
+        self.show_status(&format!("CANCELLING JOB {}...", id), 5000);
+        let client = self.client.clone();
+        let tx = self.task_tx.clone();
+        std::thread::spawn(move || match client.cancel_job(&id) {
+            Ok(_) => {
+                if let Ok(v) = client.list_jobs(None) {
+                    let rows = crate::terminal::views::platform::parse_jobs_json(&v);
+                    let _ = tx.send(TaskResult::PlatformDataLoaded(
+                        crate::terminal::views::platform::PlatformDataPayload::Jobs(rows),
+                    ));
+                }
+                let _ = tx.send(TaskResult::QuickActionComplete {
+                    status_msg: format!("JOB {} CANCELLED", id),
+                    duration_ms: 3500,
+                    refresh: false,
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(TaskResult::PlatformLoadError(format!(
+                    "Cancel job failed: {}",
+                    e
+                )));
+            }
+        });
+    }
+
+    pub(crate) fn execute_platform_delete_job(&mut self, job_id: &str) {
+        let id = job_id.to_string();
+        self.platform.loading = true;
+        self.show_status(&format!("DELETING JOB {}...", id), 5000);
+        let client = self.client.clone();
+        let tx = self.task_tx.clone();
+        std::thread::spawn(move || match client.delete_job(&id) {
+            Ok(_) => {
+                if let Ok(v) = client.list_jobs(None) {
+                    let rows = crate::terminal::views::platform::parse_jobs_json(&v);
+                    let _ = tx.send(TaskResult::PlatformDataLoaded(
+                        crate::terminal::views::platform::PlatformDataPayload::Jobs(rows),
+                    ));
+                }
+                let _ = tx.send(TaskResult::QuickActionComplete {
+                    status_msg: format!("JOB {} DELETED", id),
+                    duration_ms: 3500,
+                    refresh: false,
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(TaskResult::PlatformLoadError(format!(
+                    "Delete job failed: {}",
+                    e
+                )));
+            }
+        });
+    }
+
+    pub(crate) fn execute_platform_toggle_schedule(&mut self, schedule_id: &str, paused: bool) {
+        let id = schedule_id.to_string();
+        self.platform.loading = true;
+        let action_label = if paused { "RESUMING" } else { "PAUSING" };
+        self.show_status(&format!("{} SCHEDULE {}...", action_label, id), 5000);
+        let client = self.client.clone();
+        let tx = self.task_tx.clone();
+        std::thread::spawn(move || {
+            let res = if paused {
+                client.resume_schedule(&id)
+            } else {
+                client.pause_schedule(&id)
+            };
+            match res {
+                Ok(_) => {
+                    if let Ok(v) = client.list_schedules() {
+                        let rows = crate::terminal::views::platform::parse_schedules_json(&v);
+                        let _ = tx.send(TaskResult::PlatformDataLoaded(
+                            crate::terminal::views::platform::PlatformDataPayload::Schedules(rows),
+                        ));
+                    }
+                    let done_label = if paused { "RESUMED" } else { "PAUSED" };
+                    let _ = tx.send(TaskResult::QuickActionComplete {
+                        status_msg: format!("SCHEDULE {} {}", id, done_label),
+                        duration_ms: 3500,
+                        refresh: false,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(TaskResult::PlatformLoadError(format!(
+                        "Schedule update failed: {}",
+                        e
+                    )));
+                }
+            }
+        });
+    }
+
+    pub(crate) fn execute_platform_trigger_schedule(&mut self, schedule_id: &str) {
+        let id = schedule_id.to_string();
+        self.platform.loading = true;
+        self.show_status(&format!("TRIGGERING SCHEDULE {}...", id), 5000);
+        let client = self.client.clone();
+        let tx = self.task_tx.clone();
+        std::thread::spawn(move || match client.trigger_schedule(&id) {
+            Ok(_) => {
+                if let Ok(v) = client.list_schedules() {
+                    let rows = crate::terminal::views::platform::parse_schedules_json(&v);
+                    let _ = tx.send(TaskResult::PlatformDataLoaded(
+                        crate::terminal::views::platform::PlatformDataPayload::Schedules(rows),
+                    ));
+                }
+                let _ = tx.send(TaskResult::QuickActionComplete {
+                    status_msg: format!("SCHEDULE {} TRIGGERED", id),
+                    duration_ms: 3500,
+                    refresh: false,
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(TaskResult::PlatformLoadError(format!(
+                    "Trigger schedule failed: {}",
+                    e
+                )));
+            }
+        });
+    }
+
+    pub(crate) fn execute_platform_delete_schedule(&mut self, schedule_id: &str) {
+        let id = schedule_id.to_string();
+        self.platform.loading = true;
+        self.show_status(&format!("DELETING SCHEDULE {}...", id), 5000);
+        let client = self.client.clone();
+        let tx = self.task_tx.clone();
+        std::thread::spawn(move || match client.delete_schedule(&id) {
+            Ok(_) => {
+                if let Ok(v) = client.list_schedules() {
+                    let rows = crate::terminal::views::platform::parse_schedules_json(&v);
+                    let _ = tx.send(TaskResult::PlatformDataLoaded(
+                        crate::terminal::views::platform::PlatformDataPayload::Schedules(rows),
+                    ));
+                }
+                let _ = tx.send(TaskResult::QuickActionComplete {
+                    status_msg: format!("SCHEDULE {} DELETED", id),
+                    duration_ms: 3500,
+                    refresh: false,
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(TaskResult::PlatformLoadError(format!(
+                    "Delete schedule failed: {}",
+                    e
+                )));
+            }
+        });
+    }
 }
 
 fn extract_sorted_versions_from_npm_view(data: &ConfigValue) -> Vec<String> {

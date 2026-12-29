@@ -112,23 +112,44 @@ pub struct IngressConfig {
     pub client_max_body_size: Option<String>,
     pub proxy_timeout_seconds: Option<u32>,
     pub drain_timeout_seconds: Option<u32>,
+    pub security: Option<crate::system::ingress::IngressSecurityHeaders>,
 }
 
 impl ToJson for IngressConfig {
     fn to_json(&self) -> ConfigValue {
-        webergency_stack_core::json!({
-            "websocket": self.websocket,
-            "rateLimit": self.rate_limit,
-            "burst": self.burst,
-            "clientMaxBodySize": self.client_max_body_size,
-            "proxyTimeoutSeconds": self.proxy_timeout_seconds,
-            "drainTimeoutSeconds": self.drain_timeout_seconds
-        })
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("websocket".to_string(), self.websocket.to_json());
+        map.insert("rateLimit".to_string(), self.rate_limit.to_json());
+        map.insert("burst".to_string(), self.burst.to_json());
+        map.insert(
+            "clientMaxBodySize".to_string(),
+            self.client_max_body_size.to_json(),
+        );
+        map.insert(
+            "proxyTimeoutSeconds".to_string(),
+            self.proxy_timeout_seconds.to_json(),
+        );
+        map.insert(
+            "drainTimeoutSeconds".to_string(),
+            self.drain_timeout_seconds.to_json(),
+        );
+        if let Some(ref security) = self.security {
+            map.insert("security".to_string(), security.to_json());
+        }
+        ConfigValue::Object(map)
     }
 }
 
 impl FromJson for IngressConfig {
     fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
+        let security_val = val
+            .get("security")
+            .or_else(|| val.get("securityHeaders"))
+            .or_else(|| val.get("security_headers"));
+        let security = match security_val {
+            Some(ConfigValue::Null) | None => None,
+            Some(sv) => Some(crate::system::ingress::IngressSecurityHeaders::from_json(sv)?),
+        };
         Ok(Self {
             websocket: val.get_as_opt("websocket")?,
             rate_limit: val.get_as_opt("rateLimit")?,
@@ -136,6 +157,7 @@ impl FromJson for IngressConfig {
             client_max_body_size: val.get_as_opt("clientMaxBodySize")?,
             proxy_timeout_seconds: val.get_as_opt("proxyTimeoutSeconds")?,
             drain_timeout_seconds: val.get_as_opt("drainTimeoutSeconds")?,
+            security,
         })
     }
 }
@@ -183,12 +205,20 @@ pub fn extract_ingress_config(container: &ConfigValue) -> Option<IngressConfig> 
             .and_then(|v| v.as_u64())
             .map(|v| v as u32);
 
+        let security = obj
+            .get("security")
+            .or_else(|| obj.get("securityHeaders"))
+            .or_else(|| obj.get("security_headers"))
+            .filter(|v| !matches!(v, ConfigValue::Null))
+            .and_then(|v| crate::system::ingress::IngressSecurityHeaders::from_json(v).ok());
+
         if websocket.is_some()
             || rate_limit.is_some()
             || burst.is_some()
             || client_max_body_size.is_some()
             || proxy_timeout_seconds.is_some()
             || drain_timeout_seconds.is_some()
+            || security.is_some()
         {
             return Some(IngressConfig {
                 websocket,
@@ -197,6 +227,7 @@ pub fn extract_ingress_config(container: &ConfigValue) -> Option<IngressConfig> 
                 client_max_body_size,
                 proxy_timeout_seconds,
                 drain_timeout_seconds,
+                security,
             });
         }
     }
@@ -299,6 +330,351 @@ pub fn extract_replicas_config(container: &ConfigValue) -> Option<ReplicasConfig
     None
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticRouteConfig {
+    pub path: String,
+    pub dir: String,
+    pub immutable: bool,
+    pub spa: bool,
+}
+
+impl ToJson for StaticRouteConfig {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "path": self.path,
+            "dir": self.dir,
+            "immutable": self.immutable,
+            "spa": self.spa
+        })
+    }
+}
+
+impl FromJson for StaticRouteConfig {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
+        Ok(Self {
+            path: val.get_as_or("path", "/".to_string()),
+            dir: val.get_as("dir")?,
+            immutable: val.get_as_or("immutable", false),
+            spa: val.get_as_or("spa", false),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticConfig {
+    pub mode: String,
+    pub domain: Option<String>,
+    pub spa: bool,
+    pub routes: Vec<StaticRouteConfig>,
+}
+
+impl ToJson for StaticConfig {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "mode": self.mode,
+            "domain": self.domain,
+            "spa": self.spa,
+            "routes": self.routes
+        })
+    }
+}
+
+impl FromJson for StaticConfig {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
+        Ok(Self {
+            mode: val.get_as_or("mode", "hybrid".to_string()),
+            domain: val.get_as_opt("domain")?,
+            spa: val.get_as_or("spa", false),
+            routes: val.get_as_or("routes", Vec::new()),
+        })
+    }
+}
+
+/// Validates and normalizes a URL mount path for host-served static routes.
+/// Must start with `/`, contain no `..`, whitespace, control chars, or Nginx metacharacters.
+pub fn validate_static_url_path(path: &str) -> Result<String, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('/') {
+        return Err(format!(
+            "Invalid static route path '{}': must start with '/'",
+            path
+        ));
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, ';' | '{' | '}' | '"' | '\'' | '\\' | '?' | '#')
+    }) {
+        return Err(format!(
+            "Invalid static route path '{}': contains disallowed characters",
+            path
+        ));
+    }
+    if trimmed.split('/').any(|seg| seg == "..") {
+        return Err(format!(
+            "Invalid static route path '{}': must not contain '..'",
+            path
+        ));
+    }
+    if trimmed.contains("//") {
+        return Err(format!(
+            "Invalid static route path '{}': must not contain '//'",
+            path
+        ));
+    }
+    if trimmed == "/" {
+        return Ok("/".to_string());
+    }
+    let normalized = trimmed.trim_end_matches('/');
+    if normalized.is_empty() {
+        Ok("/".to_string())
+    } else {
+        Ok(normalized.to_string())
+    }
+}
+
+/// Validates and normalizes a relative static asset directory path inside a project or image.
+/// Strips leading `./`. Rejects absolute paths, `..`, and disallowed characters.
+pub fn validate_static_dir(dir: &str) -> Result<String, String> {
+    let mut trimmed = dir.trim();
+    while let Some(stripped) = trimmed.strip_prefix("./") {
+        trimmed = stripped;
+    }
+    let trimmed = trimmed.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(format!(
+            "Invalid static directory '{}': must not be empty",
+            dir
+        ));
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('-') {
+        return Err(format!(
+            "Invalid static directory '{}': must be a relative path",
+            dir
+        ));
+    }
+    if trimmed.split('/').any(|seg| seg == "..") {
+        return Err(format!(
+            "Invalid static directory '{}': must not contain '..'",
+            dir
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-'))
+    {
+        return Err(format!(
+            "Invalid static directory '{}': contains disallowed characters",
+            dir
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn extract_static_config(container: &ConfigValue) -> Option<StaticConfig> {
+    let runtime_lower = container
+        .get("runtime")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase());
+    let is_static_runtime = matches!(runtime_lower.as_deref(), Some("static") | Some("web"));
+
+    let top_spa = container
+        .get("spa")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mut domain = container
+        .get("domain")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let web_build_dir = container
+        .get("webBuildDir")
+        .or_else(|| container.get("web_build_dir"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let static_val = container
+        .get("static")
+        .or_else(|| container.get("staticRoutes"))
+        .or_else(|| container.get("static_routes"))
+        .or_else(|| container.get("staticAssets"))
+        .or_else(|| container.get("static_assets"));
+
+    let mut routes = Vec::new();
+    let mut spa = top_spa;
+
+    if let Some(sv) = static_val {
+        if let Some(dir_str) = sv.as_str() {
+            let dir = validate_static_dir(dir_str).ok()?;
+            routes.push(StaticRouteConfig {
+                path: "/".to_string(),
+                dir,
+                immutable: false,
+                spa,
+            });
+        } else if let Some(arr) = sv.as_array() {
+            for item in arr {
+                let Some(obj) = item.as_object() else {
+                    continue;
+                };
+                let raw_path = obj
+                    .get("path")
+                    .or_else(|| obj.get("url"))
+                    .or_else(|| obj.get("prefix"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("/");
+                let Some(raw_dir) = obj
+                    .get("dir")
+                    .or_else(|| obj.get("folder"))
+                    .or_else(|| obj.get("root"))
+                    .and_then(|v| v.as_str())
+                else {
+                    continue;
+                };
+                let path = validate_static_url_path(raw_path).ok()?;
+                let dir = validate_static_dir(raw_dir).ok()?;
+                let immutable = obj
+                    .get("immutable")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let route_spa = obj
+                    .get("spa")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(if path == "/" { top_spa } else { false });
+                if route_spa {
+                    spa = true;
+                }
+                routes.push(StaticRouteConfig {
+                    path,
+                    dir,
+                    immutable,
+                    spa: route_spa,
+                });
+            }
+        } else if let Some(obj) = sv.as_object() {
+            let has_path_keys = obj.keys().any(|k| k.starts_with('/'));
+            if has_path_keys {
+                for (raw_path, val) in obj {
+                    if !raw_path.starts_with('/') {
+                        continue;
+                    }
+                    let path = validate_static_url_path(raw_path).ok()?;
+                    let Some(raw_dir) = val.as_str() else {
+                        continue;
+                    };
+                    let dir = validate_static_dir(raw_dir).ok()?;
+                    routes.push(StaticRouteConfig {
+                        path: path.clone(),
+                        dir,
+                        immutable: false,
+                        spa: if path == "/" { top_spa } else { false },
+                    });
+                }
+            } else {
+                if let Some(d) = obj
+                    .get("domain")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    domain = Some(d);
+                }
+                let obj_spa = obj
+                    .get("spa")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(top_spa);
+                spa = obj_spa;
+                let immutable = obj
+                    .get("immutable")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if let Some(raw_dir) = obj
+                    .get("dir")
+                    .or_else(|| obj.get("folder"))
+                    .or_else(|| obj.get("root"))
+                    .and_then(|v| v.as_str())
+                {
+                    let dir = validate_static_dir(raw_dir).ok()?;
+                    let raw_path = obj
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("/");
+                    let path = validate_static_url_path(raw_path).ok()?;
+                    routes.push(StaticRouteConfig {
+                        path,
+                        dir,
+                        immutable,
+                        spa: obj_spa,
+                    });
+                }
+            }
+        }
+    }
+
+    if is_static_runtime && routes.is_empty() {
+        let dir = validate_static_dir(web_build_dir.as_deref().unwrap_or("dist")).ok()?;
+        routes.push(StaticRouteConfig {
+            path: "/".to_string(),
+            dir,
+            immutable: false,
+            spa,
+        });
+    }
+
+    if routes.is_empty() {
+        return None;
+    }
+
+    let ports = extract_ports_map(container);
+    let has_explicit_container_runtime = runtime_lower
+        .as_deref()
+        .map(|r| !matches!(r, "static" | "web" | ""))
+        .unwrap_or(false);
+    let has_image = container
+        .get("image")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let has_command = container
+        .get("command")
+        .or_else(|| container.get("entrypoint"))
+        .map(|v| match v {
+            ConfigValue::String(s) => !s.trim().is_empty(),
+            ConfigValue::Array(a) => !a.is_empty(),
+            _ => false,
+        })
+        .unwrap_or(false);
+    let has_backend_ports = ports
+        .keys()
+        .any(|k| k != "80" && !k.eq_ignore_ascii_case("static"));
+
+    let mode = if is_static_runtime
+        || (!has_explicit_container_runtime && !has_image && !has_command && !has_backend_ports)
+    {
+        "static".to_string()
+    } else {
+        "hybrid".to_string()
+    };
+
+    if domain.is_none() && mode == "static" && ports.len() == 1 {
+        if let Some(d) = ports.values().next() {
+            let trimmed = d.trim();
+            if !trimmed.is_empty() {
+                domain = Some(trimmed.to_string());
+            }
+        }
+    }
+
+    Some(StaticConfig {
+        mode,
+        domain,
+        spa,
+        routes,
+    })
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PodManifestFields {
     pub ports: HashMap<String, String>,
@@ -312,6 +688,8 @@ pub struct PodManifestFields {
     pub restart_policy: Option<String>,
     pub ingress: Option<IngressConfig>,
     pub replicas: Option<ReplicasConfig>,
+    pub static_config: Option<StaticConfig>,
+    pub isolation: Option<String>,
 }
 
 fn extract_ips_list(container: &ConfigValue) -> Vec<String> {
@@ -433,6 +811,12 @@ fn fields_from_container(container: &ConfigValue) -> PodManifestFields {
         restart_policy: extract_restart_policy(container),
         ingress: extract_ingress_config(container),
         replicas: extract_replicas_config(container),
+        static_config: extract_static_config(container),
+        isolation: container
+            .get("isolation")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty()),
     }
 }
 
@@ -586,6 +970,34 @@ mod tests {
         assert_eq!(ing.client_max_body_size.as_deref(), Some("100m"));
         assert_eq!(ing.proxy_timeout_seconds, Some(60));
         assert_eq!(ing.drain_timeout_seconds, Some(15));
+        assert!(ing.security.is_none());
+
+        let with_sec = webergency_stack_core::json!({
+            "ingress": {
+                "security_headers": {
+                    "x_frame_options": "SAMEORIGIN",
+                    "csrf_protection": true,
+                    "auto_csp": true
+                }
+            }
+        });
+        let ing_sec = extract_ingress_config(&with_sec).expect("ingress security should parse");
+        let sec = ing_sec.security.expect("security headers should be present");
+        assert_eq!(sec.x_frame_options.as_deref(), Some("SAMEORIGIN"));
+        assert!(sec.csrf_protection);
+        assert!(sec.auto_csp);
+
+        // FromJson accepts security, securityHeaders, and security_headers
+        for key in ["security", "securityHeaders", "security_headers"] {
+            let val = webergency_stack_core::json!({
+                key: { "xFrameOptions": "DENY" }
+            });
+            let parsed = IngressConfig::from_json(&val).unwrap();
+            assert_eq!(
+                parsed.security.as_ref().and_then(|s| s.x_frame_options.as_deref()),
+                Some("DENY")
+            );
+        }
     }
 
     #[test]
@@ -617,5 +1029,92 @@ mod tests {
         assert_eq!(rep.mode, "process");
         assert_eq!(rep.port_step, 2);
         assert_eq!(rep.hash.as_deref(), Some("header:X-User-Id"));
+    }
+
+    #[test]
+    fn test_extract_static_config_pure_static_shorthand() {
+        let container = webergency_stack_core::json!({
+            "name": "landing",
+            "domain": "https://site.example.com",
+            "static": "./dist",
+            "spa": true
+        });
+        let sc = extract_static_config(&container).expect("static config should parse");
+        assert_eq!(sc.mode, "static");
+        assert_eq!(sc.domain.as_deref(), Some("https://site.example.com"));
+        assert!(sc.spa);
+        assert_eq!(sc.routes.len(), 1);
+        assert_eq!(sc.routes[0].path, "/");
+        assert_eq!(sc.routes[0].dir, "dist");
+        assert!(sc.routes[0].spa);
+    }
+
+    #[test]
+    fn test_extract_static_config_runtime_static_web_build_dir() {
+        let container = webergency_stack_core::json!({
+            "runtime": "static",
+            "webBuildDir": "build/client",
+            "ports": { "80": "https://docs.example.com" }
+        });
+        let sc = extract_static_config(&container).expect("static config should parse");
+        assert_eq!(sc.mode, "static");
+        assert_eq!(sc.domain.as_deref(), Some("https://docs.example.com"));
+        assert_eq!(sc.routes[0].dir, "build/client");
+    }
+
+    #[test]
+    fn test_extract_static_config_hybrid_array_and_map() {
+        let hybrid_arr = webergency_stack_core::json!({
+            "runtime": "node",
+            "ports": { "3000": "https://app.example.com" },
+            "static": [
+                { "path": "/_nuxt/", "dir": "./.output/public/_nuxt", "immutable": true },
+                { "path": "/", "dir": ".output/public" }
+            ]
+        });
+        let sc = extract_static_config(&hybrid_arr).expect("hybrid config should parse");
+        assert_eq!(sc.mode, "hybrid");
+        assert_eq!(sc.routes.len(), 2);
+        assert_eq!(sc.routes[0].path, "/_nuxt");
+        assert_eq!(sc.routes[0].dir, ".output/public/_nuxt");
+        assert!(sc.routes[0].immutable);
+        assert_eq!(sc.routes[1].path, "/");
+
+        let hybrid_map = webergency_stack_core::json!({
+            "runtime": "bun",
+            "ports": { "3000": "app.example.com" },
+            "static": {
+                "/_nuxt": ".output/public/_nuxt",
+                "/": ".output/public"
+            }
+        });
+        let sc2 = extract_static_config(&hybrid_map).expect("hybrid map config should parse");
+        assert_eq!(sc2.mode, "hybrid");
+        assert_eq!(sc2.routes.len(), 2);
+    }
+
+    #[test]
+    fn test_validate_static_paths_reject_traversal_and_metachars() {
+        assert!(validate_static_url_path("/_nuxt").is_ok());
+        assert_eq!(validate_static_url_path("/assets/").unwrap(), "/assets");
+        assert!(validate_static_url_path("assets").is_err());
+        assert!(validate_static_url_path("/a/../b").is_err());
+        assert!(validate_static_url_path("/bad;path").is_err());
+
+        assert_eq!(validate_static_dir("./.output/public/").unwrap(), ".output/public");
+        assert!(validate_static_dir("/etc/passwd").is_err());
+        assert!(validate_static_dir("../dist").is_err());
+        assert!(validate_static_dir("dist;rm").is_err());
+    }
+
+    #[test]
+    fn test_extract_pod_manifest_isolation() {
+        let val = webergency_stack_core::json!({
+            "image": "node:22-alpine",
+            "isolation": "KRUN",
+            "ports": { "3000": "app.example.com" }
+        });
+        let fields = fields_from_container(&val);
+        assert_eq!(fields.isolation.as_deref(), Some("krun"));
     }
 }

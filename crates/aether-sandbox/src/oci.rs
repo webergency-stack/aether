@@ -17,13 +17,19 @@ pub fn get_podman_args(
     extra_env: Option<&[(&str, String)]>,
     container_name_override: Option<&str>,
     workdir: Option<&str>,
+    isolation: system::TaskIsolation,
 ) -> Vec<String> {
     let container_name = container_name_override
         .map(|s| s.to_string())
         .unwrap_or_else(|| format!("aether-{}", instance_id));
 
-    let mut args = vec![
-        "run".to_string(),
+    let (gw_ip, _) = system::get_sandbox_ips(sandbox_id);
+
+    let mut args = vec!["run".to_string()];
+    if let Some(rt) = isolation.oci_runtime_flag() {
+        args.push(format!("--runtime={}", rt));
+    }
+    args.extend([
         "--rm".to_string(),
         "--init".to_string(),
         "--pids-limit=1024".to_string(),
@@ -39,8 +45,8 @@ pub fn get_podman_args(
         "--name".to_string(),
         container_name,
         format!("--network=ns:/var/run/netns/aether_ns_{}", instance_id),
-        format!("--dns=10.200.{}.1", sandbox_id),
-    ];
+        format!("--dns={}", gw_ip),
+    ]);
 
     if let Some(env_p) = env_file {
         args.push(format!("--env-file={}", env_p.to_string_lossy()));

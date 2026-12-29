@@ -5,6 +5,7 @@ members = [
     "crates/aether-daemon",
     "crates/aether-cli",
     "crates/aether-bundler",
+    "crates/aether-ingress",
 ]
 resolver = "2"
 

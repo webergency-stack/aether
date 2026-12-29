@@ -28,6 +28,7 @@ pub struct CustomInstanceSpec {
     pub allowed_domains: Vec<String>,
     pub allowed_ips: Vec<String>,
     pub limits: Option<PodLimits>,
+    pub isolation: Option<String>,
     pub start: bool,
 }
 
@@ -77,6 +78,11 @@ pub fn create_custom_instance(spec: CustomInstanceSpec) -> Result<String, String
     fs::create_dir_all(instance_dir.join("storage"))
         .map_err(|e| format!("Failed to create instance directory: {}", e))?;
 
+    let normalized_isolation = match spec.isolation.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(crate::system::tasks::parse_task_isolation(raw)?.as_str().to_string()),
+        None => None,
+    };
+
     let now = get_current_iso_time();
     let sandbox_cfg = SandboxRegistryConfig {
         id: sandbox_id,
@@ -93,6 +99,8 @@ pub fn create_custom_instance(spec: CustomInstanceSpec) -> Result<String, String
         ingress: None,
         replicas: None,
         replica_sandboxes: None,
+        static_config: None,
+        isolation: normalized_isolation,
     };
 
     let entry = InstanceEntry {
@@ -371,7 +379,7 @@ pub fn remove_instance(instance_id: &str) -> Result<(), String> {
         format!("aether-{}", instance_id),
         format!("aether-{}_next", instance_id),
     ];
-    for w in 0..8 {
+    for w in 0..32 {
         remove_containers.push(format!("aether-{}-{}", instance_id, w));
         remove_containers.push(format!("aether-{}_next-{}", instance_id, w));
         remove_containers.push(format!("aether-{}_{}", instance_id, w));
@@ -562,18 +570,27 @@ pub fn update_instance_reconciled_with_progress(
     );
 
     let registry = load_instance_registry();
-    let (package, old_version, _command, instance_name) = match registry.get(instance_id) {
-        Some(e) => (
-            e.package.clone(),
-            e.version.clone(),
-            e.sandbox
-                .as_ref()
-                .map(|s| s.command.clone())
-                .unwrap_or_else(|| vec!["bash".to_string()]),
-            e.name.clone(),
-        ),
-        None => return Err(format!("Instance {} not found in registry", instance_id)),
-    };
+    let (package, old_version, _command, instance_name, is_pure_static, has_static_assets) =
+        match registry.get(instance_id) {
+            Some(e) => (
+                e.package.clone(),
+                e.version.clone(),
+                e.sandbox
+                    .as_ref()
+                    .map(|s| s.command.clone())
+                    .unwrap_or_else(|| vec!["bash".to_string()]),
+                e.name.clone(),
+                e.sandbox
+                    .as_ref()
+                    .map(|s| s.is_pure_static())
+                    .unwrap_or(false),
+                e.sandbox
+                    .as_ref()
+                    .map(|s| s.has_static_assets())
+                    .unwrap_or(false),
+            ),
+            None => return Err(format!("Instance {} not found in registry", instance_id)),
+        };
 
     let instances_path = get_instances_path();
     let instance_dir = instances_path.join(instance_id);
@@ -756,8 +773,72 @@ pub fn update_instance_reconciled_with_progress(
         }
     }
 
-    // 9. Blue-Green Rollout
-    if was_running {
+    // 9. Rollout (pure static symlink flip OR container blue-green rollout)
+    if is_pure_static {
+        let activate_res =
+            crate::system::static_assets::activate_static_release(instance_id, new_version);
+        let nginx_ok = if activate_res.is_ok() {
+            let reg_now = load_instance_registry();
+            if let Some(sb) = reg_now.get(instance_id).and_then(|e| e.sandbox.as_ref()) {
+                if let Some(conf) =
+                    crate::system::nginx::generate_nginx_config_for_sandbox(instance_id, sb, &[])
+                {
+                    crate::system::nginx::setup_nginx_proxy(instance_id, &conf)
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if activate_res.is_ok() && nginx_ok {
+            let mut reg_ok = load_instance_registry();
+            if let Some(e) = reg_ok.get_mut(instance_id) {
+                let now_iso = get_current_iso_time();
+                e.enabled = true;
+                e.events.started = Some(now_iso.clone());
+                e.events.stopped = None;
+                e.events.updated = now_iso;
+                e.health_status = Some("HEALTHY".to_string());
+                save_instance_registry(&reg_ok);
+            }
+            let _ = crate::system::static_assets::prune_static_releases(instance_id, 3);
+            report(
+                "Completed",
+                &format!(
+                    "Static site updated atomically to version {} (Zero Downtime).",
+                    new_version
+                ),
+                Some(100),
+            );
+        } else {
+            let reason = activate_res
+                .err()
+                .unwrap_or_else(|| "Nginx reload failed".to_string());
+            let _ = crate::system::static_assets::rollback_static_release(instance_id, &old_version);
+            crate::system::static_assets::cleanup_staged_static_release(instance_id, new_version);
+
+            let mut reg_revert = load_instance_registry();
+            if let Some(e) = reg_revert.get_mut(instance_id) {
+                e.version = old_version.clone();
+                e.events.updated = get_current_iso_time();
+                save_instance_registry(&reg_revert);
+            }
+            if history_dir.join("config.json").exists() {
+                let _ = fs::copy(history_dir.join("config.json"), &old_config_path);
+            }
+            if history_dir.join(".env.enc").exists() {
+                let _ = fs::copy(history_dir.join(".env.enc"), &old_env_path);
+            }
+            return Err(format!(
+                "Static update aborted: {}. Previous version {} remains active.",
+                reason, old_version
+            ));
+        }
+    } else if was_running {
         match rollout_pod_blue_green(instance_id, &image_name, progress) {
             Ok(()) => {
                 report(
@@ -775,6 +856,13 @@ pub fn update_instance_reconciled_with_progress(
                     "[Blue-Green] Rollout aborted: Candidate failed health checks. Safely rolling back...",
                     None,
                 );
+
+                if has_static_assets {
+                    crate::system::static_assets::cleanup_staged_static_release(
+                        instance_id,
+                        new_version,
+                    );
+                }
 
                 // Revert registry version back to old_version
                 let mut reg_revert = load_instance_registry();
@@ -799,6 +887,10 @@ pub fn update_instance_reconciled_with_progress(
             }
         }
     } else {
+        if has_static_assets {
+            let _ = crate::system::static_assets::activate_static_release(instance_id, new_version);
+            let _ = crate::system::static_assets::prune_static_releases(instance_id, 3);
+        }
         let registry_final = load_instance_registry();
         let (command, image) = match registry_final.get(instance_id) {
             Some(e) => (

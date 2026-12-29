@@ -229,6 +229,8 @@ mod tests {
                 ingress: None,
                 replicas: None,
                 replica_sandboxes: None,
+                static_config: None,
+                isolation: None,
             }),
             restart_count: Some(0),
             last_restart_secs: None,

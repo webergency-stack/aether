@@ -1,0 +1,29 @@
+[Unit]
+Description=Aether Built-in Reverse Proxy, TLS Terminator, and ACME Ingress
+Documentation=https://github.com/webergency-stack/aether
+# Intentionally separate from aether-daemon.service (no PartOf/BindsTo) so daemon
+# restarts never drop live TLS, HTTP, or WebSocket connections.
+After=network.target network-online.target aether-daemon.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/lib/aether/aether-ingress
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+LimitNOFILE=65536
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+# Prefix '-' ignores missing paths on first start before certs/logs are created.
+ReadWritePaths=-/var/lib/aether -/var/log/aether
+EnvironmentFile=-/etc/aether/aether.env
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=aether-ingress
+
+[Install]
+WantedBy=multi-user.target

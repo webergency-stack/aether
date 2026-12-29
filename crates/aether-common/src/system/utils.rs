@@ -334,7 +334,7 @@ pub fn find_cert_dir_for_domain(domain: &str) -> Option<String> {
     None
 }
 
-fn resolve_variables(s: &str, variables: &std::collections::HashMap<String, String>) -> String {
+pub fn resolve_variables(s: &str, variables: &std::collections::HashMap<String, String>) -> String {
     let mut resolved = s.to_string();
     for (k, v) in variables {
         let pattern_braced = format!("${{{}}}", k);
@@ -372,6 +372,18 @@ pub fn get_instance_https_domains(name: &str) -> Vec<String> {
                 let resolved_v = resolve_variables(v, &variables);
                 if resolved_v.starts_with("https://") {
                     let clean = resolved_v
+                        .trim_start_matches("https://")
+                        .trim_end_matches('/')
+                        .to_string();
+                    if !clean.contains('$') && !domains.contains(&clean) && !clean.is_empty() {
+                        domains.push(clean);
+                    }
+                }
+            }
+            if let Some(d) = sb.static_config.as_ref().and_then(|s| s.domain.as_deref()) {
+                let resolved_d = resolve_variables(d, &variables);
+                if resolved_d.starts_with("https://") {
+                    let clean = resolved_d
                         .trim_start_matches("https://")
                         .trim_end_matches('/')
                         .to_string();

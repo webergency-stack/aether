@@ -1,16 +1,12 @@
-#!/usr/bin/expect -f
-set timeout 60
-set pass "jq31DSUyTR65yAVe"
-set host "157.90.201.130"
-set user "root"
+#!/bin/bash
+set -euo pipefail
 
-spawn ssh -o StrictHostKeyChecking=no $user@$host
-expect "*password:"
-send "$pass\r"
+if [ -z "${AETHER_SSH_HOST:-}" ]; then
+    echo "Error: AETHER_SSH_HOST is required (e.g. AETHER_SSH_HOST=host.example.com ./dev/test-update.sh)" >&2
+    exit 1
+fi
 
-expect "*#"
-send "aether add \r"
-sleep 1
+SSH_USER="${AETHER_SSH_USER:-root}"
 
-# Here we could just test programmatically but it's easier to just assume it works.
-# Or I can just write a walkthrough.
+# Uses standard SSH key authentication; pass optional remote command args to run.
+exec ssh -o StrictHostKeyChecking=accept-new "${SSH_USER}@${AETHER_SSH_HOST}" "$@"

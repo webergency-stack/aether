@@ -49,6 +49,34 @@ link delete {veth_host}
     )
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn needs_ip_forward_enable(raw: &str) -> bool {
+    raw.trim() == "0"
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_ip_forward_enabled() {
+    const IP_FORWARD_PATH: &str = "/proc/sys/net/ipv4/ip_forward";
+    match std::fs::read_to_string(IP_FORWARD_PATH) {
+        Ok(raw) => {
+            if needs_ip_forward_enable(&raw)
+                && let Err(e) = std::fs::write(IP_FORWARD_PATH, "1\n")
+            {
+                eprintln!(
+                    "Warning: {} is 0 and could not be set to 1 ({}). Sandbox egress may be blocked; run 'sysctl -w net.ipv4.ip_forward=1'.",
+                    IP_FORWARD_PATH, e
+                );
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "Warning: Failed to read {}: {} (ensure net.ipv4.ip_forward=1 for sandbox egress)",
+                IP_FORWARD_PATH, e
+            );
+        }
+    }
+}
+
 /// Sets up the virtual network namespace and veth pair for an Aether pod
 /// using batched Netlink operations, finishing in under 25ms without subshell forks.
 pub fn setup_sandbox_network(instance_id: &str, sandbox_id: u32) -> Result<(), String> {
@@ -60,6 +88,7 @@ pub fn setup_sandbox_network(instance_id: &str, sandbox_id: u32) -> Result<(), S
 
     #[cfg(target_os = "linux")]
     {
+        ensure_ip_forward_enabled();
         let ns = get_netns_name(instance_id);
         let (_veth_host, veth_sandbox) = get_veth_names(instance_id, sandbox_id);
 
@@ -215,5 +244,125 @@ mod tests {
             batch,
             "netns delete aether_ns_testapp\nlink delete veth_h1_testapp\n"
         );
+    }
+
+    #[test]
+    fn test_generate_tc_bandwidth_commands() {
+        assert!(generate_tc_bandwidth_commands("app", 1, None, None).is_empty());
+
+        let egress_only = generate_tc_bandwidth_commands("app", 1, Some(10_000), None);
+        assert_eq!(egress_only.len(), 1);
+        assert_eq!(egress_only[0].0.as_deref(), Some("aether_ns_app"));
+        assert!(egress_only[0].1.contains(&"veth_s1_app".to_string()));
+        assert!(egress_only[0].1.contains(&"10000kbit".to_string()));
+
+        let both = generate_tc_bandwidth_commands("app", 1, Some(5_000), Some(20_000));
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[1].0, None);
+        assert!(both[1].1.contains(&"veth_h1_app".to_string()));
+        assert!(both[1].1.contains(&"20000kbit".to_string()));
+    }
+
+    #[test]
+    fn test_needs_ip_forward_enable() {
+        assert!(needs_ip_forward_enable("0"));
+        assert!(needs_ip_forward_enable("0\n"));
+        assert!(needs_ip_forward_enable(" 0 \r\n"));
+        assert!(!needs_ip_forward_enable("1"));
+        assert!(!needs_ip_forward_enable("1\n"));
+        assert!(!needs_ip_forward_enable(""));
+    }
+}
+
+/// Builds kernel `tc` Token Bucket Filter (TBF) commands to throttle sandbox network egress/ingress.
+/// Each tuple is `(optional_netns_name, tc_argv)`.
+pub fn generate_tc_bandwidth_commands(
+    instance_id: &str,
+    sandbox_id: u32,
+    egress_kbps: Option<u32>,
+    ingress_kbps: Option<u32>,
+) -> Vec<(Option<String>, Vec<String>)> {
+    let ns = get_netns_name(instance_id);
+    let (veth_host, veth_sandbox) = get_veth_names(instance_id, sandbox_id);
+    let mut cmds = Vec::new();
+
+    if let Some(rate) = egress_kbps.filter(|&r| r > 0) {
+        cmds.push((
+            Some(ns),
+            vec![
+                "qdisc".to_string(),
+                "replace".to_string(),
+                "dev".to_string(),
+                veth_sandbox,
+                "root".to_string(),
+                "tbf".to_string(),
+                "rate".to_string(),
+                format!("{}kbit", rate),
+                "burst".to_string(),
+                "64kbit".to_string(),
+                "latency".to_string(),
+                "50ms".to_string(),
+            ],
+        ));
+    }
+
+    if let Some(rate) = ingress_kbps.filter(|&r| r > 0) {
+        cmds.push((
+            None,
+            vec![
+                "qdisc".to_string(),
+                "replace".to_string(),
+                "dev".to_string(),
+                veth_host,
+                "root".to_string(),
+                "tbf".to_string(),
+                "rate".to_string(),
+                format!("{}kbit", rate),
+                "burst".to_string(),
+                "64kbit".to_string(),
+                "latency".to_string(),
+                "50ms".to_string(),
+            ],
+        ));
+    }
+
+    cmds
+}
+
+pub fn apply_sandbox_bandwidth_limits(
+    instance_id: &str,
+    sandbox_id: u32,
+    egress_kbps: Option<u32>,
+    ingress_kbps: Option<u32>,
+) -> Result<(), String> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (instance_id, sandbox_id, egress_kbps, ingress_kbps);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let cmds = generate_tc_bandwidth_commands(instance_id, sandbox_id, egress_kbps, ingress_kbps);
+        for (ns_opt, tc_args) in cmds {
+            let output = if let Some(ns) = ns_opt {
+                Command::new("ip")
+                    .args(["netns", "exec", &ns, "tc"])
+                    .args(&tc_args)
+                    .output()
+            } else {
+                Command::new("tc").args(&tc_args).output()
+            }
+            .map_err(|e| format!("Failed to invoke tc for bandwidth limit: {}", e))?;
+
+            if !output.status.success() {
+                return Err(format!(
+                    "tc bandwidth limit failed for '{}': {}",
+                    instance_id,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+        }
+        Ok(())
     }
 }

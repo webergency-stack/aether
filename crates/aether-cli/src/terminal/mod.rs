@@ -40,6 +40,8 @@ pub enum ClickAction {
     ConfirmChoice(bool),
     TriggerKey(char),
     SelectCertificateRow(usize),
+    SelectPlatformTab(views::platform::PlatformTab),
+    SelectPlatformRow(usize),
     CloseHelp,
 }
 
@@ -54,6 +56,7 @@ pub enum ViewMode {
     OS,
     Settings,
     Certificates,
+    Platform,
     LogInspect,
 }
 
@@ -207,6 +210,8 @@ pub enum TaskResult {
     RuntimeSwitched {
         runtime: String,
     },
+    PlatformDataLoaded(views::platform::PlatformDataPayload),
+    PlatformLoadError(String),
 }
 
 pub struct TerminalManager {
@@ -276,6 +281,8 @@ pub struct TerminalManager {
     pub(crate) client: DaemonClient,
     pub(crate) task_tx: std::sync::mpsc::Sender<TaskResult>,
     pub(crate) task_rx: std::sync::mpsc::Receiver<TaskResult>,
+    pub(crate) event_thread_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) event_thread_handle: Option<std::thread::JoinHandle<()>>,
     pub(crate) editor_state: Option<crate::editor::TextEditor>,
     pub(crate) capabilities_state: Option<crate::capabilities::CapabilitiesEditor>,
     pub(crate) certificates: Vec<types::CertificateInfo>,
@@ -290,6 +297,7 @@ pub struct TerminalManager {
     pub(crate) process_tree_collapsed: std::collections::HashSet<u32>,
     pub(crate) right_pane_scroll: usize,
     pub(crate) state_fetch_in_flight: bool,
+    pub(crate) platform: views::platform::PlatformState,
 }
 
 impl TerminalManager {
@@ -299,6 +307,8 @@ impl TerminalManager {
             client: DaemonClient::new(),
             task_tx,
             task_rx,
+            event_thread_stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            event_thread_handle: None,
             editor_state: None,
             capabilities_state: None,
             processes: Vec::new(),
@@ -374,6 +384,7 @@ impl TerminalManager {
             process_tree_collapsed: std::collections::HashSet::new(),
             right_pane_scroll: 0,
             state_fetch_in_flight: false,
+            platform: views::platform::PlatformState::default(),
         }
     }
 
@@ -399,10 +410,29 @@ impl TerminalManager {
     }
 
     pub fn take_task_rx(&mut self) -> std::sync::mpsc::Receiver<TaskResult> {
-        self.client.subscribe_events(self.task_tx.clone());
+        self.event_thread_stop
+            .store(false, std::sync::atomic::Ordering::Release);
+        let handle = self
+            .client
+            .subscribe_events_with_stop(self.task_tx.clone(), self.event_thread_stop.clone());
+        self.event_thread_handle = Some(handle);
         let _ = self.update_data();
         let (_dummy_tx, dummy_rx) = std::sync::mpsc::channel();
         std::mem::replace(&mut self.task_rx, dummy_rx)
+    }
+
+    pub fn shutdown_event_thread(&mut self) {
+        self.event_thread_stop
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(handle) = self.event_thread_handle.take() {
+            let deadline = Instant::now() + std::time::Duration::from_millis(150);
+            while !handle.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
+        }
     }
 
     pub fn handle_task_result(&mut self, res: TaskResult) {
@@ -689,6 +719,14 @@ impl TerminalManager {
                 self.show_status("CONFIGURED TO USE DOCKER", 3000);
                 self.request_state_snapshot_async();
             }
+            TaskResult::PlatformDataLoaded(payload) => {
+                self.platform.apply_payload(payload);
+            }
+            TaskResult::PlatformLoadError(err) => {
+                self.platform.loading = false;
+                self.platform.last_error = Some(err.clone());
+                self.show_status(&format!("ERROR: {}", err), 5000);
+            }
         }
     }
 
@@ -756,6 +794,7 @@ impl TerminalManager {
             ViewMode::OS => "os",
             ViewMode::Settings => "settings",
             ViewMode::Certificates => "certificates",
+            ViewMode::Platform => "instances",
             ViewMode::LogInspect => "instances",
         };
 
@@ -1050,6 +1089,12 @@ impl TerminalManager {
                 "Switch to SSL Certificates View",
                 Some("Tab"),
                 ClickAction::SelectView(ViewMode::Certificates),
+            ),
+            PaletteItem::new(
+                "Navigation",
+                "Switch to Platform View (Runtimes, Tasks, Jobs, Schedules, Usage)",
+                Some("7"),
+                ClickAction::SelectView(ViewMode::Platform),
             ),
             PaletteItem::new(
                 "Instances",
@@ -1896,5 +1941,11 @@ mod tests {
             Some(r"ERROR.*(timeout|exhausted)"),
         );
         assert_eq!(cli_filtered.len(), 2);
+    }
+}
+
+impl Drop for TerminalManager {
+    fn drop(&mut self) {
+        self.shutdown_event_thread();
     }
 }

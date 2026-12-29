@@ -1,31 +1,44 @@
 # Aether Configuration Specification
-# 
-# This file lists all possible configuration settings for the Aether system.
-# Copy this file to /etc/aether/aether.yml to apply your customizations.
+#
+# This file lists configuration settings supported by AetherConfig
+# (crates/aether-common/src/system/config.rs).
+# Copy this file to /etc/aether/aether.yml (mode 0600) to apply customizations.
+# You can override the config path with the AETHER_CONFIG environment variable.
+# Schema convention: YAML configuration uses pure snake_case keys (JSON HTTP APIs use camelCase).
 
 # ==============================================================================
 # 1. Daemon Configuration
 # ==============================================================================
 
-# The container runtime tool that aether uses to run sandboxed pods.
+# Container runtime used by Aether to run sandboxed pods and tasks.
 # Supported values:
-#   - podman (Recommended - daemonless, rootless container tool)
-#   - docker (Standard docker client daemon engine)
+#   - podman (Recommended - daemonless container engine)
+#   - docker (Standard Docker engine CLI)
 # Default: podman
 runtime: podman
 
-# The address and port that the Aether Daemon API server binds to.
+# Address and port that the Aether Daemon HTTP API binds to.
+# TLS terminates at Nginx (Certbot) only; keep the daemon bound to plain HTTP
+# on loopback (http://127.0.0.1:8585) behind the Nginx reverse proxy by default.
 # Default: 127.0.0.1:8585
 api_bind: 127.0.0.1:8585
 
-# The directory where the daemon compiles and executes sandboxed pod configuration instances,
-# containing pod.json descriptors, credentials, and console logs.
+# Directory where the daemon stores sandboxed pod instances (descriptors, logs, state).
 # Default: /var/lib/aether/instances
 instances_path: /var/lib/aether/instances
 
-# The WireGuard interface on the host to route VPN traffic through.
+# WireGuard interface on the host used for VPN-routed sandbox traffic.
 # Default: wg0
-# vpn_interface: wg0
+vpn_interface: wg0
+
+# Optional API bearer token.
+# Prefer setting AETHER_API_TOKEN in /etc/aether/aether.env or storing the token in
+# /etc/aether/auth.token (mode 0600) instead of hardcoding it in YAML.
+# api_token: ""
+
+# Primary host domain used by the daemon and Nginx/Certbot reverse proxy integration.
+# TLS terminates at Nginx (Certbot) only; the daemon itself listens on http://127.0.0.1:8585.
+# domain: "staging.example.com"
 
 
 # ==============================================================================
@@ -44,22 +57,294 @@ memory_limit: 512m
 
 
 # ==============================================================================
-# 3. Scope-Specific Private NPM Registries (npm)
+# 3. Private NPM Registries (npm)
 # ==============================================================================
 
-# Configure private registries (URLs, auth tokens) and map organization scopes to them.
-# The daemon uses these credentials when performing sandbox actions or dependency lookups.
+# Configure named private registries and map organization scopes to them.
+# The daemon uses these credentials when installing or bundling packages.
 #
 # npm:
 #   registries:
 #     github:
 #       url: "https://npm.pkg.github.com"
-#       token: "ghp_1234567890abcdef"
+#       token: "ghp_replace_me"
 #     npmjs:
 #       url: "https://registry.npmjs.org"
-#       token: "npm_token_abcdef123456"
-#
+#       token: "npm_replace_me"
 #   organizations:
 #     default: "npmjs"
 #     "@my-org": "github"
 #     "@ramp-global": "github"
+#   # Optional flat/scoped shorthand fields also supported by AetherConfig:
+#   # registry: "https://registry.npmjs.org"
+#   # token: "npm_replace_me"
+#   # scoped_registries:
+#   #   "@ramp-global": "https://npm.pkg.github.com"
+#   # scoped_tokens:
+#   #   "@ramp-global": "ghp_replace_me"
+
+
+# ==============================================================================
+# 4. External Backup & Artifact Storage Targets (storage)
+# ==============================================================================
+
+# Supported target types: "s3" (S3-compatible object storage) and "http" (HTTPS PUT/POST).
+# Note: "sftp" is retired and rejected with an error at validation time.
+#
+# storage:
+#   backups-s3:
+#     type: s3
+#     endpoint: "https://s3.eu-central-1.amazonaws.com"
+#     bucket: "aether-backups"
+#     region: "eu-central-1"
+#     access_key_id: "AKIA_REPLACE_ME"
+#     secret_access_key: "SECRET_REPLACE_ME"
+#     path_style: false
+#   backups-http:
+#     type: http
+#     url: "https://uploads.example.com/aether"
+#     method: "PUT"
+#     token: "bearer_replace_me"
+#     headers:
+#       X-Environment: "staging"
+
+
+# ==============================================================================
+# 5. Ephemeral Task Isolation & Templates
+# ==============================================================================
+
+# Default isolation runtime for ephemeral task sandboxes.
+# Supported values: oci | gvisor | krun
+# Note: gvisor uses 'runsc' and krun uses 'crun-krun' or 'krun' (requires /dev/kvm).
+# Missing runtimes can be auto-installed on first use when
+# task_policy.auto_install_isolation is true, or manually via:
+#   aether runtime install <gvisor|krun>
+# task_isolation: oci
+
+# Custom or override task templates (merged with built-ins: minimal, python, node, browser).
+#
+# task_templates:
+#   node-staging:
+#     description: "Node.js 22 staging task runner"
+#     image: "node:22-alpine"
+#     capabilities:
+#       - "code_execution"
+#       - "file_search"
+#       - "shell"
+#     workdir: "/workspace"
+#     env:
+#       NODE_ENV: "staging"
+#     allowed_domains:
+#       - "registry.npmjs.org"
+#     allowed_ips: []
+#     cpu: 1.0
+#     memory: "512m"
+#     pids_limit: 256
+#     read_only_rootfs: true
+#     isolation: "oci"
+#     ttl_seconds: 900
+#     idle_timeout_seconds: 300
+#     priority: 50
+
+
+# ==============================================================================
+# 6. Multi-Tenant Task Policy & Quotas (task_policy)
+# ==============================================================================
+
+# Values shown below match TaskPolicy::default() in
+# crates/aether-common/src/system/policy.rs.
+#
+# task_policy:
+#   auto_install_isolation: true
+#   job_worker_concurrency: 4
+#   allow_host_mounts_for_tenants: false
+#   allowed_mount_prefixes: []
+#   require_template_only: false
+#   allowed_image_prefixes: []
+#   min_isolation: null
+#   default_user: null
+#   enforce_read_only_rootfs: false
+#   block_private_egress: true
+#   max_cpu: 8.0
+#   max_memory_mb: 8192
+#   max_pids: 1024
+#   max_timeout_seconds: 3600
+#   max_ttl_seconds: 86400
+#   max_idle_timeout_seconds: 7200
+#   max_workspace_bytes: 1073741824
+#   max_global_concurrent_tasks: 32
+#   max_tenant_concurrent_tasks: 8
+#   max_tenant_sessions: 8
+#   max_tenant_cpu: 16.0
+#   max_tenant_memory_mb: 16384
+#   tenant_runs_per_minute: 120
+#   redact_sensitive_env_in_output: true
+#   container_storage_mb: null
+#   tmpfs_size_mb: 128
+#   shm_size_mb: 64
+#   ulimit_nofile: 1024
+#   ulimit_fsize_mb: null
+#   io_weight: null
+#   device_read_bps: null
+#   device_write_bps: null
+#   userns_mode: null
+#   seccomp_profile: null
+#   apparmor_profile: null
+#   egress_bandwidth_kbps: null
+#   ingress_bandwidth_kbps: null
+#   tenant_overrides: {}
+
+
+# ==============================================================================
+# 7. Built-in Reverse Proxy, TLS Terminator & ACME Ingress (ingress)
+# ==============================================================================
+
+# Optional standalone ingress binary (aether-ingress.service) using pure
+# snake_case YAML keys. Disabled by default so existing Nginx/Certbot setups
+# keep ports 80/443 until you explicitly opt in:
+#   systemctl disable --now nginx && systemctl enable --now aether-ingress.service
+#
+# ingress:
+#   enabled: false
+#   http_bind: "0.0.0.0:80"
+#   https_bind: "0.0.0.0:443"
+#   # Certificate mode: auto | acme | custom | self_ca
+#   cert_mode: "auto"
+#   # ACMEv2 configuration (used when cert_mode is "acme" or "auto" with email)
+#   acme_email: "admin@example.com"
+#   acme_directory_url: "https://acme-v02.api.letsencrypt.org/directory"
+#   # Challenge type: "http-01" | "dns-01"
+#   acme_challenge: "http-01"
+#   # DNS-01 provider (required for wildcard certs): "cloudflare" | "hetzner" | "webhook"
+#   acme_dns_provider: "cloudflare"
+#   acme_dns_api_token: "replace_me"
+#   # Optional webhook URL when acme_dns_provider is "webhook"
+#   # acme_dns_webhook_url: "https://dns-hook.example.com/challenge"
+#   cert_storage_dir: "/var/lib/aether/certs"
+#   # Custom TLS certificates (used when cert_mode is "custom" or per-route override)
+#   custom_certs:
+#     - domain: "app.example.com"
+#       cert_path: "/etc/aether/certs/app.fullchain.pem"
+#       key_path: "/etc/aether/certs/app.privkey.pem"
+#   # Internal Root CA common name (used when cert_mode is "self_ca" or "auto" fallback)
+#   own_ca_common_name: "Aether Internal Root CA"
+#   redirect_http_to_https: true
+#   hsts_max_age: 31536000
+#   # Optional base domain for ephemeral preview subdomains (*.preview.example.com)
+#   preview_domain: "preview.example.com"
+#   # Hardened HTTP security headers, auto-CSP, CSRF, cache-control tiers, and TLS ticket policy
+#   security:
+#     hsts_max_age: 31536000
+#     hsts_include_subdomains: true
+#     hsts_preload: true
+#     x_content_type_options: "nosniff"
+#     referrer_policy: "strict-origin-when-cross-origin"
+#     permissions_policy: "geolocation=(), microphone=(), camera=(), payment=()"
+#     # Optional opt-in framing/COOP/CORP headers:
+#     # x_frame_options: "SAMEORIGIN"
+#     # cross_origin_opener_policy: "same-origin"
+#     # cross_origin_resource_policy: "same-site"
+#     strip_server_headers: true
+#     # Legacy TLS 1.2 RFC 5077 stateless session tickets remain disabled for forward secrecy.
+#     tls_session_tickets: false
+#     # Forward-secret session resumption: TLS 1.3 rotating-STEK psk_dhe_ke (no 0-RTT)
+#     # and TLS 1.2 stateful EMS Session-ID cache (no legacy RFC 5077 tickets).
+#     tls_session_resumption: true
+#     # Session cache / STEK lifetime in seconds (valid range: 60..=7200; default 10 min).
+#     tls_session_cache_ttl_secs: 600
+#     # Maximum entries in the TLS 1.2 stateful Session-ID cache (valid range: 1..=65536).
+#     tls_session_cache_capacity: 4096
+#     # Allow TLS 1.2 alongside TLS 1.3 (set false for TLS 1.3 only).
+#     # Restricted strictly to the 6 ECDHE+AEAD suites:
+#     #   TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+#     #   TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+#     #   TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+#     #   TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+#     #   TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+#     #   TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+#     tls_allow_v12: true
+#     # Honor client cipher order by default (ssl_prefer_server_ciphers off).
+#     tls_prefer_server_ciphers: false
+#     # Dynamic HTTP response compression (industry-standard 1 KiB–10 MiB range).
+#     compression_enabled: true
+#     compression_min_bytes: 1024
+#     compression_max_bytes: 10485760
+#     # In-memory hot-file static cache (promoted after 2 hits; up to 256 KiB/file, 32 MiB total).
+#     static_cache_enabled: true
+#     static_cache_max_bytes: 33554432
+#     static_cache_max_file_bytes: 262144
+#     static_cache_min_hits: 2
+#     # Explicit raw CSP override (wins verbatim when set):
+#     # csp: "default-src 'self'; object-src 'none'; base-uri 'self'"
+#     auto_csp: true
+#     # Optional per-directive CSP overrides (example matching Ramp Global):
+#     # csp_directives:
+#     #   connect_src:
+#     #     - "*.ramp.global"
+#     #     - "*.sentry.io"
+#     #     - "*.amazonaws.com"
+#     #     - "*.mapbox.com"
+#     #   font_src:
+#     #     - "'self'"
+#     #     - "data:"
+#     #     - "https://fonts.gstatic.com"
+#     #   img_src:
+#     #     - "'self'"
+#     #     - "data:"
+#     #     - "blob:"
+#     #     - "https://*.amazonaws.com"
+#     #     - "https://*.mapbox.com"
+#     #   media_src:
+#     #     - "'self'"
+#     #     - "blob:"
+#     #     - "https://*.amazonaws.com"
+#     #   worker_src:
+#     #     - "'self'"
+#     #     - "blob:"
+#     #   frame_src:
+#     #     - "'self'"
+#     #     - "https://www.youtube-nocookie.com"
+#     #     - "https://view.officeapps.live.com"
+#     #     - "https://*.amazonaws.com"
+#     #   script_src:
+#     #     - "'self'"
+#     #     - "'unsafe-inline'"
+#     #     - "*.ramp.global"
+#     #   style_src:
+#     #     - "'self'"
+#     #     - "'unsafe-inline'"
+#     #     - "https://fonts.googleapis.com"
+#     #   object_src:
+#     #     - "'none'"
+#     #   base_uri:
+#     #     - "'self'"
+#     #   form_action:
+#     #     - "'self'"
+#     #     - "*.ramp.global"
+#     #   frame_ancestors:
+#     #     - "'self'"
+#     csrf_protection: false
+#     auto_csrf: true
+#     csrf_trusted_origins: []
+#     csrf_exempt_paths: []
+#     # extra_headers: {}
+#     cache_control_immutable: "public, max-age=31536000, immutable"
+#     cache_control_html: "no-cache, must-revalidate"
+#     cache_control_default: "public, max-age=3600"
+#   # Route table (exact hostnames or wildcard *.domain)
+#   routes:
+#     # Proxy Atlas on the same server (TLS terminated at aether-ingress)
+#     - host: "atlas.example.com"
+#       upstream: "http://127.0.0.1:7443"
+#       # For end-to-end TLS passthrough straight to Atlas instead of terminating here:
+#       # upstream: "tcp://127.0.0.1:7443"
+#       # tls_passthrough: true
+#       tls_insecure_skip_verify: false
+#       websocket: true
+#       preserve_host: true
+#       # Optional per-route overrides:
+#       # cert_mode: "acme"
+#       # static_root: "/var/www/atlas"
+#       # static_prefix: "/assets/"
+#       # max_body_bytes: 104857600
+#       # rate_limit_rps: 100

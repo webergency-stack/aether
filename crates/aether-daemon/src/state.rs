@@ -395,7 +395,15 @@ impl SignInRateLimiter {
                 !v.is_empty()
             });
             if guard.len() >= SIGN_IN_MAX_TRACKED_KEYS
-                && let Some(victim) = guard.keys().next().cloned()
+                && let Some(victim) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| {
+                        (
+                            v.iter().copied().max().unwrap_or(0),
+                            v.iter().copied().min().unwrap_or(0),
+                        )
+                    })
+                    .map(|(k, _)| k.clone())
             {
                 guard.remove(&victim);
             }
@@ -420,6 +428,7 @@ pub struct DaemonState {
     pub cached_snapshot: Arc<BTreeMap<String, ConfigValue>>,
     pub last_client_active: std::sync::atomic::AtomicU64,
     pub updating_instances: Arc<Mutex<HashSet<String>>>,
+    pub registry_lock: Arc<Mutex<()>>,
     pub client_wants_services: std::sync::atomic::AtomicBool,
     pub client_wants_processes: std::sync::atomic::AtomicBool,
     pub last_crash_restart: HashMap<String, Instant>,
@@ -430,6 +439,14 @@ pub struct DaemonState {
     pub sign_in_limiter: Arc<SignInRateLimiter>,
     pub argon2_semaphore: Arc<webergency_stack_core::rt::sync::Semaphore>,
     pub cancel_token: webergency_stack_core::rt::sync::CancellationToken,
+    pub task_sessions: Arc<Mutex<HashMap<String, Arc<system::TaskSessionHandle>>>>,
+    pub task_quota: Arc<system::TaskQuotaTracker>,
+    pub job_store: Arc<system::JobStore>,
+    pub schedule_store: Arc<system::ScheduleStore>,
+    pub metering: Arc<system::MeteringStore>,
+    pub task_previews: Arc<system::TaskPreviewStore>,
+    pub job_log_channels:
+        Arc<Mutex<HashMap<String, webergency_stack_core::rt::sync::broadcast::Sender<String>>>>,
 }
 
 pub fn read_state(state: &Arc<RwLock<DaemonState>>) -> std::sync::RwLockReadGuard<'_, DaemonState> {
@@ -469,13 +486,17 @@ pub fn any_instance_updating(state: &Arc<RwLock<DaemonState>>) -> bool {
     !guard.is_empty()
 }
 
-pub fn mark_instance_updating(state: &Arc<RwLock<DaemonState>>, instance_id: &str) {
+pub fn try_mark_instance_updating(state: &Arc<RwLock<DaemonState>>, instance_id: &str) -> bool {
     let updating_arc = {
         let s = read_state(state);
         s.updating_instances.clone()
     };
     let mut guard = updating_arc.lock().unwrap_or_else(|e| e.into_inner());
-    guard.insert(instance_id.to_string());
+    guard.insert(instance_id.to_string())
+}
+
+pub fn mark_instance_updating(state: &Arc<RwLock<DaemonState>>, instance_id: &str) {
+    let _ = try_mark_instance_updating(state, instance_id);
 }
 
 pub fn unmark_instance_updating(state: &Arc<RwLock<DaemonState>>, instance_id: &str) {

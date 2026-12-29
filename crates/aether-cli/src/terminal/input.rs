@@ -19,6 +19,30 @@ use webergency_stack_core::json;
 
 impl TerminalManager {
     pub(crate) fn resolve_confirm(&mut self, yes: bool) {
+        if let Some(pdialog) = self.platform.pending_confirm.take() {
+            if yes {
+                use crate::terminal::views::platform::PlatformConfirm;
+                match pdialog.kind {
+                    PlatformConfirm::InstallRuntime { isolation } => {
+                        self.execute_platform_install_runtime(&isolation);
+                    }
+                    PlatformConfirm::RunGc => {
+                        self.execute_platform_gc(false);
+                    }
+                    PlatformConfirm::StopTask { task_id } => {
+                        self.execute_platform_stop_task(&task_id);
+                    }
+                    PlatformConfirm::DeleteJob { job_id } => {
+                        self.execute_platform_delete_job(&job_id);
+                    }
+                    PlatformConfirm::DeleteSchedule { schedule_id } => {
+                        self.execute_platform_delete_schedule(&schedule_id);
+                    }
+                }
+            }
+            return;
+        }
+
         let Some(dialog) = self.active_confirm.take() else {
             return;
         };
@@ -149,7 +173,19 @@ impl TerminalManager {
                 self.scroll_offset = 0;
                 self.right_pane_scroll = 0;
                 self.selected_index = 0;
-                self.request_state_snapshot_async();
+                if mode == ViewMode::Platform {
+                    self.refresh_platform_active_tab();
+                } else {
+                    self.request_state_snapshot_async();
+                }
+            }
+            ClickAction::SelectPlatformTab(tab) => {
+                self.view_mode = ViewMode::Platform;
+                self.platform.active_tab = tab;
+                self.refresh_platform_active_tab();
+            }
+            ClickAction::SelectPlatformRow(idx) => {
+                self.platform.select_row(idx);
             }
             ClickAction::SelectInstanceTab(tab) => {
                 self.selected_instance_tab = tab;
@@ -906,6 +942,8 @@ impl TerminalManager {
             if (self.selected_certificate_index > 0) {
                 self.selected_certificate_index -= 1;
             }
+        } else if (self.view_mode == ViewMode::Platform) {
+            self.platform.navigate_up(1);
         } else {
             if (self.selected_index > 0) {
                 self.selected_index -= 1;
@@ -929,6 +967,8 @@ impl TerminalManager {
             if (self.selected_certificate_index + 1 < self.certificates.len()) {
                 self.selected_certificate_index += 1;
             }
+        } else if (self.view_mode == ViewMode::Platform) {
+            self.platform.navigate_down(1);
         } else {
             if (self.selected_index + 1 < self.filtered_processes.len()) {
                 self.selected_index += 1;
@@ -1018,6 +1058,20 @@ impl TerminalManager {
         }
 
         // 1. Unified Confirmation Modal
+        if let Some(ref mut pdialog) = self.platform.pending_confirm {
+            if key.code == KeyCode::Esc {
+                self.platform.pending_confirm = None;
+                return false;
+            }
+            let res = confirm::handle_confirm_key(key.code, &mut pdialog.yes_selected);
+            match res {
+                ConfirmResult::Yes => self.resolve_confirm(true),
+                ConfirmResult::Dismiss => self.resolve_confirm(false),
+                ConfirmResult::None => {}
+            }
+            return false;
+        }
+
         if let Some(ref mut dialog) = self.active_confirm {
             if key.code == KeyCode::Esc {
                 self.cancel_confirm();
@@ -1178,24 +1232,34 @@ impl TerminalManager {
                     ViewMode::Services => ViewMode::OS,
                     ViewMode::OS => ViewMode::Settings,
                     ViewMode::Settings => ViewMode::Certificates,
-                    ViewMode::Certificates => ViewMode::Instances,
+                    ViewMode::Certificates => ViewMode::Platform,
+                    ViewMode::Platform => ViewMode::Instances,
                     ViewMode::LogInspect => ViewMode::LogInspect,
                 };
                 self.right_pane_scroll = 0;
-                self.request_state_snapshot_async();
+                if self.view_mode == ViewMode::Platform {
+                    self.refresh_platform_active_tab();
+                } else {
+                    self.request_state_snapshot_async();
+                }
             }
             KeyCode::BackTab => {
                 self.view_mode = match (self.view_mode) {
-                    ViewMode::Instances => ViewMode::Certificates,
+                    ViewMode::Instances => ViewMode::Platform,
                     ViewMode::Processes => ViewMode::Instances,
                     ViewMode::Services => ViewMode::Processes,
                     ViewMode::OS => ViewMode::Services,
                     ViewMode::Settings => ViewMode::OS,
                     ViewMode::Certificates => ViewMode::Settings,
+                    ViewMode::Platform => ViewMode::Certificates,
                     ViewMode::LogInspect => ViewMode::LogInspect,
                 };
                 self.right_pane_scroll = 0;
-                self.request_state_snapshot_async();
+                if self.view_mode == ViewMode::Platform {
+                    self.refresh_platform_active_tab();
+                } else {
+                    self.request_state_snapshot_async();
+                }
             }
             KeyCode::PageUp => {
                 self.right_pane_scroll = 0;
@@ -1203,6 +1267,8 @@ impl TerminalManager {
                     self.selected_instance_index = self.selected_instance_index.saturating_sub(10);
                 } else if (self.view_mode == ViewMode::Services) {
                     self.selected_service_index = self.selected_service_index.saturating_sub(10);
+                } else if (self.view_mode == ViewMode::Platform) {
+                    self.platform.navigate_up(10);
                 } else {
                     self.selected_index = self.selected_index.saturating_sub(10);
                 }
@@ -1215,6 +1281,8 @@ impl TerminalManager {
                 } else if (self.view_mode == ViewMode::Services) {
                     self.selected_service_index = (self.selected_service_index + 10)
                         .min(self.filtered_services.len().saturating_sub(1));
+                } else if (self.view_mode == ViewMode::Platform) {
+                    self.platform.navigate_down(10);
                 } else {
                     self.selected_index = (self.selected_index + 10)
                         .min(self.filtered_processes.len().saturating_sub(1));
@@ -1259,6 +1327,16 @@ impl TerminalManager {
                     self.service_sort = ServiceSort::Uptime;
                     self.service_sort_desc = !self.service_sort_desc;
                     self.update_filtered_services();
+                } else if self.view_mode == ViewMode::Platform
+                    && self.platform.active_tab
+                        == crate::terminal::views::platform::PlatformTab::Schedules
+                    && let Some(sched) = self
+                        .platform
+                        .schedules
+                        .get(self.platform.selected_schedule_index)
+                {
+                    let id = sched.id.clone();
+                    self.execute_platform_trigger_schedule(&id);
                 }
             }
             KeyCode::Char(' ') => {
@@ -1283,6 +1361,99 @@ impl TerminalManager {
                     && let Some(cert) = self.certificates.get(self.selected_certificate_index)
                 {
                     self.open_confirm(ConfirmKind::ClearCertificate(cert.name.clone()), false);
+                } else if self.view_mode == ViewMode::Platform {
+                    use crate::terminal::views::platform::{
+                        PlatformConfirm, PlatformConfirmDialog, PlatformTab,
+                    };
+                    match self.platform.active_tab {
+                        PlatformTab::Tasks => {
+                            if let Some(t) =
+                                self.platform.tasks.get(self.platform.selected_task_index)
+                            {
+                                self.platform.pending_confirm = Some(PlatformConfirmDialog::new(
+                                    PlatformConfirm::StopTask {
+                                        task_id: t.id.clone(),
+                                    },
+                                    false,
+                                ));
+                            }
+                        }
+                        PlatformTab::Jobs => {
+                            if let Some(j) =
+                                self.platform.jobs.get(self.platform.selected_job_index)
+                            {
+                                self.platform.pending_confirm = Some(PlatformConfirmDialog::new(
+                                    PlatformConfirm::DeleteJob {
+                                        job_id: j.id.clone(),
+                                    },
+                                    false,
+                                ));
+                            }
+                        }
+                        PlatformTab::Schedules => {
+                            if let Some(s) = self
+                                .platform
+                                .schedules
+                                .get(self.platform.selected_schedule_index)
+                            {
+                                self.platform.pending_confirm = Some(PlatformConfirmDialog::new(
+                                    PlatformConfirm::DeleteSchedule {
+                                        schedule_id: s.id.clone(),
+                                    },
+                                    false,
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            KeyCode::Char('R') => {
+                if self.view_mode == ViewMode::Platform {
+                    self.refresh_platform_active_tab();
+                }
+            }
+            KeyCode::Char('[') => {
+                if self.view_mode == ViewMode::Platform {
+                    self.platform.active_tab = self.platform.active_tab.prev();
+                    self.refresh_platform_active_tab();
+                }
+            }
+            KeyCode::Char(']') => {
+                if self.view_mode == ViewMode::Platform {
+                    self.platform.active_tab = self.platform.active_tab.next();
+                    self.refresh_platform_active_tab();
+                }
+            }
+            KeyCode::Char('7') => {
+                self.view_mode = ViewMode::Platform;
+                self.right_pane_scroll = 0;
+                self.refresh_platform_active_tab();
+            }
+            KeyCode::Char('4') => {
+                if self.view_mode == ViewMode::Platform {
+                    self.platform.active_tab =
+                        crate::terminal::views::platform::PlatformTab::Schedules;
+                    self.refresh_platform_active_tab();
+                }
+            }
+            KeyCode::Char('5') => {
+                if self.view_mode == ViewMode::Platform {
+                    self.platform.active_tab =
+                        crate::terminal::views::platform::PlatformTab::Usage;
+                    self.refresh_platform_active_tab();
+                }
+            }
+            KeyCode::Char('G') => {
+                if self.view_mode == ViewMode::Platform
+                    && self.platform.active_tab
+                        == crate::terminal::views::platform::PlatformTab::Runtimes
+                {
+                    self.platform.pending_confirm =
+                        Some(crate::terminal::views::platform::PlatformConfirmDialog::new(
+                            crate::terminal::views::platform::PlatformConfirm::RunGc,
+                            false,
+                        ));
                 }
             }
             KeyCode::Char('E') => {
@@ -1317,6 +1488,10 @@ impl TerminalManager {
                     self.selected_instance_tab = InstanceTab::Details;
                     self.right_pane_scroll = 0;
                     self.request_state_snapshot_async();
+                } else if self.view_mode == ViewMode::Platform {
+                    self.platform.active_tab =
+                        crate::terminal::views::platform::PlatformTab::Runtimes;
+                    self.refresh_platform_active_tab();
                 }
             }
             KeyCode::Char('2') => {
@@ -1324,6 +1499,10 @@ impl TerminalManager {
                     self.selected_instance_tab = InstanceTab::Networking;
                     self.right_pane_scroll = 0;
                     self.request_state_snapshot_async();
+                } else if self.view_mode == ViewMode::Platform {
+                    self.platform.active_tab =
+                        crate::terminal::views::platform::PlatformTab::Tasks;
+                    self.refresh_platform_active_tab();
                 }
             }
             KeyCode::Char('3') => {
@@ -1331,11 +1510,26 @@ impl TerminalManager {
                     self.selected_instance_tab = InstanceTab::InstanceLog;
                     self.right_pane_scroll = 0;
                     self.request_state_snapshot_async();
+                } else if self.view_mode == ViewMode::Platform {
+                    self.platform.active_tab =
+                        crate::terminal::views::platform::PlatformTab::Jobs;
+                    self.refresh_platform_active_tab();
                 }
             }
             KeyCode::Char('p') => {
                 if (self.view_mode == ViewMode::Processes) {
                     self.set_sort_column(SortBy::Pid);
+                } else if self.view_mode == ViewMode::Platform
+                    && self.platform.active_tab
+                        == crate::terminal::views::platform::PlatformTab::Schedules
+                    && let Some(sched) = self
+                        .platform
+                        .schedules
+                        .get(self.platform.selected_schedule_index)
+                {
+                    let id = sched.id.clone();
+                    let paused = sched.paused;
+                    self.execute_platform_toggle_schedule(&id, paused);
                 }
             }
             KeyCode::Char('c') => {
@@ -1343,6 +1537,13 @@ impl TerminalManager {
                     self.set_sort_column(SortBy::Cpu);
                 } else if (self.view_mode == ViewMode::Instances) {
                     self.active_form = Some(ActiveForm::CreateInstance(CreateInstanceForm::new()));
+                } else if self.view_mode == ViewMode::Platform
+                    && self.platform.active_tab
+                        == crate::terminal::views::platform::PlatformTab::Jobs
+                    && let Some(job) = self.platform.jobs.get(self.platform.selected_job_index)
+                {
+                    let id = job.id.clone();
+                    self.execute_platform_cancel_job(&id);
                 }
             }
             KeyCode::Char('C') => {
@@ -1420,6 +1621,11 @@ impl TerminalManager {
                         },
                         false,
                     );
+                } else if self.view_mode == ViewMode::Platform
+                    && self.platform.active_tab
+                        == crate::terminal::views::platform::PlatformTab::Runtimes
+                {
+                    self.execute_platform_gc(true);
                 }
             }
             KeyCode::Char('b') | KeyCode::Char('B') => {
@@ -1438,6 +1644,27 @@ impl TerminalManager {
                     && show_podman_warning
                 {
                     self.open_confirm(ConfirmKind::InstallTool, false);
+                } else if key.code == KeyCode::Char('i')
+                    && self.view_mode == ViewMode::Platform
+                    && self.platform.active_tab
+                        == crate::terminal::views::platform::PlatformTab::Runtimes
+                    && let Some(rt) = self
+                        .platform
+                        .runtimes
+                        .get(self.platform.selected_runtime_index)
+                {
+                    if rt.isolation == "oci" {
+                        self.show_status("OCI RUNTIME IS BUILT-IN", 2500);
+                    } else {
+                        self.platform.pending_confirm = Some(
+                            crate::terminal::views::platform::PlatformConfirmDialog::new(
+                                crate::terminal::views::platform::PlatformConfirm::InstallRuntime {
+                                    isolation: rt.isolation.clone(),
+                                },
+                                false,
+                            ),
+                        );
+                    }
                 } else if self.view_mode == ViewMode::Instances {
                     let instance_name = self
                         .instances
@@ -1456,7 +1683,12 @@ impl TerminalManager {
                 }
             }
             KeyCode::Char('d') => {
-                if ((self.view_mode == ViewMode::OS || self.view_mode == ViewMode::Instances)
+                if self.view_mode == ViewMode::Platform
+                    && self.platform.active_tab
+                        == crate::terminal::views::platform::PlatformTab::Runtimes
+                {
+                    self.execute_platform_doctor();
+                } else if ((self.view_mode == ViewMode::OS || self.view_mode == ViewMode::Instances)
                     && self.is_linux_host())
                 {
                     let warning = self.configured_runtime == "podman" && !self.has_podman;

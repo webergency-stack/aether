@@ -29,6 +29,15 @@ fn filter_and_highlight_log_lines(lines: &[String], query: &str) -> (Vec<String>
     (matched, count)
 }
 
+pub(crate) fn compute_history_window_secs(first_ts: u64, last_ts: u64) -> u64 {
+    let elapsed_seconds = (last_ts.saturating_sub(first_ts) / 1000).max(5);
+    elapsed_seconds.min(900)
+}
+
+pub(crate) fn format_replica_container_name(container_name: &str) -> String {
+    crate::terminal::confirm::truncate_with_ellipsis(container_name, 24)
+}
+
 pub fn build_left_pane(
     mgr: &mut TerminalManager,
     left_width: usize,
@@ -262,8 +271,7 @@ pub fn build_right_pane(
             if history.len() > 1 {
                 let first = history.first().unwrap();
                 let last = history.last().unwrap();
-                let elapsed_seconds = ((last.timestamp - first.timestamp) / 1000).max(5);
-                w_sec = elapsed_seconds.min(900);
+                w_sec = compute_history_window_secs(first.timestamp, last.timestamp);
 
                 if w_sec < 60 {
                     duration_label = format!("{}s", w_sec);
@@ -472,11 +480,7 @@ pub fn build_right_pane(
                     };
                     let rss_str = mgr.format_rss(rep.rss);
                     let cpu_str = format!("{:.1}%", rep.cpu);
-                    let cname = if rep.container_name.len() > 24 {
-                        format!("{}...", &rep.container_name[..21])
-                    } else {
-                        rep.container_name.clone()
-                    };
+                    let cname = format_replica_container_name(&rep.container_name);
                     body_lines.push(format!(
                         "  \x1b[90m•\x1b[0m [{}] {:<8} ({}:{})  {:<24}  {}{:<12}  {:<9} {}",
                         rep.index,
@@ -634,4 +638,28 @@ pub fn build_right_pane(
         (SizeSpec::Fixed(1), sub_tabs),
         (SizeSpec::Fill(1), UiNode::Lines(body_lines)),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_replica_name_truncation_utf8_safe() {
+        let utf8_name = "aether-レプリカ-αβγδεζηθικλμνξ";
+        let truncated = format_replica_container_name(utf8_name);
+        assert!(truncated.ends_with("..."));
+        assert!(truncated.chars().count() <= 24);
+
+        let short = "aether-rep-0";
+        assert_eq!(format_replica_container_name(short), short);
+    }
+
+    #[test]
+    fn test_history_window_secs_saturates_on_out_of_order_timestamps() {
+        assert_eq!(compute_history_window_secs(50_000, 10_000), 5);
+        assert_eq!(compute_history_window_secs(10_000, 10_000), 5);
+        assert_eq!(compute_history_window_secs(10_000, 42_000), 32);
+        assert_eq!(compute_history_window_secs(0, 5_000_000), 900);
+    }
 }

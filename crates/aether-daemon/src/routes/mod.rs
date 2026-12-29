@@ -1,5 +1,9 @@
 pub mod certs;
 pub mod instances;
+pub mod jobs;
 pub mod network;
+pub mod schedules;
 pub mod system;
+pub mod tasks;
+pub mod usage;
 pub mod users;

@@ -3,8 +3,10 @@
 set -eu
 
 SERVICE="aether"
+UNIT_NAME="aether-daemon"
+INGRESS_UNIT_NAME="aether-ingress"
 DAEMON_BIN="aether-daemon"
-BINARIES="aether-daemon aether-cli aether-bundler"
+BINARIES="aether-daemon aether-sandbox aether-cli aether-bundler aether-ingress"
 REPO="webergency-stack/aether"
 PREFIX="/usr/local"
 VERSION="latest"
@@ -25,19 +27,35 @@ EOF
 while [ $# -gt 0 ]; do
   case "$1" in
     --prefix)
+      if [ $# -lt 2 ] || [ -z "$2" ]; then
+        echo "Error: --prefix requires a path argument" >&2
+        exit 1
+      fi
       PREFIX="$2"
       shift 2
       ;;
     --prefix=*)
       PREFIX="${1#*=}"
+      if [ -z "$PREFIX" ]; then
+        echo "Error: --prefix requires a non-empty path" >&2
+        exit 1
+      fi
       shift
       ;;
     --version)
+      if [ $# -lt 2 ] || [ -z "$2" ]; then
+        echo "Error: --version requires a version argument" >&2
+        exit 1
+      fi
       VERSION="$2"
       shift 2
       ;;
     --version=*)
       VERSION="${1#*=}"
+      if [ -z "$VERSION" ]; then
+        echo "Error: --version requires a non-empty version" >&2
+        exit 1
+      fi
       shift
       ;;
     --systemd)
@@ -93,10 +111,10 @@ resolve_target() {
   arch="$2"
   case "${os}-${arch}" in
     Linux-x86_64)
-      echo "x86_64-unknown-linux-gnu"
+      echo "x86_64-unknown-linux-musl"
       ;;
     Linux-aarch64)
-      echo "aarch64-unknown-linux-gnu"
+      echo "aarch64-unknown-linux-musl"
       ;;
     Darwin-x86_64)
       echo "x86_64-apple-darwin"
@@ -115,7 +133,7 @@ verify_sha256() {
   archive_file="$1"
   sums_file="$2"
   archive_base="$(basename "$archive_file")"
-  expected="$(grep "$archive_base" "$sums_file" | awk '{print $1}' | head -n 1)"
+  expected="$(awk -v f="$archive_base" '{name=$2; sub(/^\*/, "", name); if (name == f) {print $1; exit}}' "$sums_file")"
   if [ -z "$expected" ]; then
     echo "Error: Checksum for $archive_base not found in $sums_file" >&2
     exit 1
@@ -156,35 +174,76 @@ if [ -f "${BUNDLE_ROOT}/${DAEMON_BIN}" ]; then
   SOURCE_DIR="$BUNDLE_ROOT"
 elif [ -f "${SCRIPT_DIR}/${DAEMON_BIN}" ]; then
   SOURCE_DIR="$SCRIPT_DIR"
+elif [ -f "${BUNDLE_ROOT}/release/${DAEMON_BIN}" ]; then
+  SOURCE_DIR="${BUNDLE_ROOT}/release"
 elif [ -f "${BUNDLE_ROOT}/target/release/${DAEMON_BIN}" ]; then
   SOURCE_DIR="${BUNDLE_ROOT}/target/release"
 else
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "Error: curl is required to download Aether release archives" >&2
+    exit 1
+  fi
   TMP_DIR="$(mktemp -d)"
   if [ "$VERSION" = "latest" ]; then
     BASE_URL="https://github.com/${REPO}/releases/latest/download"
-    VERSION_TAG="latest"
+    curl -fsSL "${BASE_URL}/SHA256SUMS" -o "${TMP_DIR}/SHA256SUMS"
+    TARBALL="$(awk -v tgt="-${TARGET}.tar.gz" '{name=$2; sub(/^\*/, "", name); if (length(name) > length(tgt) && substr(name, length(name)-length(tgt)+1) == tgt) {print name; exit}}' "${TMP_DIR}/SHA256SUMS")"
+    if [ -z "$TARBALL" ]; then
+      echo "Error: Could not find a release archive for target ${TARGET} in SHA256SUMS" >&2
+      exit 1
+    fi
   else
     case "$VERSION" in
       v*) VERSION_TAG="$VERSION" ;;
       *) VERSION_TAG="v${VERSION}" ;;
     esac
     BASE_URL="https://github.com/${REPO}/releases/download/${VERSION_TAG}"
+    TARBALL="${SERVICE}-${VERSION_TAG}-${TARGET}.tar.gz"
+    curl -fsSL "${BASE_URL}/SHA256SUMS" -o "${TMP_DIR}/SHA256SUMS"
   fi
-  TARBALL="${SERVICE}-${VERSION_TAG}-${TARGET}.tar.gz"
   curl -fsSL "${BASE_URL}/${TARBALL}" -o "${TMP_DIR}/${TARBALL}"
-  curl -fsSL "${BASE_URL}/SHA256SUMS" -o "${TMP_DIR}/SHA256SUMS"
   verify_sha256 "${TMP_DIR}/${TARBALL}" "${TMP_DIR}/SHA256SUMS"
   tar -xzf "${TMP_DIR}/${TARBALL}" -C "$TMP_DIR"
-  SOURCE_DIR="${TMP_DIR}/${SERVICE}-${VERSION_TAG}-${TARGET}"
+  ARCHIVE_TOP_DIR="$(tar -tzf "${TMP_DIR}/${TARBALL}" | head -n 1 | cut -d/ -f1)"
+  if [ -n "$ARCHIVE_TOP_DIR" ] && [ -d "${TMP_DIR}/${ARCHIVE_TOP_DIR}" ]; then
+    SOURCE_DIR="${TMP_DIR}/${ARCHIVE_TOP_DIR}"
+  else
+    SOURCE_DIR="$TMP_DIR"
+  fi
 fi
 
-mkdir -p "${PREFIX}/bin"
+if [ ! -f "${SOURCE_DIR}/${DAEMON_BIN}" ]; then
+  echo "Error: Could not locate ${DAEMON_BIN} in ${SOURCE_DIR}" >&2
+  exit 1
+fi
+
+LIB_DIR="${PREFIX}/lib/${SERVICE}"
+BIN_DIR="${PREFIX}/bin"
+
+# Remove stale binaries from legacy /usr/local/bin layout
+mkdir -p "$LIB_DIR" "$BIN_DIR"
 for bin in $BINARIES; do
-  if [ -f "${SOURCE_DIR}/${bin}" ]; then
-    install -m 0755 "${SOURCE_DIR}/${bin}" "${PREFIX}/bin/${bin}"
-    echo "Installed ${PREFIX}/bin/${bin}"
+  if [ -f "${BIN_DIR}/${bin}" ] && [ ! -L "${BIN_DIR}/${bin}" ]; then
+    rm -f "${BIN_DIR}/${bin}"
+    echo "Removed legacy binary ${BIN_DIR}/${bin}"
   fi
 done
+
+for bin in $BINARIES; do
+  if [ -f "${SOURCE_DIR}/${bin}" ]; then
+    install -m 0755 "${SOURCE_DIR}/${bin}" "${LIB_DIR}/${bin}"
+    echo "Installed ${LIB_DIR}/${bin}"
+  elif [ "$bin" = "aether-sandbox" ]; then
+    echo "Warning: ${bin} not found in ${SOURCE_DIR}; container/task spawning requires it alongside ${DAEMON_BIN}" >&2
+  elif [ "$bin" = "aether-ingress" ]; then
+    echo "Warning: ${bin} not found in ${SOURCE_DIR}; built-in TLS/HTTP ingress requires it alongside ${DAEMON_BIN}" >&2
+  fi
+done
+
+if [ -f "${LIB_DIR}/aether-cli" ]; then
+  ln -sf "${LIB_DIR}/aether-cli" "${BIN_DIR}/aether"
+  echo "Linked ${BIN_DIR}/aether -> ${LIB_DIR}/aether-cli"
+fi
 
 if [ "$INSTALL_SYSTEMD" -eq 1 ]; then
   if [ "$OS" != "Linux" ]; then
@@ -192,20 +251,101 @@ if [ "$INSTALL_SYSTEMD" -eq 1 ]; then
     exit 1
   fi
   UNIT_SRC=""
-  if [ -f "${SOURCE_DIR}/packaging/${SERVICE}.service" ]; then
-    UNIT_SRC="${SOURCE_DIR}/packaging/${SERVICE}.service"
-  elif [ -f "${BUNDLE_ROOT}/packaging/${SERVICE}.service" ]; then
-    UNIT_SRC="${BUNDLE_ROOT}/packaging/${SERVICE}.service"
+  if [ -f "${SOURCE_DIR}/packaging/${UNIT_NAME}.service" ]; then
+    UNIT_SRC="${SOURCE_DIR}/packaging/${UNIT_NAME}.service"
+  elif [ -f "${BUNDLE_ROOT}/packaging/${UNIT_NAME}.service" ]; then
+    UNIT_SRC="${BUNDLE_ROOT}/packaging/${UNIT_NAME}.service"
   else
-    echo "Error: Could not find packaging/${SERVICE}.service" >&2
+    echo "Error: Could not find packaging/${UNIT_NAME}.service" >&2
     exit 1
   fi
-  mkdir -p "/etc/${SERVICE}" "/etc/systemd/system"
-  sed "s|/usr/local/bin/|${PREFIX}/bin/|g" "$UNIT_SRC" > "/etc/systemd/system/${SERVICE}.service"
-  chmod 0644 "/etc/systemd/system/${SERVICE}.service"
-  echo "Installed systemd unit to /etc/systemd/system/${SERVICE}.service"
+
+  mkdir -p "/etc/${SERVICE}" "/var/lib/${SERVICE}/instances" "/var/lib/${SERVICE}/backups" "/var/log/${SERVICE}" "/etc/systemd/system"
+  chmod 0700 "/etc/${SERVICE}"
+
+  # Clean up legacy standalone aether.service unit file so Alias=aether.service can link cleanly
+  if [ -f "/etc/systemd/system/${SERVICE}.service" ] && [ ! -L "/etc/systemd/system/${SERVICE}.service" ]; then
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+      systemctl disable "${SERVICE}.service" >/dev/null 2>&1 || true
+    fi
+    rm -f "/etc/systemd/system/${SERVICE}.service"
+    echo "Removed legacy /etc/systemd/system/${SERVICE}.service (replaced by ${UNIT_NAME}.service with Alias=${SERVICE}.service)"
+  fi
+
+  sed "s|/usr/local/lib/aether/|${LIB_DIR}/|g" "$UNIT_SRC" > "/etc/systemd/system/${UNIT_NAME}.service"
+  chmod 0644 "/etc/systemd/system/${UNIT_NAME}.service"
+  echo "Installed systemd unit to /etc/systemd/system/${UNIT_NAME}.service"
+
+  INGRESS_UNIT_SRC=""
+  if [ -f "${SOURCE_DIR}/packaging/${INGRESS_UNIT_NAME}.service" ]; then
+    INGRESS_UNIT_SRC="${SOURCE_DIR}/packaging/${INGRESS_UNIT_NAME}.service"
+  elif [ -f "${BUNDLE_ROOT}/packaging/${INGRESS_UNIT_NAME}.service" ]; then
+    INGRESS_UNIT_SRC="${BUNDLE_ROOT}/packaging/${INGRESS_UNIT_NAME}.service"
+  fi
+  if [ -n "$INGRESS_UNIT_SRC" ]; then
+    sed "s|/usr/local/lib/aether/|${LIB_DIR}/|g" "$INGRESS_UNIT_SRC" > "/etc/systemd/system/${INGRESS_UNIT_NAME}.service"
+    chmod 0644 "/etc/systemd/system/${INGRESS_UNIT_NAME}.service"
+    echo "Installed systemd unit to /etc/systemd/system/${INGRESS_UNIT_NAME}.service (not enabled automatically)"
+  fi
+
+  LOGROTATE_SRC=""
+  if [ -f "${SOURCE_DIR}/packaging/${SERVICE}.logrotate" ]; then
+    LOGROTATE_SRC="${SOURCE_DIR}/packaging/${SERVICE}.logrotate"
+  elif [ -f "${BUNDLE_ROOT}/packaging/${SERVICE}.logrotate" ]; then
+    LOGROTATE_SRC="${BUNDLE_ROOT}/packaging/${SERVICE}.logrotate"
+  fi
+  if [ -n "$LOGROTATE_SRC" ] && [ -d /etc/logrotate.d ]; then
+    install -m 0644 "$LOGROTATE_SRC" "/etc/logrotate.d/${SERVICE}"
+    echo "Installed logrotate config to /etc/logrotate.d/${SERVICE}"
+  fi
+
+  EXAMPLE_SRC=""
+  if [ -f "${SOURCE_DIR}/aether.example.yml" ]; then
+    EXAMPLE_SRC="${SOURCE_DIR}/aether.example.yml"
+  elif [ -f "${BUNDLE_ROOT}/aether.example.yml" ]; then
+    EXAMPLE_SRC="${BUNDLE_ROOT}/aether.example.yml"
+  fi
+  if [ -n "$EXAMPLE_SRC" ] && [ ! -f "/etc/${SERVICE}/aether.example.yml" ]; then
+    install -m 0600 "$EXAMPLE_SRC" "/etc/${SERVICE}/aether.example.yml"
+    echo "Installed example config to /etc/${SERVICE}/aether.example.yml"
+  fi
+
+  if [ ! -f "/etc/${SERVICE}/master.key" ]; then
+    (umask 077 && head -c 32 /dev/urandom > "/etc/${SERVICE}/master.key")
+    chmod 0600 "/etc/${SERVICE}/master.key"
+    echo "Initialized master key at /etc/${SERVICE}/master.key"
+  fi
+
+  if [ ! -f "/etc/${SERVICE}/auth.token" ]; then
+    (umask 077 && head -c 32 /dev/urandom | od -A n -v -t x1 | tr -d ' \n' > "/etc/${SERVICE}/auth.token")
+    chmod 0600 "/etc/${SERVICE}/auth.token"
+    echo "Generated API bearer token at /etc/${SERVICE}/auth.token"
+  fi
+
+  # Enable IPv4 forwarding so allowlisted sandbox egress routes cleanly through host NAT/nftables
+  install -d -m 0755 /etc/sysctl.d
+  printf 'net.ipv4.ip_forward = 1\n' > /etc/sysctl.d/99-aether.conf
+  chmod 0644 /etc/sysctl.d/99-aether.conf
+  if command -v sysctl >/dev/null 2>&1; then
+    sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+  fi
+  echo "Configured net.ipv4.ip_forward = 1 in /etc/sysctl.d/99-aether.conf"
+
   if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     systemctl daemon-reload
-    systemctl enable "${SERVICE}.service"
+    systemctl enable --now "${UNIT_NAME}.service"
+    echo "Enabled and started ${UNIT_NAME}.service"
   fi
+
+  if [ -n "$INGRESS_UNIT_SRC" ]; then
+    echo "Note: ${INGRESS_UNIT_NAME}.service is installed but NOT enabled automatically (to avoid port 80/443 conflicts with nginx)."
+    echo "      To switch from nginx to built-in aether-ingress, configure 'ingress:' in /etc/${SERVICE}/aether.yml, then run:"
+    echo "        systemctl disable --now nginx && systemctl enable --now ${INGRESS_UNIT_NAME}.service"
+  fi
+
+  for dep in podman nginx certbot nft ip logrotate; do
+    if ! command -v "$dep" >/dev/null 2>&1; then
+      echo "Note: Optional/runtime tool '${dep}' not found in PATH." >&2
+    fi
+  done
 fi

@@ -19,6 +19,7 @@ use webergency_stack_core::net::tls::TlsClientConfig;
 
 const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8585";
 const DEPLOYMENT_STREAM_TIMEOUT: Duration = Duration::from_secs(300);
+const RUNTIME_INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Debug)]
 pub struct DaemonClient {
@@ -71,6 +72,18 @@ pub fn parse_cert_check_failure(json: &ConfigValue) -> Option<Vec<String>> {
         .collect();
 
     Some(domains)
+}
+
+fn percent_encode_query(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
 }
 
 fn net_err_to_string(err: NetError) -> String {
@@ -225,7 +238,6 @@ impl DaemonClient {
         client
     }
 
-    #[cfg(test)]
     pub fn with_base_url_and_token(base_url: &str, token: Option<String>) -> Self {
         let cp = apply_env_tls_config(
             ControlPlaneClient::new(base_url, token.as_deref()).with_app_name("aether"),
@@ -400,17 +412,17 @@ impl DaemonClient {
     }
 
     pub fn list_users(&self, tenant: Option<&str>) -> Result<Vec<ConfigValue>, String> {
-        let path = match tenant {
-            Some(t) if !t.trim().is_empty() => format!("/api/users?tenant={}", t),
-            _ => "/api/users".to_string(),
+        let path = match tenant.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(t) => format!("/api/users?tenant={}", percent_encode_query(t)),
+            None => "/api/users".to_string(),
         };
         let res: ConfigValue = self.get_json(&path)?;
         Ok(res["users"].as_array().cloned().unwrap_or_default())
     }
 
     pub fn remove_user(&self, name: &str) -> Result<(), String> {
-        let _: ConfigValue = self.post_json("/api/users/remove", &json!({ "name": name }))?;
-        Ok(())
+        let res: ConfigValue = self.post_json("/api/users/remove", &json!({ "name": name }))?;
+        check_success_json(&res, "remove user failed")
     }
 
     pub fn create_api_key(
@@ -430,21 +442,70 @@ impl DaemonClient {
     }
 
     pub fn list_api_keys(&self, tenant: Option<&str>) -> Result<Vec<ConfigValue>, String> {
-        let path = match tenant {
-            Some(t) if !t.trim().is_empty() => format!("/api/apikeys?tenant={}", t),
-            _ => "/api/apikeys".to_string(),
+        let path = match tenant.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(t) => format!("/api/apikeys?tenant={}", percent_encode_query(t)),
+            None => "/api/apikeys".to_string(),
         };
         let res: ConfigValue = self.get_json(&path)?;
         Ok(res["keys"].as_array().cloned().unwrap_or_default())
     }
 
     pub fn revoke_api_key(&self, id_or_name: &str) -> Result<(), String> {
-        let _: ConfigValue = self.post_json("/api/apikeys/revoke", &json!({ "id": id_or_name }))?;
-        Ok(())
+        let res: ConfigValue = self.post_json("/api/apikeys/revoke", &json!({ "id": id_or_name }))?;
+        check_success_json(&res, "revoke API key failed")
     }
 
     pub fn fetch_metrics(&self) -> Result<ConfigValue, String> {
         self.get_json("/api/metrics")
+    }
+
+    pub fn get_runtime_status(&self) -> Result<ConfigValue, String> {
+        self.get_json("/api/runtime/status")
+    }
+
+    pub fn install_runtime(&self, isolation: &str) -> Result<ConfigValue, String> {
+        self.inner
+            .clone()
+            .with_timeout(RUNTIME_INSTALL_TIMEOUT)
+            .post_json("/api/runtime/install", &json!({ "isolation": isolation }))
+            .map_err(net_err_to_string)
+    }
+
+    pub fn run_doctor(&self) -> Result<ConfigValue, String> {
+        self.get_json("/api/doctor")
+    }
+
+    pub fn run_gc(&self, dry_run: bool) -> Result<ConfigValue, String> {
+        self.post_json("/api/gc", &json!({ "dryRun": dry_run }))
+    }
+
+    pub fn get_ingress_status(&self) -> Result<ConfigValue, String> {
+        self.get_json("/api/ingress/status")
+    }
+
+    pub fn upsert_ingress_route(
+        &self,
+        route: &aether_common::system::ingress::IngressRoute,
+    ) -> Result<ConfigValue, String> {
+        self.post_json("/api/ingress/routes", route)
+    }
+
+    pub fn delete_ingress_route(&self, host: &str) -> Result<ConfigValue, String> {
+        let path = format!("/api/ingress/routes/{}", percent_encode_query(host));
+        let resp = self.request_raw("DELETE", &path, None)?;
+        if !resp.is_success() {
+            return Err(extract_error_message(&resp));
+        }
+        json::from_slice::<ConfigValue>(&resp.body)
+            .map_err(|e| format!("Invalid daemon response: {}", e))
+    }
+
+    pub fn get_ingress_ca_cert(&self) -> Result<String, String> {
+        let resp = self.request_raw("GET", "/api/ingress/ca", None)?;
+        if !resp.is_success() {
+            return Err(extract_error_message(&resp));
+        }
+        Ok(String::from_utf8_lossy(&resp.body).into_owned())
     }
 
     pub fn fetch_daemon_config_raw(&self) -> Result<String, String> {
@@ -500,7 +561,11 @@ impl DaemonClient {
     ) -> Result<types::StateResponse, Box<dyn std::error::Error>> {
         let path = format!(
             "/api/state?viewMode={}&selectedInstance={}&selectedPid={}&selectedService={}&logLinesCount={}",
-            view_mode, selected_instance, selected_pid, selected_service, log_lines_count
+            percent_encode_query(view_mode),
+            percent_encode_query(selected_instance),
+            selected_pid,
+            percent_encode_query(selected_service),
+            log_lines_count
         );
         self.get_json(&path)
             .map_err(Box::<dyn std::error::Error>::from)
@@ -587,6 +652,7 @@ impl DaemonClient {
         ports: &std::collections::HashMap<String, String>,
         allowed_domains: &[String],
         allowed_ips: &[String],
+        isolation: Option<&str>,
         start: bool,
     ) -> Result<String, String> {
         let payload = json!({
@@ -598,6 +664,7 @@ impl DaemonClient {
             "ports": ports,
             "allowedDomains": allowed_domains,
             "allowedIPs": allowed_ips,
+            "isolation": isolation,
             "start": start
         });
         let res: ConfigValue = self.post_json("/api/instance/create", &payload)?;
@@ -709,6 +776,500 @@ impl DaemonClient {
         check_success_json(&res, "Unknown daemon error")
     }
 
+    pub fn run_task(
+        &self,
+        req: &aether_common::system::TaskRunRequest,
+    ) -> Result<aether_common::system::TaskExecResult, String> {
+        let timeout = Duration::from_secs(
+            aether_common::system::clamp_timeout_secs(req.timeout_seconds).saturating_add(30),
+        );
+        let body = webergency_stack_core::codec::json::to_string(&req.to_json());
+        let resp = self
+            .inner
+            .clone()
+            .with_timeout(timeout)
+            .request_raw("POST", "/api/tasks/run", Some(body.as_bytes()))
+            .map_err(net_err_to_string)?;
+        let val: ConfigValue = webergency_stack_core::codec::json::from_slice(&resp.body)
+            .map_err(|e| format!("Invalid daemon response: {}", e))?;
+        if resp.status() >= 400 {
+            return Err(extract_error_message(&resp));
+        }
+        aether_common::system::TaskExecResult::from_json(&val)
+            .map_err(|e| format!("Failed to parse task result: {}", e))
+    }
+
+    pub fn run_task_stream<F>(
+        &self,
+        req: &aether_common::system::TaskRunRequest,
+        mut on_event: F,
+    ) -> Result<aether_common::system::TaskExecResult, String>
+    where
+        F: FnMut(&str, &str),
+    {
+        let timeout = Duration::from_secs(
+            aether_common::system::clamp_timeout_secs(req.timeout_seconds).saturating_add(30),
+        );
+        let mut final_result: Option<aether_common::system::TaskExecResult> = None;
+        let mut stream_err: Option<String> = None;
+        self.post_stream_lines("/api/tasks/run?stream=true", Some(req), timeout, |line| {
+            if let Ok(val) = webergency_stack_core::codec::json::from_str::<ConfigValue>(line) {
+                let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                match kind {
+                    "stdout" | "stderr" => {
+                        if let Some(data) = val.get("data").and_then(|v| v.as_str()) {
+                            on_event(kind, data);
+                        }
+                    }
+                    "done" => {
+                        if let Some(res_val) = val.get("result")
+                            && let Ok(res) = aether_common::system::TaskExecResult::from_json(res_val)
+                        {
+                            final_result = Some(res);
+                        }
+                        return false;
+                    }
+                    "error" => {
+                        stream_err = val
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string);
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+            true
+        })?;
+        if let Some(err) = stream_err {
+            return Err(err);
+        }
+        final_result.ok_or_else(|| "Task stream ended without result".to_string())
+    }
+
+    pub fn create_task(
+        &self,
+        req: &aether_common::system::TaskCreateRequest,
+    ) -> Result<aether_common::system::TaskSessionInfo, String> {
+        let res: ConfigValue = self.post_json("/api/tasks", req)?;
+        check_success_json(&res, "Failed to create task session")?;
+        let task_val = res
+            .get("task")
+            .ok_or_else(|| "Daemon response missing 'task' field".to_string())?;
+        aether_common::system::TaskSessionInfo::from_json(task_val)
+            .map_err(|e| format!("Failed to parse task session info: {}", e))
+    }
+
+    pub fn list_task_templates(&self) -> Result<Vec<aether_common::system::TaskTemplate>, String> {
+        let res: ConfigValue = self.get_json("/api/tasks/templates")?;
+        check_success_json(&res, "Failed to list task templates")?;
+        let mut out = Vec::new();
+        if let Some(arr) = res.get("templates").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Ok(t) = aether_common::system::TaskTemplate::from_json(item) {
+                    out.push(t);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_tasks(&self) -> Result<Vec<aether_common::system::TaskSessionInfo>, String> {
+        let res: ConfigValue = self.get_json("/api/tasks")?;
+        check_success_json(&res, "Failed to list task sessions")?;
+        let mut out = Vec::new();
+        if let Some(arr) = res.get("tasks").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Ok(info) = aether_common::system::TaskSessionInfo::from_json(item) {
+                    out.push(info);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn exec_task(
+        &self,
+        task_id: &str,
+        req: &aether_common::system::TaskExecRequest,
+    ) -> Result<aether_common::system::TaskExecResult, String> {
+        let timeout = Duration::from_secs(
+            aether_common::system::clamp_timeout_secs(req.timeout_seconds).saturating_add(30),
+        );
+        let path = format!("/api/tasks/{}/exec", task_id);
+        let body = webergency_stack_core::codec::json::to_string(&req.to_json());
+        let resp = self
+            .inner
+            .clone()
+            .with_timeout(timeout)
+            .request_raw("POST", &path, Some(body.as_bytes()))
+            .map_err(net_err_to_string)?;
+        let val: ConfigValue = webergency_stack_core::codec::json::from_slice(&resp.body)
+            .map_err(|e| format!("Invalid daemon response: {}", e))?;
+        if resp.status() >= 400 {
+            return Err(extract_error_message(&resp));
+        }
+        aether_common::system::TaskExecResult::from_json(&val)
+            .map_err(|e| format!("Failed to parse task exec result: {}", e))
+    }
+
+    pub fn exec_task_stream<F>(
+        &self,
+        task_id: &str,
+        req: &aether_common::system::TaskExecRequest,
+        mut on_event: F,
+    ) -> Result<aether_common::system::TaskExecResult, String>
+    where
+        F: FnMut(&str, &str),
+    {
+        let timeout = Duration::from_secs(
+            aether_common::system::clamp_timeout_secs(req.timeout_seconds).saturating_add(30),
+        );
+        let path = format!("/api/tasks/{}/exec?stream=true", task_id);
+        let mut final_result: Option<aether_common::system::TaskExecResult> = None;
+        let mut stream_err: Option<String> = None;
+        self.post_stream_lines(&path, Some(req), timeout, |line| {
+            if let Ok(val) = webergency_stack_core::codec::json::from_str::<ConfigValue>(line) {
+                let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                match kind {
+                    "stdout" | "stderr" => {
+                        if let Some(data) = val.get("data").and_then(|v| v.as_str()) {
+                            on_event(kind, data);
+                        }
+                    }
+                    "done" => {
+                        if let Some(res_val) = val.get("result")
+                            && let Ok(res) = aether_common::system::TaskExecResult::from_json(res_val)
+                        {
+                            final_result = Some(res);
+                        }
+                        return false;
+                    }
+                    "error" => {
+                        stream_err = val
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string);
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+            true
+        })?;
+        if let Some(err) = stream_err {
+            return Err(err);
+        }
+        final_result.ok_or_else(|| "Task exec stream ended without result".to_string())
+    }
+
+    pub fn destroy_task(&self, task_id: &str) -> Result<(), String> {
+        let path = format!("/api/tasks/{}", task_id);
+        let resp = self.request_raw("DELETE", &path, None)?;
+        let val: ConfigValue = webergency_stack_core::codec::json::from_slice(&resp.body)
+            .unwrap_or_else(|_| json!({ "success": resp.status() < 400 }));
+        if resp.status() >= 400 {
+            return Err(extract_error_message(&resp));
+        }
+        check_success_json(&val, "Failed to destroy task session")
+    }
+
+    pub fn get_task(
+        &self,
+        task_id: &str,
+    ) -> Result<aether_common::system::TaskSessionInfo, String> {
+        let path = format!("/api/tasks/{}", task_id);
+        let res: ConfigValue = self.get_json(&path)?;
+        check_success_json(&res, "Failed to fetch task session")?;
+        let task_val = res
+            .get("task")
+            .ok_or_else(|| "Daemon response missing 'task' field".to_string())?;
+        aether_common::system::TaskSessionInfo::from_json(task_val)
+            .map_err(|e| format!("Failed to parse task session info: {}", e))
+    }
+
+    pub fn write_task_files(
+        &self,
+        task_id: &str,
+        files: &HashMap<String, String>,
+    ) -> Result<usize, String> {
+        let path = format!("/api/tasks/{}/files", task_id);
+        let res: ConfigValue = self.post_json(&path, &json!({ "files": files }))?;
+        check_success_json(&res, "Failed to write task files")?;
+        Ok(res.get("written").and_then(|v| v.as_u64()).unwrap_or(0) as usize)
+    }
+
+    pub fn read_task_file(&self, task_id: &str, rel_path: &str) -> Result<String, String> {
+        let path = format!(
+            "/api/tasks/{}/files?path={}",
+            task_id,
+            percent_encode_query(rel_path)
+        );
+        let res: ConfigValue = self.get_json(&path)?;
+        check_success_json(&res, "Failed to read task file")?;
+        Ok(res
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string())
+    }
+
+    pub fn list_task_files(&self, task_id: &str) -> Result<Vec<String>, String> {
+        let path = format!("/api/tasks/{}/files", task_id);
+        let res: ConfigValue = self.get_json(&path)?;
+        check_success_json(&res, "Failed to list task files")?;
+        Ok(res
+            .get("files")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    pub fn upload_task_file_bytes(
+        &self,
+        task_id: &str,
+        rel_path: &str,
+        data: &[u8],
+    ) -> Result<usize, String> {
+        let path = format!(
+            "/api/tasks/{}/file?path={}",
+            task_id,
+            percent_encode_query(rel_path)
+        );
+        let resp = self
+            .inner
+            .clone()
+            .with_timeout(Duration::from_secs(120))
+            .request_raw("PUT", &path, Some(data))
+            .map_err(net_err_to_string)?;
+        if resp.status() >= 400 {
+            return Err(extract_error_message(&resp));
+        }
+        let val: ConfigValue = webergency_stack_core::codec::json::from_slice(&resp.body)
+            .unwrap_or_else(|_| json!({ "bytes": data.len() }));
+        Ok(val
+            .get("bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(data.len() as u64) as usize)
+    }
+
+    pub fn download_task_file_bytes(
+        &self,
+        task_id: &str,
+        rel_path: &str,
+    ) -> Result<Vec<u8>, String> {
+        let path = format!(
+            "/api/tasks/{}/file?path={}",
+            task_id,
+            percent_encode_query(rel_path)
+        );
+        let resp = self
+            .inner
+            .clone()
+            .with_timeout(Duration::from_secs(120))
+            .request_raw("GET", &path, None)
+            .map_err(net_err_to_string)?;
+        if resp.status() >= 400 {
+            return Err(extract_error_message(&resp));
+        }
+        Ok(resp.body)
+    }
+
+    pub fn upload_task_archive(
+        &self,
+        task_id: &str,
+        sub_path: Option<&str>,
+        tar_gz: &[u8],
+    ) -> Result<usize, String> {
+        let path = match sub_path.map(str::trim).filter(|s| !s.is_empty() && *s != ".") {
+            Some(sub) => format!(
+                "/api/tasks/{}/archive?path={}",
+                task_id,
+                percent_encode_query(sub)
+            ),
+            None => format!("/api/tasks/{}/archive", task_id),
+        };
+        let resp = self
+            .inner
+            .clone()
+            .with_timeout(Duration::from_secs(180))
+            .request_raw("PUT", &path, Some(tar_gz))
+            .map_err(net_err_to_string)?;
+        if resp.status() >= 400 {
+            return Err(extract_error_message(&resp));
+        }
+        let val: ConfigValue = webergency_stack_core::codec::json::from_slice(&resp.body)
+            .unwrap_or_else(|_| json!({ "extracted": 0 }));
+        Ok(val.get("extracted").and_then(|v| v.as_u64()).unwrap_or(0) as usize)
+    }
+
+    pub fn download_task_archive(
+        &self,
+        task_id: &str,
+        sub_path: Option<&str>,
+    ) -> Result<Vec<u8>, String> {
+        let path = match sub_path.map(str::trim).filter(|s| !s.is_empty() && *s != ".") {
+            Some(sub) => format!(
+                "/api/tasks/{}/archive?path={}",
+                task_id,
+                percent_encode_query(sub)
+            ),
+            None => format!("/api/tasks/{}/archive", task_id),
+        };
+        let resp = self
+            .inner
+            .clone()
+            .with_timeout(Duration::from_secs(180))
+            .request_raw("GET", &path, None)
+            .map_err(net_err_to_string)?;
+        if resp.status() >= 400 {
+            return Err(extract_error_message(&resp));
+        }
+        Ok(resp.body)
+    }
+
+    pub fn fork_task_session(
+        &self,
+        task_id: &str,
+        payload: &ConfigValue,
+    ) -> Result<ConfigValue, String> {
+        self.post_json(&format!("/api/tasks/{}/fork", task_id), payload)
+    }
+
+    pub fn create_task_preview(
+        &self,
+        task_id: &str,
+        port: u16,
+        ttl_seconds: u64,
+    ) -> Result<ConfigValue, String> {
+        self.post_json(
+            &format!("/api/tasks/{}/preview", task_id),
+            &json!({ "port": port, "ttlSeconds": ttl_seconds }),
+        )
+    }
+
+    pub fn delete_task_preview(&self, task_id: &str) -> Result<ConfigValue, String> {
+        let resp = self
+            .inner
+            .clone()
+            .with_timeout(Duration::from_secs(30))
+            .request_raw("DELETE", &format!("/api/tasks/{}/preview", task_id), None)
+            .map_err(net_err_to_string)?;
+        if resp.status() >= 400 {
+            return Err(extract_error_message(&resp));
+        }
+        webergency_stack_core::codec::json::from_slice(&resp.body)
+            .map_err(|e| format!("Invalid JSON response: {}", e))
+    }
+
+    pub fn submit_job(&self, payload: &ConfigValue) -> Result<ConfigValue, String> {
+        self.post_json("/api/jobs", payload)
+    }
+
+    pub fn list_jobs(&self, status: Option<&str>) -> Result<ConfigValue, String> {
+        let path = match status.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => format!("/api/jobs?status={}", percent_encode_query(s)),
+            None => "/api/jobs".to_string(),
+        };
+        self.get_json(&path)
+    }
+
+    pub fn get_job(&self, id: &str) -> Result<ConfigValue, String> {
+        self.get_json(&format!("/api/jobs/{}", id))
+    }
+
+    pub fn get_job_logs(&self, id: &str) -> Result<ConfigValue, String> {
+        self.get_json(&format!("/api/jobs/{}/logs", id))
+    }
+
+    pub fn cancel_job(&self, id: &str) -> Result<ConfigValue, String> {
+        self.post_json(&format!("/api/jobs/{}/cancel", id), &json!({}))
+    }
+
+    pub fn delete_job(&self, id: &str) -> Result<ConfigValue, String> {
+        let resp = self
+            .inner
+            .clone()
+            .with_timeout(Duration::from_secs(30))
+            .request_raw("DELETE", &format!("/api/jobs/{}", id), None)
+            .map_err(net_err_to_string)?;
+        if resp.status() >= 400 {
+            return Err(extract_error_message(&resp));
+        }
+        webergency_stack_core::codec::json::from_slice(&resp.body)
+            .map_err(|e| format!("Invalid JSON response: {}", e))
+    }
+
+    pub fn create_schedule(&self, payload: &ConfigValue) -> Result<ConfigValue, String> {
+        self.post_json("/api/schedules", payload)
+    }
+
+    pub fn list_schedules(&self) -> Result<ConfigValue, String> {
+        self.get_json("/api/schedules")
+    }
+
+    pub fn get_schedule(&self, id: &str) -> Result<ConfigValue, String> {
+        self.get_json(&format!("/api/schedules/{}", id))
+    }
+
+    pub fn pause_schedule(&self, id: &str) -> Result<ConfigValue, String> {
+        self.post_json(&format!("/api/schedules/{}/pause", id), &json!({}))
+    }
+
+    pub fn resume_schedule(&self, id: &str) -> Result<ConfigValue, String> {
+        self.post_json(&format!("/api/schedules/{}/resume", id), &json!({}))
+    }
+
+    pub fn trigger_schedule(&self, id: &str) -> Result<ConfigValue, String> {
+        self.post_json(&format!("/api/schedules/{}/trigger", id), &json!({}))
+    }
+
+    pub fn delete_schedule(&self, id: &str) -> Result<ConfigValue, String> {
+        let resp = self
+            .inner
+            .clone()
+            .with_timeout(Duration::from_secs(30))
+            .request_raw("DELETE", &format!("/api/schedules/{}", id), None)
+            .map_err(net_err_to_string)?;
+        if resp.status() >= 400 {
+            return Err(extract_error_message(&resp));
+        }
+        webergency_stack_core::codec::json::from_slice(&resp.body)
+            .map_err(|e| format!("Invalid JSON response: {}", e))
+    }
+
+    pub fn get_usage(&self, tenant: Option<&str>) -> Result<ConfigValue, String> {
+        let path = match tenant.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(t) => format!("/api/usage?tenant={}", percent_encode_query(t)),
+            None => "/api/usage".to_string(),
+        };
+        self.get_json(&path)
+    }
+
+    pub fn get_receipts(
+        &self,
+        tenant: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<ConfigValue, String> {
+        let mut params = Vec::new();
+        if let Some(t) = tenant.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(format!("tenant={}", percent_encode_query(t)));
+        }
+        if let Some(l) = limit {
+            params.push(format!("limit={}", l));
+        }
+        let path = if params.is_empty() {
+            "/api/receipts".to_string()
+        } else {
+            format!("/api/receipts?{}", params.join("&"))
+        };
+        self.get_json(&path)
+    }
+
     pub fn npm_view(&self, package: &str) -> Result<ConfigValue, String> {
         let res: types::NpmViewResponse =
             self.post_json("/api/npm/view", &json!({ "package": package }))?;
@@ -757,16 +1318,35 @@ impl DaemonClient {
             .unwrap_or_default())
     }
 
+    #[allow(dead_code)]
     pub fn subscribe_events(
         &self,
         tx: std::sync::mpsc::Sender<crate::terminal::TaskResult>,
+    ) -> std::thread::JoinHandle<()> {
+        self.subscribe_events_with_stop(
+            tx,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+    }
+
+    pub fn subscribe_events_with_stop(
+        &self,
+        tx: std::sync::mpsc::Sender<crate::terminal::TaskResult>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> std::thread::JoinHandle<()> {
         let client = self.clone();
         std::thread::spawn(move || {
             let mut backoff = Duration::from_millis(100);
             loop {
+                if stop.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
                 let mut channel_closed = false;
                 let res = client.stream_sse("/api/events", |data| {
+                    if stop.load(std::sync::atomic::Ordering::Acquire) {
+                        channel_closed = true;
+                        return false;
+                    }
                     let json_str = data.trim();
                     if (!json_str.is_empty())
                         && let Ok(event) = json::from_str::<types::DaemonEvent>(json_str)
@@ -779,13 +1359,22 @@ impl DaemonClient {
                     }
                     true
                 });
-                if (channel_closed) {
+                if channel_closed || stop.load(std::sync::atomic::Ordering::Acquire) {
                     return;
                 }
-                if (res.is_ok()) {
+                if res.is_ok() {
                     backoff = Duration::from_millis(100);
                 }
-                std::thread::sleep(backoff);
+                let mut remaining = backoff;
+                let step = Duration::from_millis(50);
+                while !remaining.is_zero() {
+                    if stop.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
+                    let sleep_for = remaining.min(step);
+                    std::thread::sleep(sleep_for);
+                    remaining = remaining.saturating_sub(sleep_for);
+                }
                 backoff = std::cmp::min(backoff * 2, Duration::from_secs(2));
             }
         })
@@ -1044,9 +1633,13 @@ impl DaemonClient {
         let real_id = self
             .resolve_instance_id(id)
             .unwrap_or_else(|_| id.to_string());
-        let mut path = format!("/api/instance/{}/egress?limit={}", real_id, limit);
+        let mut path = format!(
+            "/api/instance/{}/egress?limit={}",
+            percent_encode_query(&real_id),
+            limit
+        );
         if let Some(f) = filter {
-            path.push_str(&format!("&filter={}", f));
+            path.push_str(&format!("&filter={}", percent_encode_query(f)));
         }
         let res: ConfigValue = self.get_json(&path)?;
         check_success_json(&res, "Unknown error")?;
@@ -1070,9 +1663,12 @@ impl DaemonClient {
         let real_id = self
             .resolve_instance_id(id)
             .unwrap_or_else(|_| id.to_string());
-        let mut path = format!("/api/instance/{}/egress/stream", real_id);
+        let mut path = format!(
+            "/api/instance/{}/egress/stream",
+            percent_encode_query(&real_id)
+        );
         if let Some(f) = filter {
-            path.push_str(&format!("?filter={}", f));
+            path.push_str(&format!("?filter={}", percent_encode_query(f)));
         }
         self.stream_sse(&path, |data| {
             let data_str = data.trim();
@@ -1669,5 +2265,130 @@ mod tests {
 
         cancel.cancel();
         srv_thread.join().unwrap();
+    }
+
+    #[test]
+    fn runtime_install_timeout_check_success_and_query_encoding() {
+        assert_eq!(RUNTIME_INSTALL_TIMEOUT, Duration::from_secs(300));
+
+        let seen_uris: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = seen_uris.clone();
+        let cancel = CancellationToken::new();
+        let cancel_srv = cancel.clone();
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+
+        let srv = std::thread::spawn(move || {
+            let rt = webergency_stack_core::rt::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                addr_tx.send(addr).unwrap();
+
+                let router = Router::new()
+                    .route(
+                        "/api/users/remove",
+                        routing::post(|| async {
+                            Json(json!({ "success": false, "error": "user protected" }))
+                        }),
+                    )
+                    .route(
+                        "/api/apikeys/revoke",
+                        routing::post(|| async {
+                            Json(json!({ "success": false, "error": "key not found" }))
+                        }),
+                    )
+                    .route(
+                        "/api/users",
+                        routing::get({
+                            let seen = seen_srv.clone();
+                            move |req: Request| {
+                                let seen = seen.clone();
+                                async move {
+                                    seen.lock().unwrap().push(req.uri().to_string());
+                                    Json(json!({ "users": [] }))
+                                }
+                            }
+                        }),
+                    )
+                    .route(
+                        "/api/apikeys",
+                        routing::get({
+                            let seen = seen_srv.clone();
+                            move |req: Request| {
+                                let seen = seen.clone();
+                                async move {
+                                    seen.lock().unwrap().push(req.uri().to_string());
+                                    Json(json!({ "keys": [] }))
+                                }
+                            }
+                        }),
+                    )
+                    .route(
+                        "/api/state",
+                        routing::get({
+                            let seen = seen_srv.clone();
+                            move |req: Request| {
+                                let seen = seen.clone();
+                                async move {
+                                    seen.lock().unwrap().push(req.uri().to_string());
+                                    Json(json!({ "instances": [] }))
+                                }
+                            }
+                        }),
+                    )
+                    .route(
+                        "/api/instance/:id/egress",
+                        routing::get({
+                            let seen = seen_srv.clone();
+                            move |req: Request| {
+                                let seen = seen.clone();
+                                async move {
+                                    seen.lock().unwrap().push(req.uri().to_string());
+                                    Json(json!({ "success": true, "lines": [] }))
+                                }
+                            }
+                        }),
+                    );
+
+                serve_with_shutdown(listener, router, WebServerConfig::default(), cancel_srv)
+                    .await
+                    .unwrap();
+            });
+        });
+
+        let addr = addr_rx.recv().unwrap();
+        let client = DaemonClient::with_base_url_and_token(&format!("http://{}", addr), None);
+
+        let rm_err = client.remove_user("admin").unwrap_err();
+        assert_eq!(rm_err, "user protected");
+
+        let rev_err = client.revoke_api_key("ak_missing").unwrap_err();
+        assert_eq!(rev_err, "key not found");
+
+        let _ = client.list_users(Some("acme&admin=1")).unwrap();
+        let _ = client.list_api_keys(Some("a b/c")).unwrap();
+        let _ = client
+            .fetch_instance_egress_logs("inst-1", 10, Some("a&b=c"))
+            .unwrap();
+        let _ = client.fetch_state("instances", "id&1", 0, "svc/2", 20);
+
+        let uris = seen_uris.lock().unwrap().clone();
+        assert!(uris.iter().any(|u| u == "/api/users?tenant=acme%26admin%3D1"));
+        assert!(uris.iter().any(|u| u == "/api/apikeys?tenant=a%20b%2Fc"));
+        assert!(
+            uris.iter()
+                .any(|u| u == "/api/instance/inst-1/egress?limit=10&filter=a%26b%3Dc")
+        );
+        assert!(
+            uris.iter()
+                .any(|u| u.contains("selectedInstance=id%261") && u.contains("selectedService=svc%2F2"))
+        );
+
+        cancel.cancel();
+        srv.join().unwrap();
     }
 }
