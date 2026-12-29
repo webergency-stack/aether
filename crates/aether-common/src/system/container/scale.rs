@@ -357,15 +357,58 @@ fn rollout_pod_rolling(
     }
 
     let mut reg_final = load_instance_registry();
-    if let Some(e) = reg_final.get_mut(instance_id) {
-        let now_iso = get_current_iso_time();
-        e.enabled = true;
-        e.events.started = Some(now_iso.clone());
-        e.events.stopped = None;
-        e.events.updated = now_iso;
-        e.consecutive_failures = Some(0);
-        e.health_status = Some("HEALTHY".to_string());
-        save_instance_registry(&reg_final);
+    let (target_version, has_static_assets, ready_after_static) =
+        if let Some(e) = reg_final.get_mut(instance_id) {
+            let now_iso = get_current_iso_time();
+            e.enabled = true;
+            e.events.started = Some(now_iso.clone());
+            e.events.stopped = None;
+            e.events.updated = now_iso;
+            e.consecutive_failures = Some(0);
+            e.health_status = Some("HEALTHY".to_string());
+            let ver = e.version.clone();
+            let has_st = e
+                .sandbox
+                .as_ref()
+                .map(|s| s.has_static_assets())
+                .unwrap_or(false);
+            let cloned = e.clone();
+            save_instance_registry(&reg_final);
+            (ver, has_st, Some(cloned))
+        } else {
+            (String::new(), false, None)
+        };
+
+    if has_static_assets && !target_version.is_empty() {
+        if let Err(err) =
+            crate::system::static_assets::activate_static_release(instance_id, &target_version)
+        {
+            log_aether_event(
+                instance_id,
+                &format!(
+                    "Warning: Failed to flip static symlink to '{}' during rolling cutover: {}",
+                    target_version, err
+                ),
+            );
+        } else {
+            log_aether_event(
+                instance_id,
+                &format!(
+                    "[Rolling] Static symlink flipped to version '{}'.",
+                    target_version
+                ),
+            );
+            let pruned = crate::system::static_assets::prune_static_releases(instance_id, 3);
+            if !pruned.is_empty() {
+                log_aether_event(
+                    instance_id,
+                    &format!("Pruned old static releases: {}", pruned.join(", ")),
+                );
+            }
+            if let Some(ref e) = ready_after_static {
+                notify_instance_service_state(instance_id, e, IngressServiceState::Ready);
+            }
+        }
     }
 
     report(

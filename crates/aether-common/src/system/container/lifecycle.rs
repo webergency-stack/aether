@@ -550,31 +550,40 @@ pub fn update_instance_reconciled_full_with_progress(
     );
 
     let registry = load_instance_registry();
-    let (package, old_version, _command, instance_name, is_pure_static, has_static_assets, old_ports_snapshot) =
-        match registry.get(instance_id) {
-            Some(e) => (
-                e.package.clone(),
-                e.version.clone(),
-                e.sandbox
-                    .as_ref()
-                    .map(|s| s.command.clone())
-                    .unwrap_or_else(|| vec!["bash".to_string()]),
-                e.name.clone(),
-                e.sandbox
-                    .as_ref()
-                    .map(|s| s.is_pure_static())
-                    .unwrap_or(false),
-                e.sandbox
-                    .as_ref()
-                    .map(|s| s.has_static_assets())
-                    .unwrap_or(false),
-                e.sandbox
-                    .as_ref()
-                    .map(|s| s.ports.clone())
-                    .unwrap_or_default(),
-            ),
-            None => return Err(format!("Instance {} not found in registry", instance_id)),
-        };
+    let (
+        package,
+        old_version,
+        _command,
+        instance_name,
+        old_ports_snapshot,
+        old_static_config,
+        old_replicas,
+        old_replica_sandboxes,
+        old_health_check,
+        old_sandbox_id,
+    ) = match registry.get(instance_id) {
+        Some(e) => (
+            e.package.clone(),
+            e.version.clone(),
+            e.sandbox
+                .as_ref()
+                .map(|s| s.command.clone())
+                .unwrap_or_else(|| vec!["bash".to_string()]),
+            e.name.clone(),
+            e.sandbox
+                .as_ref()
+                .map(|s| s.ports.clone())
+                .unwrap_or_default(),
+            e.sandbox.as_ref().and_then(|s| s.static_config.clone()),
+            e.sandbox.as_ref().and_then(|s| s.replicas.clone()),
+            e.sandbox
+                .as_ref()
+                .and_then(|s| s.replica_sandboxes.clone()),
+            e.sandbox.as_ref().and_then(|s| s.health_check.clone()),
+            e.sandbox.as_ref().map(|s| s.id).unwrap_or(1),
+        ),
+        None => return Err(format!("Instance {} not found in registry", instance_id)),
+    };
 
     let instances_path = get_instances_path();
     let instance_dir = instances_path.join(instance_id);
@@ -750,8 +759,17 @@ pub fn update_instance_reconciled_full_with_progress(
         }
     }
 
+    // Re-read post-bundle/post-resolve static mode (supports dynamic <-> hybrid <-> pure-static transitions)
+    let (new_is_pure_static, new_has_static_assets) = {
+        let reg_now = load_instance_registry();
+        match reg_now.get(instance_id).and_then(|e| e.sandbox.as_ref()) {
+            Some(sb) => (sb.is_pure_static(), sb.has_static_assets()),
+            None => (false, false),
+        }
+    };
+
     // 9. Rollout (pure static symlink flip OR container blue-green rollout)
-    if is_pure_static {
+    if new_is_pure_static {
         let activate_res =
             crate::system::static_assets::activate_static_release(instance_id, new_version);
 
@@ -764,6 +782,12 @@ pub fn update_instance_reconciled_full_with_progress(
                 e.events.stopped = None;
                 e.events.updated = now_iso;
                 e.health_status = Some("HEALTHY".to_string());
+                e.replica_health = None;
+                if let Some(ref mut sb) = e.sandbox {
+                    sb.replica_sandboxes = None;
+                    sb.replicas = None;
+                    sb.health_check = None;
+                }
                 let cloned = e.clone();
                 save_instance_registry(&reg_ok);
                 Some(cloned)
@@ -779,6 +803,97 @@ pub fn update_instance_reconciled_full_with_progress(
             } else {
                 crate::system::ingress::notify_ingress_reload();
             }
+
+            // Transitioned from running container(s) -> pure static: drain and tear down old pods/netns/nftables
+            if was_running {
+                report(
+                    "Draining",
+                    "Static release live; draining and removing previous container runtime...",
+                    Some(85),
+                );
+                std::thread::sleep(std::time::Duration::from_secs(1));
+
+                let mut sys_old = System::new_all();
+                sys_old.refresh_all();
+                let old_procs: Vec<_> = get_process_list(&mut sys_old)
+                    .into_iter()
+                    .filter(|p| matches_instance_process(&p.command, instance_id, None))
+                    .collect();
+
+                for p in &old_procs {
+                    if p.command.contains("aether-sandbox")
+                        && crate::system::metrics::is_process_alive(p.pid)
+                    {
+                        let _ = webergency_stack_core::sys::process::send_signal(
+                            p.pid,
+                            webergency_stack_core::sys::process::ProcessSignal::Term,
+                        );
+                    }
+                }
+                for _ in 0..10 {
+                    let any_alive = old_procs.iter().any(|p| {
+                        p.command.contains("aether-sandbox")
+                            && crate::system::metrics::is_process_alive(p.pid)
+                    });
+                    if !any_alive {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                for p in &old_procs {
+                    if crate::system::metrics::is_process_alive(p.pid) {
+                        let _ = webergency_stack_core::sys::process::send_signal(
+                            p.pid,
+                            webergency_stack_core::sys::process::ProcessSignal::Kill,
+                        );
+                    }
+                }
+
+                let config = load_daemon_config();
+                let container_tool = if config.runtime == "docker" {
+                    "docker"
+                } else {
+                    "podman"
+                };
+                let mut remove_containers = vec![
+                    format!("aether-{}", instance_id),
+                    format!("aether-{}_next", instance_id),
+                ];
+                for w in 0..32 {
+                    remove_containers.push(format!("aether-{}-{}", instance_id, w));
+                    remove_containers.push(format!("aether-{}_next-{}", instance_id, w));
+                    remove_containers.push(format!("aether-{}_{}", instance_id, w));
+                    remove_containers.push(format!("aether-{}_next_{}", instance_id, w));
+                }
+                let mut rm_args = vec!["rm", "-f"];
+                let rm_refs: Vec<&str> = remove_containers.iter().map(|s| s.as_str()).collect();
+                rm_args.extend(rm_refs);
+                let _ = Command::new(container_tool).args(&rm_args).status();
+
+                for base_eff in [instance_id.to_string(), format!("{}_next", instance_id)] {
+                    let _ = crate::system::nftables::teardown_nftables_pod(&base_eff);
+                    let _ = crate::system::netlink::teardown_sandbox_network(
+                        &base_eff,
+                        old_sandbox_id,
+                    );
+                    if let Some(ref rep_sids) = old_replica_sandboxes {
+                        for (idx, &sid) in rep_sids.iter().enumerate() {
+                            let rep_eff = format!("{}_{}", base_eff, idx);
+                            let _ = crate::system::nftables::teardown_nftables_pod(&rep_eff);
+                            let _ = crate::system::netlink::teardown_sandbox_network(&rep_eff, sid);
+                        }
+                    }
+                }
+                let ns = format!("aether_ns_{}", instance_id);
+                let _ = Command::new("ip").args(["netns", "delete", &ns]).status();
+                let ns_next = format!("aether_ns_{}_next", instance_id);
+                let _ = Command::new("ip")
+                    .args(["netns", "delete", &ns_next])
+                    .status();
+                let (veth, _) = get_veth_names(instance_id, old_sandbox_id);
+                let _ = Command::new("ip").args(["link", "delete", &veth]).status();
+            }
+
             let _ = crate::system::static_assets::prune_static_releases(instance_id, 3);
             report(
                 "Completed",
@@ -792,12 +907,27 @@ pub fn update_instance_reconciled_full_with_progress(
             let reason = activate_res
                 .err()
                 .unwrap_or_else(|| "Failed to activate static release".to_string());
-            let _ = crate::system::static_assets::rollback_static_release(instance_id, &old_version);
+            if old_static_config.is_some() {
+                let _ =
+                    crate::system::static_assets::rollback_static_release(instance_id, &old_version);
+            } else {
+                let link = crate::system::static_assets::static_link_path(instance_id);
+                if link.symlink_metadata().is_ok() {
+                    let _ = fs::remove_file(&link);
+                }
+            }
             crate::system::static_assets::cleanup_staged_static_release(instance_id, new_version);
 
             let mut reg_revert = load_instance_registry();
             if let Some(e) = reg_revert.get_mut(instance_id) {
                 e.version = old_version.clone();
+                if let Some(ref mut sb) = e.sandbox {
+                    sb.ports = old_ports_snapshot.clone();
+                    sb.static_config = old_static_config.clone();
+                    sb.replicas = old_replicas.clone();
+                    sb.replica_sandboxes = old_replica_sandboxes.clone();
+                    sb.health_check = old_health_check.clone();
+                }
                 e.events.updated = get_current_iso_time();
                 save_instance_registry(&reg_revert);
             }
@@ -831,19 +961,29 @@ pub fn update_instance_reconciled_full_with_progress(
                     None,
                 );
 
-                if has_static_assets {
+                if new_has_static_assets {
                     crate::system::static_assets::cleanup_staged_static_release(
                         instance_id,
                         new_version,
                     );
+                    if old_static_config.is_none() {
+                        let link = crate::system::static_assets::static_link_path(instance_id);
+                        if link.symlink_metadata().is_ok() {
+                            let _ = fs::remove_file(&link);
+                        }
+                    }
                 }
 
-                // Revert registry version and ports back to old_version
+                // Revert registry version, ports, static config, replicas, and health check back to old_version
                 let mut reg_revert = load_instance_registry();
                 if let Some(e) = reg_revert.get_mut(instance_id) {
                     e.version = old_version.clone();
                     if let Some(ref mut sb) = e.sandbox {
                         sb.ports = old_ports_snapshot.clone();
+                        sb.static_config = old_static_config.clone();
+                        sb.replicas = old_replicas.clone();
+                        sb.replica_sandboxes = old_replica_sandboxes.clone();
+                        sb.health_check = old_health_check.clone();
                     }
                     e.events.updated = get_current_iso_time();
                     save_instance_registry(&reg_revert);
@@ -865,7 +1005,7 @@ pub fn update_instance_reconciled_full_with_progress(
             }
         }
     } else {
-        if has_static_assets {
+        if new_has_static_assets {
             let _ = crate::system::static_assets::activate_static_release(instance_id, new_version);
             let _ = crate::system::static_assets::prune_static_releases(instance_id, 3);
         }

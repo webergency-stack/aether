@@ -620,10 +620,11 @@ impl RouteTable {
             if let Some(ref sc) = sb.static_config {
                 is_spa = sc.spa;
                 for sr in &sc.routes {
-                    let sub_root = if sr.dir.is_empty() || sr.dir == "." {
+                    let norm_pref = sr.path.trim_start_matches('/');
+                    let sub_root = if norm_pref.is_empty() {
                         static_link_dir.clone()
                     } else {
-                        static_link_dir.join(sr.dir.trim_start_matches('/'))
+                        static_link_dir.join(norm_pref)
                     };
                     let canonical_root = fs::canonicalize(&sub_root).ok();
                     let sr_https = Arc::new(build_security_response_headers(&security, true, &route_domains, &allowed_domains));
@@ -2051,7 +2052,15 @@ fn match_static_prefix<'a>(
     let mut best: Option<(&DiscoveredStaticRoute, usize)> = None;
     for sr in &route.static_routes {
         let pref = sr.prefix.as_str();
-        if path_only == pref || path_only.starts_with(pref) {
+        let matches_prefix = if pref == "/" {
+            path_only.starts_with('/')
+        } else {
+            path_only == pref
+                || (path_only.starts_with(pref)
+                    && (pref.ends_with('/')
+                        || path_only.as_bytes().get(pref.len()) == Some(&b'/')))
+        };
+        if matches_prefix {
             let len = pref.len();
             if best.is_none_or(|(_, b_len)| len > b_len) {
                 best = Some((sr, len));
@@ -6888,5 +6897,134 @@ mod tests {
         );
         let after_order = rt_after.ordered_upstreams_for_request(0, "1.2.3.4", &hdrs);
         assert_eq!(after_order[0], first[0]);
+    }
+
+    #[test]
+    fn test_hybrid_static_route_root_uses_staged_path_prefix() {
+        use aether_common::system::manifest::{StaticConfig, StaticRouteConfig};
+        use aether_common::system::registry::{InstanceEntry, InstanceEvents, SandboxRegistryConfig};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "aether-ingress-hybrid-root-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let inst_dir = tmp.join("instances").join("hyb1");
+        let release_dir = inst_dir.join(".static_releases").join("2.3.0-test");
+        fs::create_dir_all(release_dir.join("assets")).unwrap();
+        fs::write(release_dir.join("index.html"), "<h1>hybrid</h1>").unwrap();
+        fs::write(release_dir.join("assets").join("app.js"), "console.log(1)").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&release_dir, inst_dir.join("static")).unwrap();
+
+        let mut ports = HashMap::new();
+        ports.insert("3002".to_string(), "hybrid.local".to_string());
+        let mut reg: HashMap<String, InstanceEntry> = HashMap::new();
+        reg.insert(
+            "hyb1".to_string(),
+            InstanceEntry {
+                name: "hyb1".to_string(),
+                package: "@ramp-utils/hyb1".to_string(),
+                version: "2.3.0".to_string(),
+                enabled: true,
+                events: InstanceEvents {
+                    created: "2026-12-29T00:00:00Z".to_string(),
+                    updated: "2026-12-29T00:00:00Z".to_string(),
+                    started: Some("2026-12-29T00:00:00Z".to_string()),
+                    stopped: None,
+                },
+                sandbox: Some(SandboxRegistryConfig {
+                    id: 1,
+                    image: None,
+                    command: vec!["node".to_string()],
+                    allowed_ips: Vec::new(),
+                    allowed_domains: Vec::new(),
+                    ports,
+                    mounts: Vec::new(),
+                    workdir: None,
+                    vpn: None,
+                    limits: None,
+                    health_check: None,
+                    ingress: None,
+                    replicas: None,
+                    replica_sandboxes: None,
+                    static_config: Some(StaticConfig {
+                        mode: "hybrid".to_string(),
+                        domain: None,
+                        spa: false,
+                        routes: vec![
+                            StaticRouteConfig {
+                                path: "/assets".to_string(),
+                                dir: "public/assets".to_string(),
+                                immutable: true,
+                                spa: false,
+                            },
+                            StaticRouteConfig {
+                                path: "/".to_string(),
+                                dir: "public".to_string(),
+                                immutable: false,
+                                spa: false,
+                            },
+                        ],
+                    }),
+                    isolation: None,
+                }),
+                restart_count: None,
+                last_restart_secs: None,
+                restart_policy: None,
+                consecutive_failures: None,
+                backoff_until: None,
+                health_status: None,
+                replica_health: None,
+                last_exit_code: None,
+                crash_diagnosis: None,
+            },
+        );
+        let reg_path = tmp.join("instances.json");
+        fs::write(&reg_path, core_json::to_string_pretty(&reg)).unwrap();
+
+        let cfg = AetherConfig::default();
+        let table = RouteTable::build(&cfg, &tmp.join("instances"), &reg_path);
+        let route = table
+            .routes
+            .iter()
+            .find(|r| r.host == "hybrid.local")
+            .expect("hybrid.local route must exist");
+
+        let assets_sr = route
+            .static_routes
+            .iter()
+            .find(|sr| sr.prefix == "/assets")
+            .expect("/assets static route must exist");
+        let root_sr = route
+            .static_routes
+            .iter()
+            .find(|sr| sr.prefix == "/")
+            .expect("/ static route must exist");
+
+        assert_eq!(assets_sr.root, inst_dir.join("static").join("assets"));
+        assert_eq!(root_sr.root, inst_dir.join("static"));
+        assert!(assets_sr.canonical_root.is_some());
+        assert!(root_sr.canonical_root.is_some());
+
+        // Segment-boundary matching: /assets/app.js -> /assets, /assets -> /assets,
+        // /assets-api/status must NOT match /assets (falls back to "/").
+        let (m_root, m_rel, m_opts, ..) = match_static_prefix(route, "/assets/app.js").unwrap();
+        assert_eq!(m_root, assets_sr.canonical_root.as_deref().unwrap());
+        assert_eq!(m_rel, "/app.js");
+        assert!(m_opts.immutable);
+
+        let (m_root2, m_rel2, m_opts2, ..) = match_static_prefix(route, "/assets").unwrap();
+        assert_eq!(m_root2, assets_sr.canonical_root.as_deref().unwrap());
+        assert_eq!(m_rel2, "/");
+        assert!(m_opts2.immutable);
+
+        let (m_root3, m_rel3, m_opts3, ..) =
+            match_static_prefix(route, "/assets-api/status").unwrap();
+        assert_eq!(m_root3, root_sr.canonical_root.as_deref().unwrap());
+        assert_eq!(m_rel3, "assets-api/status");
+        assert!(!m_opts3.immutable);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

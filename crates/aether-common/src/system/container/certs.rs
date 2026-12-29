@@ -225,10 +225,8 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
         }
     }
 
-    // Extract health check and restart policy
-    let mut resolved_health_check = existing_sandbox
-        .as_ref()
-        .and_then(|s| s.health_check.clone());
+    // Extract health check and restart policy (config.json override > fresh manifest > existing sandbox)
+    let mut cfg_health_check = None;
     let mut resolved_restart_policy = registry
         .get(instance_id)
         .and_then(|e| e.restart_policy.clone());
@@ -238,22 +236,19 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
         && let Ok(config_json) =
             webergency_stack_core::codec::json::from_str::<ConfigValue>(&content)
     {
-        if let Some(hc) = crate::system::manifest::extract_health_check(&config_json) {
-            resolved_health_check = Some(hc);
-        }
+        cfg_health_check = crate::system::manifest::extract_health_check(&config_json);
         if let Some(rp) = crate::system::manifest::extract_restart_policy(&config_json) {
             resolved_restart_policy = Some(rp);
         }
     }
 
+    let mut manifest_health_check = None;
     if let Some(ref ypath) = yaml_file
         && let Ok(content) = fs::read_to_string(ypath)
         && let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<ConfigValue>(&content)
     {
         let container = yaml_val.get("container").cloned().unwrap_or(yaml_val);
-        if resolved_health_check.is_none() {
-            resolved_health_check = crate::system::manifest::extract_health_check(&container);
-        }
+        manifest_health_check = crate::system::manifest::extract_health_check(&container);
         if resolved_restart_policy.is_none() {
             resolved_restart_policy = crate::system::manifest::extract_restart_policy(&container);
         }
@@ -264,13 +259,17 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
         && let Ok(pkg_json) = webergency_stack_core::codec::json::from_str::<ConfigValue>(&content)
         && let Some(container) = pkg_json.get("container")
     {
-        if resolved_health_check.is_none() {
-            resolved_health_check = crate::system::manifest::extract_health_check(container);
+        if manifest_health_check.is_none() {
+            manifest_health_check = crate::system::manifest::extract_health_check(container);
         }
         if resolved_restart_policy.is_none() {
             resolved_restart_policy = crate::system::manifest::extract_restart_policy(container);
         }
     }
+
+    let mut resolved_health_check = cfg_health_check
+        .or(manifest_health_check)
+        .or_else(|| existing_sandbox.as_ref().and_then(|s| s.health_check.clone()));
 
     // Extract ingress config
     let mut resolved_ingress = existing_sandbox.as_ref().and_then(|s| s.ingress.clone());
@@ -329,7 +328,7 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
         resolved_replicas = crate::system::manifest::extract_replicas_config(container);
     }
 
-    let existing_replica_sandboxes = existing_sandbox
+    let mut existing_replica_sandboxes = existing_sandbox
         .as_ref()
         .and_then(|s| s.replica_sandboxes.clone());
     let existing_image = existing_sandbox.as_ref().and_then(|s| s.image.clone());
@@ -339,38 +338,46 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
         .unwrap_or_default();
     let existing_workdir = existing_sandbox.as_ref().and_then(|s| s.workdir.clone());
 
-    // Extract static config (pure static or hybrid host-served routes)
-    let mut resolved_static_config = existing_sandbox
-        .as_ref()
-        .and_then(|s| s.static_config.clone());
+    // Extract static config (config.json override > fresh manifest > existing sandbox)
+    let mut cfg_static_config = None;
     if config_path.exists()
         && let Ok(content) = fs::read_to_string(&config_path)
         && let Ok(config_json) =
             webergency_stack_core::codec::json::from_str::<ConfigValue>(&content)
-        && let Some(sc) = crate::system::manifest::extract_static_config(&config_json)
     {
-        resolved_static_config = Some(sc);
+        cfg_static_config = crate::system::manifest::extract_static_config(&config_json);
     }
-    if resolved_static_config.is_none()
-        && let Some(ref ypath) = yaml_file
+    let mut manifest_static_config = None;
+    if let Some(ref ypath) = yaml_file
         && let Ok(content) = fs::read_to_string(ypath)
         && let Ok(yaml_val) = crate::system::yaml::from_yaml_str::<ConfigValue>(&content)
     {
         let container = crate::system::manifest::container_section(&yaml_val);
-        resolved_static_config = crate::system::manifest::extract_static_config(&container);
+        manifest_static_config = crate::system::manifest::extract_static_config(&container);
     }
-    if resolved_static_config.is_none()
+    if manifest_static_config.is_none()
         && pkg_path.exists()
         && let Ok(content) = fs::read_to_string(&pkg_path)
         && let Ok(pkg_json) = webergency_stack_core::codec::json::from_str::<ConfigValue>(&content)
         && let Some(container) = pkg_json.get("container")
     {
-        resolved_static_config = crate::system::manifest::extract_static_config(container);
+        manifest_static_config = crate::system::manifest::extract_static_config(container);
     }
+    let mut resolved_static_config = cfg_static_config
+        .or(manifest_static_config)
+        .or_else(|| existing_sandbox.as_ref().and_then(|s| s.static_config.clone()));
     if let Some(ref mut sc) = resolved_static_config
         && let Some(ref d) = sc.domain
     {
         sc.domain = Some(crate::system::utils::resolve_variables(d, &variables));
+    }
+    if resolved_static_config
+        .as_ref()
+        .is_some_and(|sc| sc.mode == "static")
+    {
+        resolved_health_check = None;
+        resolved_replicas = None;
+        existing_replica_sandboxes = None;
     }
 
     let mut resolved_isolation = existing_sandbox.as_ref().and_then(|s| s.isolation.clone());
