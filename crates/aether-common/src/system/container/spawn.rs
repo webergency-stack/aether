@@ -387,7 +387,7 @@ pub fn extract_instance_id_from_container_name(name: &str) -> Option<(String, Op
     }
 }
 
-pub fn spawn_pod_custom(
+pub fn spawn_pod_custom_pid(
     instance_id: &str,
     image: &str,
     command: &[String],
@@ -395,7 +395,7 @@ pub fn spawn_pod_custom(
     suffix: Option<&str>,
     _no_nginx: bool,
     replica_index: Option<usize>,
-) -> bool {
+) -> Option<u32> {
     let instances_path = get_instances_path();
     let log_path = instances_path.join(instance_id).join("instance.log");
     let parent = log_path.parent().unwrap();
@@ -405,19 +405,13 @@ pub fn spawn_pod_custom(
 
     let aether_log_path = log_path.with_file_name("aether.log");
 
-    let out_file = match fs::OpenOptions::new()
+    let out_file = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&aether_log_path)
-    {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
+        .ok()?;
 
-    let err_file = match out_file.try_clone() {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
+    let err_file = out_file.try_clone().ok()?;
 
     let registry_path = instances_path
         .parent()
@@ -474,11 +468,33 @@ pub fn spawn_pod_custom(
 
     match child {
         Ok(c) => {
-            register_tracked_sandbox_pid(c.id());
-            true
+            let pid = c.id();
+            register_tracked_sandbox_pid(pid);
+            Some(pid)
         }
-        Err(_) => false,
+        Err(_) => None,
     }
+}
+
+pub fn spawn_pod_custom(
+    instance_id: &str,
+    image: &str,
+    command: &[String],
+    sandbox_id_override: Option<u32>,
+    suffix: Option<&str>,
+    no_nginx: bool,
+    replica_index: Option<usize>,
+) -> bool {
+    spawn_pod_custom_pid(
+        instance_id,
+        image,
+        command,
+        sandbox_id_override,
+        suffix,
+        no_nginx,
+        replica_index,
+    )
+    .is_some()
 }
 
 pub fn start_pod(instance_id: &str, image: &str, command: &[String]) -> bool {

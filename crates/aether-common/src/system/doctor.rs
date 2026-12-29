@@ -1009,6 +1009,95 @@ fn check_ingress_services() -> Vec<DoctorCheck> {
     }
 }
 
+pub fn parse_ufw_podman_forward_check(
+    ufw_status_output: &str,
+    uplink_iface: Option<&str>,
+) -> DoctorCheck {
+    let lower = ufw_status_output.to_ascii_lowercase();
+    if lower.contains("status: inactive") || !lower.contains("status: active") {
+        return DoctorCheck {
+            name: "firewall.ufw_podman".to_string(),
+            status: "ok".to_string(),
+            detail: "UFW is inactive".to_string(),
+            remediation: None,
+        };
+    }
+
+    let blocks_routed = lower.contains("deny (routed)") || lower.contains("reject (routed)");
+    if !blocks_routed {
+        return DoctorCheck {
+            name: "firewall.ufw_podman".to_string(),
+            status: "ok".to_string(),
+            detail: "UFW allows routed container traffic".to_string(),
+            remediation: None,
+        };
+    }
+
+    let has_podman_fwd = lower
+        .lines()
+        .any(|line| line.contains("podman0") && line.contains("allow fwd"));
+    if has_podman_fwd {
+        return DoctorCheck {
+            name: "firewall.ufw_podman".to_string(),
+            status: "ok".to_string(),
+            detail: "UFW allows routed outbound traffic from podman0".to_string(),
+            remediation: None,
+        };
+    }
+
+    let uplink = uplink_iface
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("eth0");
+    DoctorCheck {
+        name: "firewall.ufw_podman".to_string(),
+        status: "warn".to_string(),
+        detail: "UFW has routed policy deny/reject without a podman0 ALLOW FWD rule (causes EAI_AGAIN DNS timeouts during podman build)"
+            .to_string(),
+        remediation: Some(format!(
+            "sudo ufw route allow in on podman0 out on {}",
+            uplink
+        )),
+    }
+}
+
+fn check_ufw_podman_forwarding() -> Option<DoctorCheck> {
+    #[cfg(target_os = "linux")]
+    {
+        let output = Command::new("ufw")
+            .args(["status", "verbose"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let status_text = String::from_utf8_lossy(&output.stdout);
+        let uplink = Command::new("ip")
+            .args(["route", "show", "default"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                let text = String::from_utf8_lossy(&o.stdout);
+                let mut tokens = text.split_whitespace();
+                while let Some(tok) = tokens.next() {
+                    if tok == "dev" {
+                        return tokens.next().map(|s| s.to_string());
+                    }
+                }
+                None
+            });
+        Some(parse_ufw_podman_forward_check(
+            &status_text,
+            uplink.as_deref(),
+        ))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 pub fn run_doctor() -> DoctorReport {
     let mut checks = Vec::new();
 
@@ -1024,6 +1113,9 @@ pub fn run_doctor() -> DoctorReport {
     }
 
     checks.push(check_kernel_ip_forward());
+    if let Some(chk) = check_ufw_podman_forwarding() {
+        checks.push(chk);
+    }
     checks.extend(check_isolation_runtimes());
     checks.extend(check_systemd_and_layout());
     checks.extend(check_ingress_services());
@@ -1653,5 +1745,34 @@ ReadWritePaths=-/var/lib/aether
         assert_eq!(non_linux[0].status, "ok");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ufw_podman_forward_check_handles_all_states() {
+        let inactive = parse_ufw_podman_forward_check("Status: inactive\n", Some("eth0"));
+        assert_eq!(inactive.name, "firewall.ufw_podman");
+        assert_eq!(inactive.status, "ok");
+
+        let blocked = parse_ufw_podman_forward_check(
+            "Status: active\nDefault: deny (incoming), allow (outgoing), deny (routed)\n",
+            Some("ens3"),
+        );
+        assert_eq!(blocked.status, "warn");
+        assert_eq!(
+            blocked.remediation.as_deref(),
+            Some("sudo ufw route allow in on podman0 out on ens3")
+        );
+
+        let allowed_rule = parse_ufw_podman_forward_check(
+            "Status: active\nDefault: deny (incoming), allow (outgoing), deny (routed)\n\nAnywhere on eth0 ALLOW FWD Anywhere on podman0\n",
+            Some("eth0"),
+        );
+        assert_eq!(allowed_rule.status, "ok");
+
+        let open_routed = parse_ufw_podman_forward_check(
+            "Status: active\nDefault: deny (incoming), allow (outgoing), allow (routed)\n",
+            Some("eth0"),
+        );
+        assert_eq!(open_routed.status, "ok");
     }
 }

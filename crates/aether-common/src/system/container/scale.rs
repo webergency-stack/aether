@@ -1,6 +1,11 @@
 use super::spawn::{
-    extract_instance_suffix, log_aether_event, matches_instance_process, spawn_pod_custom,
+    extract_instance_suffix, log_aether_event, matches_instance_process,
+    reap_tracked_sandbox_pids, spawn_pod_custom_pid,
 };
+
+fn evaluate_candidate_liveness<F: Fn(u32) -> bool>(cand_pids: &[u32], alive_fn: F) -> bool {
+    !cand_pids.is_empty() && cand_pids.iter().all(|&pid| alive_fn(pid))
+}
 use crate::system::config::load_daemon_config;
 use crate::system::ingress::notify_ingress_reload;
 use crate::system::ingress_ipc::{IngressServiceState, notify_instance_service_state};
@@ -286,6 +291,7 @@ pub fn rollout_pod_blue_green(
         Some(40),
     );
 
+    let mut cand_pids = Vec::new();
     let spawned_ok = if let Some(ref rep) = sb.replicas {
         if rep.count > 1 && rep.mode == "pod" {
             let mut all_ok = true;
@@ -295,7 +301,7 @@ pub fn rollout_pod_blue_green(
                 } else {
                     format!("{}", idx)
                 };
-                let ok = spawn_pod_custom(
+                if let Some(pid) = spawn_pod_custom_pid(
                     instance_id,
                     image_name,
                     &command_parts,
@@ -303,25 +309,14 @@ pub fn rollout_pod_blue_green(
                     Some(&sfx),
                     true,
                     Some(idx),
-                );
-                if !ok {
+                ) {
+                    cand_pids.push(pid);
+                } else {
                     all_ok = false;
                 }
             }
             all_ok
-        } else {
-            spawn_pod_custom(
-                instance_id,
-                image_name,
-                &command_parts,
-                Some(candidate_sandbox_id),
-                candidate_suffix,
-                true,
-                None,
-            )
-        }
-    } else {
-        spawn_pod_custom(
+        } else if let Some(pid) = spawn_pod_custom_pid(
             instance_id,
             image_name,
             &command_parts,
@@ -329,34 +324,40 @@ pub fn rollout_pod_blue_green(
             candidate_suffix,
             true,
             None,
-        )
+        ) {
+            cand_pids.push(pid);
+            true
+        } else {
+            false
+        }
+    } else if let Some(pid) = spawn_pod_custom_pid(
+        instance_id,
+        image_name,
+        &command_parts,
+        Some(candidate_sandbox_id),
+        candidate_suffix,
+        true,
+        None,
+    ) {
+        cand_pids.push(pid);
+        true
+    } else {
+        false
     };
 
-    if !spawned_ok {
+    if !spawned_ok || cand_pids.is_empty() {
+        for &cpid in &cand_pids {
+            if is_process_alive(cpid) {
+                let _ = webergency_stack_core::sys::process::send_signal(
+                    cpid,
+                    webergency_stack_core::sys::process::ProcessSignal::Kill,
+                );
+            }
+        }
+        let _ = reap_tracked_sandbox_pids();
         report("Failed", "Failed to spawn candidate pod", None);
         return Err("Failed to spawn candidate pod".to_string());
     }
-
-    // Give process a moment to initialize
-    std::thread::sleep(std::time::Duration::from_millis(500));
-
-    // Find candidate PID
-    let mut sys_poll = System::new_all();
-    sys_poll.refresh_all();
-    let mut cand_procs: Vec<_> = get_process_list(&mut sys_poll)
-        .into_iter()
-        .filter(|p| {
-            matches_instance_process(&p.command, instance_id, candidate_suffix.or(Some("main")))
-        })
-        .collect();
-    cand_procs.sort_by_key(|p| {
-        if p.command.contains("aether-sandbox") {
-            0
-        } else {
-            1
-        }
-    });
-    let cand_pid = cand_procs.first().map(|p| p.pid);
 
     // Health Check Gating Loop (up to 30 seconds)
     let mut healthy = false;
@@ -378,12 +379,12 @@ pub fn rollout_pod_blue_green(
 
     let start_time = std::time::Instant::now();
     while start_time.elapsed() < std::time::Duration::from_secs(30) {
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::sleep(std::time::Duration::from_millis(250));
 
-        // Verify candidate process is still alive
-        if let Some(cpid) = cand_pid
-            && !is_process_alive(cpid)
-        {
+        let _ = reap_tracked_sandbox_pids();
+
+        // Verify all spawned candidate supervisor processes are still alive (zombie-safe)
+        if !evaluate_candidate_liveness(&cand_pids, is_process_alive) {
             report(
                 "Failed",
                 "[Blue-Green] Candidate pod exited prematurely during boot.",
@@ -416,8 +417,10 @@ pub fn rollout_pod_blue_green(
                 break;
             }
         } else {
-            // If no health check endpoint configured, wait 2s to verify process stability
-            if start_time.elapsed() >= std::time::Duration::from_secs(2) {
+            // If no health check endpoint configured, wait 2s and confirm all candidates remain alive
+            if start_time.elapsed() >= std::time::Duration::from_secs(2)
+                && evaluate_candidate_liveness(&cand_pids, is_process_alive)
+            {
                 healthy = true;
                 break;
             }
@@ -627,14 +630,15 @@ pub fn rollout_pod_blue_green(
             instance_id.to_string()
         };
 
-        if let Some(cpid) = cand_pid
-            && is_process_alive(cpid)
-        {
-            let _ = webergency_stack_core::sys::process::send_signal(
-                cpid,
-                webergency_stack_core::sys::process::ProcessSignal::Kill,
-            );
+        for &cpid in &cand_pids {
+            if is_process_alive(cpid) {
+                let _ = webergency_stack_core::sys::process::send_signal(
+                    cpid,
+                    webergency_stack_core::sys::process::ProcessSignal::Kill,
+                );
+            }
         }
+        let _ = reap_tracked_sandbox_pids();
 
         let mut rm_names = vec![format!("aether-{}", cand_effective_id)];
         for w in 0..32 {
@@ -655,6 +659,19 @@ pub fn rollout_pod_blue_green(
             let _ = crate::system::nftables::teardown_nftables_pod(&eff);
             let _ = crate::system::netlink::teardown_sandbox_network(&eff, sid);
         }
-        Err("Candidate pod failed health checks. Previous container remains active.".to_string())
+        Err("Candidate pod failed health checks".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::evaluate_candidate_liveness;
+
+    #[test]
+    fn test_evaluate_candidate_liveness() {
+        assert!(!evaluate_candidate_liveness(&[], |_| true));
+        assert!(evaluate_candidate_liveness(&[101, 102], |_| true));
+        assert!(!evaluate_candidate_liveness(&[101, 102], |pid| pid == 101));
+        assert!(!evaluate_candidate_liveness(&[101], |_| false));
     }
 }

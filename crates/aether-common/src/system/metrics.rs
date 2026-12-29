@@ -420,8 +420,33 @@ pub fn find_instance_processes_fast() -> Vec<ProcessInfo> {
     list
 }
 
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_linux_proc_stat_is_dead(stat_content: &str) -> bool {
+    let Some(close_paren) = stat_content.rfind(')') else {
+        return false;
+    };
+    let Some(state) = stat_content[close_paren + 1..]
+        .bytes()
+        .find(|b| !b.is_ascii_whitespace())
+    else {
+        return false;
+    };
+    matches!(state, b'Z' | b'X' | b'x')
+}
+
 pub fn is_process_alive(pid: u32) -> bool {
-    webergency_stack_core::sys::process::process_exists(pid).unwrap_or(false)
+    if !webergency_stack_core::sys::process::process_exists(pid).unwrap_or(false) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", pid))
+            && parse_linux_proc_stat_is_dead(&stat)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn kill_process(pid: u32) -> bool {
@@ -801,5 +826,17 @@ mod tests {
             let _ = child.wait();
             assert!(!is_process_alive(pid));
         }
+    }
+
+    #[test]
+    fn test_parse_linux_proc_stat_is_dead() {
+        assert!(!parse_linux_proc_stat_is_dead("1234 (node) S 1 1234 1234"));
+        assert!(!parse_linux_proc_stat_is_dead("1234 (aether-sandbox) R 1 1234 1234"));
+        assert!(parse_linux_proc_stat_is_dead("1234 (aether-sandbox) Z 1 1234 1234"));
+        assert!(parse_linux_proc_stat_is_dead("1234 (aether-sandbox) X 1 1234 1234"));
+        assert!(parse_linux_proc_stat_is_dead("1234 (aether-sandbox) x 1 1234 1234"));
+        assert!(parse_linux_proc_stat_is_dead("1234 (aether (sub)) Z 1 2 3"));
+        assert!(!parse_linux_proc_stat_is_dead("1234 (aether (sub)) S 1 2 3"));
+        assert!(!parse_linux_proc_stat_is_dead("malformed"));
     }
 }

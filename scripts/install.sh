@@ -331,6 +331,26 @@ if [ "$INSTALL_SYSTEMD" -eq 1 ]; then
   fi
   echo "Configured net.ipv4.ip_forward = 1 in /etc/sysctl.d/99-aether.conf"
 
+  # Allow outbound routed traffic from Podman's default bridge when UFW denies routed traffic
+  if command -v ufw >/dev/null 2>&1; then
+    UFW_STATUS="$(ufw status verbose 2>/dev/null || true)"
+    case "$UFW_STATUS" in
+      *"Status: active"*)
+        case "$UFW_STATUS" in
+          *"deny (routed)"*|*"reject (routed)"*)
+            if ! printf '%s\n' "$UFW_STATUS" | grep -iqE 'ALLOW FWD.*podman0|podman0.*ALLOW FWD'; then
+              UPLINK="$(ip route show default 2>/dev/null | awk '/default/ {for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')"
+              if [ -n "$UPLINK" ]; then
+                ufw route allow in on podman0 out on "$UPLINK" >/dev/null 2>&1 || true
+                echo "Added UFW forward rule: allow in on podman0 out on ${UPLINK}"
+              fi
+            fi
+            ;;
+        esac
+        ;;
+    esac
+  fi
+
   if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     systemctl daemon-reload
     systemctl enable --now "${UNIT_NAME}.service"
