@@ -382,6 +382,11 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let daemon_config = system::load_daemon_config();
+    let tls_acceptor = load_daemon_tls_acceptor(&daemon_config)?;
+    let listener = webergency_stack_core::net::TcpListener::bind(&daemon_config.api_bind)?;
+    let web_cfg = default_web_server_config();
+
     let event_monitor_handle = start_container_event_monitor(state.clone(), cancel_token.clone());
 
     let instances_path_for_kmsg = std::path::PathBuf::from(&daemon_config.instances_path);
@@ -401,11 +406,6 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let schedule_ticker_handle = spawn_schedule_ticker_loop(state.clone());
 
     let app = build_app(state.clone());
-
-    let daemon_config = system::load_daemon_config();
-    let tls_acceptor = load_daemon_tls_acceptor(&daemon_config)?;
-    let listener = webergency_stack_core::net::TcpListener::bind(&daemon_config.api_bind)?;
-    let web_cfg = default_web_server_config();
 
     let serve_result = if let Some(acceptor) = tls_acceptor {
         println!(
