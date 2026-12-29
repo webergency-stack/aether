@@ -1791,7 +1791,6 @@ pub async fn handle_system_prune(
             None,
             Some(json!({
                 "removedInstances": res.removed_instances,
-                "removedNginxConfigs": res.removed_nginx_configs,
                 "removedCerts": res.removed_certs,
                 "removedContainers": res.removed_containers,
                 "removedImages": res.removed_images,
@@ -2134,10 +2133,22 @@ pub async fn handle_ingress_status(caller: Caller) -> Response {
             .iter()
             .map(ToJson::to_json)
             .collect();
+        let runtime = match system::query_ingress_runtime_stats() {
+            Some(st) => {
+                let mut m = match st.to_json() {
+                    ConfigValue::Object(obj) => obj,
+                    _ => std::collections::BTreeMap::new(),
+                };
+                m.insert("connected".to_string(), ConfigValue::Bool(true));
+                ConfigValue::Object(m)
+            }
+            None => json!({ "connected": false }),
+        };
         json!({
             "config": redacted_cfg,
             "routes": resolved_routes,
             "certs": certs,
+            "runtime": runtime,
         })
     })
     .await;
@@ -2197,6 +2208,7 @@ pub async fn handle_ingress_route_upsert(
                     "Failed to save daemon configuration".to_string(),
                 ));
             }
+            system::notify_ingress_reload_with_reason("route_upsert");
 
             system::log_audit(
                 "INGRESS_ROUTE_UPSERT",
@@ -2280,6 +2292,7 @@ pub async fn handle_ingress_route_delete(
                     "Failed to save daemon configuration".to_string(),
                 ));
             }
+            system::notify_ingress_reload_with_reason("route_delete");
 
             system::log_audit(
                 "INGRESS_ROUTE_DELETE",

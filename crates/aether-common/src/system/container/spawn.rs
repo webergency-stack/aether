@@ -1,10 +1,8 @@
-use super::scale::publish_nginx_after_health_gate;
+use super::scale::publish_ingress_after_health_gate;
 use crate::system::config::{get_instances_path, load_daemon_config};
+use crate::system::ingress::notify_ingress_reload;
+use crate::system::ingress_ipc::{IngressServiceState, notify_instance_service_state};
 use crate::system::metrics::{get_process_list, is_process_alive};
-use crate::system::nginx::{
-    defer_nginx_until_probe, generate_nginx_config_for_sandbox, remove_nginx_proxy,
-    setup_nginx_proxy,
-};
 use crate::system::registry::{load_instance_registry, save_instance_registry};
 use crate::system::utils::{allocate_sandbox_id, get_current_iso_time};
 use std::fs;
@@ -395,7 +393,7 @@ pub fn spawn_pod_custom(
     command: &[String],
     sandbox_id_override: Option<u32>,
     suffix: Option<&str>,
-    no_nginx: bool,
+    _no_nginx: bool,
     replica_index: Option<usize>,
 ) -> bool {
     let instances_path = get_instances_path();
@@ -454,10 +452,6 @@ pub fn spawn_pod_custom(
         args.push(sfx.to_string());
     }
 
-    if no_nginx {
-        args.push("--no-nginx".to_string());
-    }
-
     if let Some(r_idx) = replica_index {
         args.push("--replica-index".to_string());
         args.push(r_idx.to_string());
@@ -492,7 +486,7 @@ pub fn start_pod(instance_id: &str, image: &str, command: &[String]) -> bool {
     let entry_opt = registry.get(instance_id).cloned();
     let sb_opt = entry_opt.as_ref().and_then(|e| e.sandbox.as_ref());
 
-    // Pure static mode: no container, no sandbox — activate release symlink and configure Nginx directly.
+    // Pure static mode: no container, no sandbox — activate release symlink and signal ingress reload directly.
     if let Some(sb) = sb_opt
         && sb.is_pure_static()
     {
@@ -523,32 +517,34 @@ pub fn start_pod(instance_id: &str, image: &str, command: &[String]) -> bool {
             );
             return false;
         }
-        let nginx_ok = if let Some(conf) = generate_nginx_config_for_sandbox(instance_id, sb, &[]) {
-            setup_nginx_proxy(instance_id, &conf)
-        } else {
-            log_aether_event(
-                instance_id,
-                "Pure static instance started without Nginx config (no valid domain configured).",
-            );
-            true
-        };
-        if !nginx_ok {
-            return false;
-        }
         let mut reg_update = load_instance_registry();
-        if let Some(entry) = reg_update.get_mut(instance_id) {
+        let ready_entry = if let Some(entry) = reg_update.get_mut(instance_id) {
             entry.enabled = true;
             entry.events.started = Some(get_current_iso_time());
             entry.events.stopped = None;
             entry.consecutive_failures = Some(0);
             entry.health_status = Some("HEALTHY".to_string());
+            let cloned = entry.clone();
             save_instance_registry(&reg_update);
+            Some(cloned)
+        } else {
+            None
+        };
+        if let Some(ref e) = ready_entry {
+            notify_instance_service_state(instance_id, e, IngressServiceState::Ready);
+        } else {
+            notify_ingress_reload();
         }
         log_aether_event(
             instance_id,
             &format!("Pure static site active (version {}).", version),
         );
         return true;
+    }
+
+    // Signal ingress that this instance is starting so incoming requests hold instead of 502ing.
+    if let Some(ref e) = entry_opt {
+        notify_instance_service_state(instance_id, e, IngressServiceState::Starting);
     }
 
     // Hybrid mode: ensure static symlink points to current version before starting container
@@ -564,8 +560,7 @@ pub fn start_pod(instance_id: &str, image: &str, command: &[String]) -> bool {
     }
 
     let replicas_opt = sb_opt.and_then(|s| s.replicas.as_ref());
-    let hold_nginx =
-        defer_nginx_until_probe(sb_opt.and_then(|s| s.health_check.as_ref()).is_some());
+    let has_health_check = sb_opt.and_then(|s| s.health_check.as_ref()).is_some();
 
     let ok = if let Some(rep) = replicas_opt {
         if rep.count > 1 && rep.mode == "pod" {
@@ -618,26 +613,16 @@ pub fn start_pod(instance_id: &str, image: &str, command: &[String]) -> bool {
                 }
             }
 
-            if !hold_nginx
-                && let Some(sb) = sb_opt
-                && !sb.ports.is_empty()
-            {
-                let mut sb_for_nginx = sb.clone();
-                sb_for_nginx.id = primary_id;
-                sb_for_nginx.replicas = Some(rep.clone());
-                sb_for_nginx.replica_sandboxes = Some(pod_sandbox_ids.clone());
-                if let Some(conf) = generate_nginx_config_for_sandbox(instance_id, &sb_for_nginx, &[])
-                {
-                    setup_nginx_proxy(instance_id, &conf);
-                }
+            if !has_health_check {
+                notify_ingress_reload();
             }
 
             all_ok
         } else {
-            spawn_pod_custom(instance_id, image, command, None, None, hold_nginx, None)
+            spawn_pod_custom(instance_id, image, command, None, None, true, None)
         }
     } else {
-        spawn_pod_custom(instance_id, image, command, None, None, hold_nginx, None)
+        spawn_pod_custom(instance_id, image, command, None, None, true, None)
     };
 
     if ok {
@@ -645,7 +630,7 @@ pub fn start_pod(instance_id: &str, image: &str, command: &[String]) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(500));
 
         let mut registry = load_instance_registry();
-        if let Some(entry) = registry.get_mut(instance_id) {
+        let ready_entry = if let Some(entry) = registry.get_mut(instance_id) {
             let now_secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -665,10 +650,18 @@ pub fn start_pod(instance_id: &str, image: &str, command: &[String]) -> bool {
             } else {
                 entry.health_status = Some("HEALTHY".to_string());
             }
+            let cloned = entry.clone();
             save_instance_registry(&registry);
-        }
-        if hold_nginx {
-            publish_nginx_after_health_gate(instance_id);
+            Some(cloned)
+        } else {
+            None
+        };
+        if has_health_check {
+            publish_ingress_after_health_gate(instance_id);
+        } else if let Some(ref e) = ready_entry {
+            notify_instance_service_state(instance_id, e, IngressServiceState::Ready);
+        } else {
+            notify_ingress_reload();
         }
         true
     } else {
@@ -809,8 +802,24 @@ pub fn stop_pod(pid: u32, instance_id: &str) -> bool {
         && let Some(ref sb) = entry.sandbox
     {
         if sb.is_pure_static() {
-            let _ = remove_nginx_proxy(instance_id);
-            log_aether_event(instance_id, "Pure static site stopped (Nginx config removed).");
+            let mut reg_update = load_instance_registry();
+            let stopped_entry = if let Some(entry) = reg_update.get_mut(instance_id) {
+                let cloned = entry.clone();
+                entry.enabled = false;
+                entry.events.stopped = Some(get_current_iso_time());
+                entry.events.started = None;
+                entry.health_status = None;
+                save_instance_registry(&reg_update);
+                Some(cloned)
+            } else {
+                None
+            };
+            if let Some(ref e) = stopped_entry {
+                notify_instance_service_state(instance_id, e, IngressServiceState::Stopped);
+            } else {
+                notify_ingress_reload();
+            }
+            log_aether_event(instance_id, "Pure static site stopped (ingress reload signaled).");
             return true;
         }
         sb_id = sb.id;
@@ -886,11 +895,13 @@ pub fn stop_pod(pid: u32, instance_id: &str) -> bool {
     if stopped && !instance_id.is_empty() {
         let mut registry = load_instance_registry();
         if let Some(entry) = registry.get_mut(instance_id) {
+            let cloned = entry.clone();
             entry.enabled = false;
             entry.events.stopped = Some(get_current_iso_time());
             entry.events.started = None;
             entry.health_status = None;
             save_instance_registry(&registry);
+            notify_instance_service_state(instance_id, &cloned, IngressServiceState::Stopped);
             log_aether_event(
                 instance_id,
                 "Pod instance successfully stopped and cleaned up.",

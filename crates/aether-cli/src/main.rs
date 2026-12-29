@@ -3629,7 +3629,6 @@ fn handle_subcommands(args: &[String]) -> bool {
             };
             if parsed.has_flag("all") {
                 opts.prune_instances = true;
-                opts.prune_nginx = true;
                 opts.prune_certs = true;
                 opts.prune_containers = true;
                 opts.prune_images = true;
@@ -3645,7 +3644,7 @@ fn handle_subcommands(args: &[String]) -> bool {
 
             if !opts.dry_run && !assume_yes {
                 println!(
-                    "WARNING: This will permanently delete orphaned instances, storage, Nginx configs, and certificates."
+                    "WARNING: This will permanently delete orphaned instances, storage, and certificates."
                 );
                 if !prompt_confirm("Proceed?", false).unwrap_or(false) {
                     println!("Aborted.");
@@ -4157,19 +4156,14 @@ fn print_prune_summary(res: &aether_common::system::PruneResult) {
             println!("    - /var/lib/aether/instances/{}", id);
         }
     }
-    if !res.removed_nginx_configs.is_empty() {
-        println!(
-            "  Orphaned Nginx Sites ({}):",
-            res.removed_nginx_configs.len()
-        );
-        for cfg in &res.removed_nginx_configs {
-            println!("    - /etc/nginx/sites-available/{}", cfg);
-        }
-    }
     if !res.removed_certs.is_empty() {
-        println!("  Orphaned SSL Certs ({}):", res.removed_certs.len());
+        println!("  Orphaned TLS Certs ({}):", res.removed_certs.len());
         for cert in &res.removed_certs {
-            println!("    - /etc/letsencrypt/live/{}", cert);
+            println!(
+                "    - {}/{}",
+                aether_common::system::ingress::DEFAULT_CERT_STORAGE_DIR,
+                cert
+            );
         }
     }
     if !res.removed_containers.is_empty() {
@@ -4198,7 +4192,6 @@ fn print_prune_summary(res: &aether_common::system::PruneResult) {
     }
 
     let total_items = res.removed_instances.len()
-        + res.removed_nginx_configs.len()
         + res.removed_certs.len()
         + res.removed_containers.len()
         + res.removed_images.len()
@@ -6549,10 +6542,6 @@ fn parse_ingress_cli_args(
 
 fn print_ingress_status_table(status: &ConfigValue) {
     let cfg = status.get("config").unwrap_or(&ConfigValue::Null);
-    let enabled = cfg
-        .get("enabled")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
     let http_bind = cfg
         .get("httpBind")
         .and_then(|v| v.as_str())
@@ -6571,13 +6560,31 @@ fn print_ingress_status_table(status: &ConfigValue) {
         .unwrap_or("http-01");
 
     println!(
-        "Aether Ingress — {} (http={}, https={}, certMode={}, acmeChallenge={})",
-        if enabled { "ENABLED" } else { "DISABLED" },
-        http_bind,
-        https_bind,
-        cert_mode,
-        challenge
+        "Aether Ingress (http={}, https={}, certMode={}, acmeChallenge={})",
+        http_bind, https_bind, cert_mode, challenge
     );
+    if let Some(rt) = status.get("runtime") {
+        let connected = rt
+            .get("connected")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if connected {
+            let pid = rt.get("pid").and_then(|v| v.as_u64()).unwrap_or(0);
+            let rev = rt.get("controlRev").and_then(|v| v.as_u64()).unwrap_or(0);
+            let held = rt.get("heldRequests").and_then(|v| v.as_u64()).unwrap_or(0);
+            let retried = rt.get("totalRetried").and_then(|v| v.as_u64()).unwrap_or(0);
+            let woken = rt
+                .get("totalHeldWoken")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            println!(
+                "  IPC: connected (pid={}, rev={}, held={}, retried={}, woken={})",
+                pid, rev, held, retried, woken
+            );
+        } else {
+            println!("  IPC: offline");
+        }
+    }
 
     let routes = status
         .get("routes")

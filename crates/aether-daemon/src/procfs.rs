@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
-const ALLOWED_STATIC_SERVICES: &[&str] = &["nginx", "podman", "docker", "nftables", "certbot"];
+const ALLOWED_STATIC_SERVICES: &[&str] = &["aether-ingress", "podman", "docker", "nftables"];
 
 pub fn validate_allowed_service(name: &str) -> Result<String, String> {
     let trimmed = name.trim();

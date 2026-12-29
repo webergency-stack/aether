@@ -193,6 +193,7 @@ pub async fn handle_start(
     );
 
     if success {
+        system::notify_ingress_reload();
         let id_for_info = id.clone();
         let (started_at, pid, reg_count) = spawn_blocking(move || {
             let reg = system::load_instance_registry();
@@ -416,10 +417,10 @@ pub async fn handle_stop(
                             (is_pure_static, reg.len())
                         };
                         if is_pure_static {
-                            let _ = system::remove_nginx_proxy(&inst_id_task);
+                            system::notify_ingress_reload();
                             system::log_aether_event(
                                 &inst_id_task,
-                                "Pure static site stopped (Nginx config removed).",
+                                "Pure static site stopped (aether-ingress reload signaled).",
                             );
                         }
                         count
@@ -500,6 +501,7 @@ pub async fn handle_stop(
     );
 
     if success && !instance_id.is_empty() {
+        system::notify_ingress_reload();
         broadcast_event(
             &state,
             DaemonEvent::InstanceStatusChanged {
@@ -1693,6 +1695,7 @@ pub async fn handle_update_instance(
 
             match res {
                 Ok(Ok(())) => {
+                    system::notify_ingress_reload();
                     broadcast_event(
                         &state_task,
                         DaemonEvent::RollingUpdateProgress {
@@ -1833,6 +1836,7 @@ pub async fn handle_update_instance(
                     },
                 );
                 sync_instance_state(&state).await;
+                system::notify_ingress_reload();
                 system::log_audit(
                     "INSTANCE_UPDATE",
                     "client",
@@ -1936,6 +1940,7 @@ pub async fn handle_remove_instance(
 
     match res {
         Ok(Ok(())) => {
+            system::notify_ingress_reload();
             broadcast_event(
                 &state,
                 DaemonEvent::InstanceRegistryUpdated {
@@ -2401,6 +2406,7 @@ pub async fn handle_restart_instance(
 
         match res {
             Ok(Ok(())) => {
+                system::notify_ingress_reload();
                 let started_at = {
                     let reg = system::load_instance_registry();
                     reg.get(&id)
@@ -2784,6 +2790,7 @@ pub async fn handle_scale_instance(
         .any(|p| system::container::matches_instance_process(&p.command, &id, None));
 
     if !is_running {
+        system::notify_ingress_reload();
         system::log_audit(
             "INSTANCE_SCALE",
             "client",
@@ -2887,6 +2894,7 @@ pub async fn handle_scale_instance(
 
             match res {
                 Ok(Ok(())) => {
+                    system::notify_ingress_reload();
                     let started_at = {
                         let reg = system::load_instance_registry();
                         reg.get(&id)
@@ -3014,6 +3022,7 @@ pub async fn handle_scale_instance(
 
         match res {
             Ok(Ok(())) => {
+                system::notify_ingress_reload();
                 let started_at = {
                     let reg = system::load_instance_registry();
                     reg.get(&id)

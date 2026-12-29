@@ -43,18 +43,12 @@ echo "=== Aether System Installer ==="
 echo "--> Checking system dependencies..."
 if command -v apt-get &> /dev/null; then
     apt-get update -y
-    apt-get install -y podman nftables iproute2 nginx certbot python3-certbot-nginx logrotate tar gzip
+    apt-get install -y podman nftables iproute2 logrotate tar gzip
 elif command -v yum &> /dev/null || command -v dnf &> /dev/null; then
     PKG_MAN=$(command -v dnf || command -v yum)
-    $PKG_MAN install -y podman nftables iproute-tc nginx certbot python3-certbot-nginx logrotate tar gzip
+    $PKG_MAN install -y podman nftables iproute-tc logrotate tar gzip
 else
-    echo "Warning: Could not detect apt, yum, or dnf. Please ensure podman, nftables, iproute2, nginx, tar, and gzip are installed manually."
-fi
-
-# Ensure nginx is enabled and running
-if command -v systemctl &> /dev/null; then
-    systemctl enable nginx 2>/dev/null || true
-    systemctl start nginx 2>/dev/null || true
+    echo "Warning: Could not detect apt, yum, or dnf. Please ensure podman, nftables, iproute2, logrotate, tar, and gzip are installed manually."
 fi
 
 # 2. Extract Payload
@@ -119,13 +113,17 @@ if [ ! -f "$CONFIG_FILE" ]; then
     (
         umask 077
         cat << 'INNER_EOF' > "$CONFIG_FILE"
-# Aether Daemon Configuration (snake_case YAML; TLS terminates at Nginx/Certbot)
+# Aether Daemon Configuration (snake_case YAML; TLS terminates in aether-ingress.service)
 api_bind: "127.0.0.1:8585"
 instances_path: "/var/lib/aether/instances"
 vpn_interface: "wg0"
 runtime: "podman"
 cpu_limit: 1.0
 memory_limit: "512m"
+# Native ingress (aether-ingress.service) is always enabled on :80/:443.
+ingress:
+  http_bind: "0.0.0.0:80"
+  https_bind: "0.0.0.0:443"
 INNER_EOF
     )
     chmod 600 "$CONFIG_FILE"
@@ -145,8 +143,8 @@ cat << 'INNER_EOF' > "$SERVICE_FILE"
 [Unit]
 Description=Aether Container and Pod Isolation Orchestrator Daemon
 Documentation=https://github.com/webergency-stack/aether
-After=network.target network-online.target nginx.service
-Wants=network-online.target nginx.service
+After=network.target network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
@@ -163,9 +161,10 @@ StateDirectory=aether
 LogsDirectory=aether
 ConfigurationDirectory=aether
 ConfigurationDirectoryMode=0700
+# TLS terminates in the standalone aether-ingress.service on :80/:443.
 # -/usr/local/bin enables daemon-side gVisor (runsc) auto-install under ProtectSystem=full.
 # Note: OS package-manager installation for krun writes to /usr and /var/lib/dpkg; run `sudo aether runtime install krun` on the host if needed.
-ReadWritePaths=-/etc/nginx -/etc/letsencrypt -/etc/logrotate.d -/run/netns -/var/lib/aether -/var/log/aether -/etc/containers -/usr/local/bin
+ReadWritePaths=-/etc/logrotate.d -/run/netns -/run/aether -/var/lib/aether -/var/log/aether -/etc/containers -/usr/local/bin
 EnvironmentFile=-/etc/aether/aether.env
 StandardOutput=journal
 StandardError=journal
@@ -190,6 +189,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=/usr/local/lib/aether/aether-ingress
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=30
@@ -199,8 +199,10 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 ProtectSystem=full
 ProtectHome=true
 PrivateTmp=true
+RuntimeDirectory=aether
+RuntimeDirectoryPreserve=yes
 # Prefix '-' ignores missing paths on first start before certs/logs are created.
-ReadWritePaths=-/var/lib/aether -/var/log/aether
+ReadWritePaths=-/run/aether -/var/lib/aether -/var/log/aether
 EnvironmentFile=-/etc/aether/aether.env
 StandardOutput=journal
 StandardError=journal
@@ -238,8 +240,9 @@ fi
 
 # Reload and enable
 systemctl daemon-reload
-systemctl enable aether-daemon.service
+systemctl enable aether-daemon.service aether-ingress.service
 systemctl restart aether-daemon.service
+systemctl restart aether-ingress.service
 
 # Wait briefly for daemon HTTP readiness
 echo "--> Waiting for Aether daemon HTTP readiness..."
@@ -292,9 +295,7 @@ rm -rf "$TEMP_DIR"
 
 echo "=== Aether Installation Completed Successfully! ==="
 echo "Only the 'aether' command is registered globally."
-echo "Note: aether-ingress.service is installed at /etc/systemd/system/aether-ingress.service (NOT enabled automatically)."
-echo "      To switch from nginx to built-in aether-ingress on ports 80/443, configure 'ingress:' in /etc/aether/aether.yml and run:"
-echo "        systemctl disable --now nginx && systemctl enable --now aether-ingress.service"
+echo "Both aether-daemon.service (127.0.0.1:8585) and aether-ingress.service (:80/:443) are enabled and running."
 exit 0
 __PAYLOAD_BELOW__
 EOF

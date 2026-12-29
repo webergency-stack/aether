@@ -911,20 +911,16 @@ fn check_aether_ingress_binary() -> DoctorCheck {
 }
 
 pub fn check_ingress_service_conflicts(
-    ingress_enabled: bool,
     is_linux: bool,
     aether_ingress_active: bool,
-    nginx_active: bool,
+    legacy_nginx_active: bool,
 ) -> Vec<DoctorCheck> {
-    if !ingress_enabled {
-        return Vec::new();
-    }
     if !is_linux {
         return vec![DoctorCheck {
             name: "service.aether_ingress".to_string(),
             status: "ok".to_string(),
             detail: format!(
-                "ingress.enabled=true; skipped systemd unit check on {}",
+                "aether-ingress is always enabled; skipped systemd unit check on {}",
                 std::env::consts::OS
             ),
             remediation: None,
@@ -943,7 +939,7 @@ pub fn check_ingress_service_conflicts(
         checks.push(DoctorCheck {
             name: "service.aether_ingress".to_string(),
             status: "warn".to_string(),
-            detail: "ingress.enabled=true, but aether-ingress.service is not active".to_string(),
+            detail: "aether-ingress.service is not active".to_string(),
             remediation: Some(
                 "Enable and start the service: sudo systemctl enable --now aether-ingress.service"
                     .to_string(),
@@ -951,22 +947,15 @@ pub fn check_ingress_service_conflicts(
         });
     }
 
-    if nginx_active {
+    if legacy_nginx_active {
         checks.push(DoctorCheck {
-            name: "ingress.port_conflict".to_string(),
+            name: "legacy.nginx".to_string(),
             status: "warn".to_string(),
-            detail: "Both ingress.enabled=true and nginx.service are active — potential port :80/:443 conflict".to_string(),
+            detail: "Legacy nginx service or process is still active on the host — Aether now uses native aether-ingress on :80/:443".to_string(),
             remediation: Some(
-                "Stop and disable nginx ('sudo systemctl disable --now nginx') or bind ingress.http_bind/https_bind to alternate ports in /etc/aether/aether.yml"
+                "Stop, disable, and purge legacy nginx: sudo systemctl disable --now nginx && sudo apt-get purge -y nginx nginx-common"
                     .to_string(),
             ),
-        });
-    } else {
-        checks.push(DoctorCheck {
-            name: "ingress.port_conflict".to_string(),
-            status: "ok".to_string(),
-            detail: "No port :80/:443 conflict with nginx.service".to_string(),
-            remediation: None,
         });
     }
 
@@ -981,17 +970,42 @@ fn is_systemd_unit_active(unit: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn check_ingress_services() -> Vec<DoctorCheck> {
-    let cfg = load_daemon_config();
-    if !cfg.ingress.enabled {
-        return Vec::new();
+fn is_legacy_nginx_process_running() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(pid_str) = name.to_str() else {
+                continue;
+            };
+            if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if let Ok(comm) = fs::read_to_string(entry.path().join("comm"))
+                && comm.trim() == "nginx"
+            {
+                return true;
+            }
+        }
+        false
     }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+fn check_ingress_services() -> Vec<DoctorCheck> {
     if cfg!(target_os = "linux") {
         let ingress_active = is_systemd_unit_active("aether-ingress.service");
-        let nginx_active = is_systemd_unit_active("nginx.service");
-        check_ingress_service_conflicts(true, true, ingress_active, nginx_active)
+        let nginx_active =
+            is_systemd_unit_active("nginx.service") || is_legacy_nginx_process_running();
+        check_ingress_service_conflicts(true, ingress_active, nginx_active)
     } else {
-        check_ingress_service_conflicts(true, false, false, false)
+        check_ingress_service_conflicts(false, false, false)
     }
 }
 
@@ -1001,11 +1015,6 @@ pub fn run_doctor() -> DoctorReport {
     checks.push(check_container_runtime());
     checks.push(check_aether_ingress_binary());
     for (bin, apt_rem) in [
-        ("nginx", "sudo apt-get install -y nginx"),
-        (
-            "certbot",
-            "sudo apt-get install -y certbot python3-certbot-nginx",
-        ),
         ("nft", "sudo apt-get install -y nftables"),
         ("ip", "sudo apt-get install -y iproute2"),
         ("tc", "sudo apt-get install -y iproute2"),
@@ -1473,7 +1482,7 @@ Filesystem     1024-blocks     Used Available Capacity Mounted on
 [Service]
 ExecStart=/usr/local/lib/aether/aether-daemon
 KillMode=process
-ReadWritePaths=-/etc/nginx -/var/lib/aether -/etc/containers -/usr/local/bin
+ReadWritePaths=-/etc/logrotate.d -/run/netns -/var/lib/aether -/var/log/aether -/etc/containers -/usr/local/bin
 ";
         assert_eq!(check_systemd_unit_content(good).status, "ok");
 
@@ -1481,7 +1490,7 @@ ReadWritePaths=-/etc/nginx -/var/lib/aether -/etc/containers -/usr/local/bin
 [Service]
 ExecStart=/usr/local/lib/aether/aether-daemon
 KillMode=control-group
-ReadWritePaths=-/etc/nginx
+ReadWritePaths=-/var/lib/aether
 ";
         let res = check_systemd_unit_content(bad);
         assert_eq!(res.status, "warn");
@@ -1623,26 +1632,23 @@ ReadWritePaths=-/etc/nginx
         let ok_canonical = check_aether_ingress_binary_at(&missing, None);
         assert_eq!(ok_canonical.status, "ok");
 
-        // Disabled ingress produces no service/conflict checks
-        assert!(check_ingress_service_conflicts(false, true, false, true).is_empty());
-
-        // Enabled on Linux with inactive ingress and active nginx warns on both
-        let conflict = check_ingress_service_conflicts(true, true, false, true);
+        // On Linux with inactive ingress and active legacy nginx warns on both
+        let conflict = check_ingress_service_conflicts(true, false, true);
         assert_eq!(conflict.len(), 2);
         assert_eq!(conflict[0].name, "service.aether_ingress");
         assert_eq!(conflict[0].status, "warn");
-        assert_eq!(conflict[1].name, "ingress.port_conflict");
+        assert_eq!(conflict[1].name, "legacy.nginx");
         assert_eq!(conflict[1].status, "warn");
-        assert!(conflict[1].detail.contains(":80/:443"));
+        assert!(conflict[1].remediation.as_deref().unwrap_or("").contains("purge"));
 
-        // Enabled on Linux with active ingress and inactive nginx is all ok
-        let clean = check_ingress_service_conflicts(true, true, true, false);
-        assert_eq!(clean.len(), 2);
+        // On Linux with active ingress and no legacy nginx emits only service.aether_ingress=ok
+        let clean = check_ingress_service_conflicts(true, true, false);
+        assert_eq!(clean.len(), 1);
+        assert_eq!(clean[0].name, "service.aether_ingress");
         assert_eq!(clean[0].status, "ok");
-        assert_eq!(clean[1].status, "ok");
 
         // Non-Linux skips systemd unit checks cleanly
-        let non_linux = check_ingress_service_conflicts(true, false, false, true);
+        let non_linux = check_ingress_service_conflicts(false, false, true);
         assert_eq!(non_linux.len(), 1);
         assert_eq!(non_linux[0].status, "ok");
 

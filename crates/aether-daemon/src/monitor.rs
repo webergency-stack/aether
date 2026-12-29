@@ -1046,7 +1046,7 @@ pub fn start_background_monitor(
                     }
                 }
 
-                let mut nginx_sync_ids: Vec<String> = Vec::new();
+                let mut ingress_sync_ids: Vec<String> = Vec::new();
                 let mut health_events: Vec<DaemonEvent> = Vec::new();
                 if !probe_updates.is_empty() {
                     let _g = reg_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1092,7 +1092,7 @@ pub fn start_background_monitor(
                                 });
                             }
                             if rep_health_changed {
-                                nginx_sync_ids.push(inst_id);
+                                ingress_sync_ids.push(inst_id);
                             }
                             reg_changed = true;
                         }
@@ -1105,9 +1105,9 @@ pub fn start_background_monitor(
                 for ev in health_events {
                     broadcast_event(&state_clone, ev);
                 }
-                for inst_id in nginx_sync_ids {
+                for inst_id in ingress_sync_ids {
                     let _ = spawn_blocking(move || {
-                        system::sync_nginx_upstream_health(&inst_id);
+                        system::sync_ingress_upstream_health(&inst_id);
                     })
                     .await;
                 }

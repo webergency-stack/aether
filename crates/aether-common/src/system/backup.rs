@@ -1,6 +1,6 @@
 use crate::system::config::get_instances_path;
+use crate::system::ingress::validate_ingress_server_name;
 use crate::system::nftables::{generate_nftables_rules, validate_network_interface};
-use crate::system::nginx::validate_nginx_parameters;
 use crate::system::registry::{InstanceEntry, load_instance_registry, save_instance_registry};
 use crate::system::utils::{
     MANAGED_BACKUPS_DIR, get_current_iso_time, get_managed_backups_dir,
@@ -289,6 +289,64 @@ fn append_dir_excluding_secrets<W: Write>(
     Ok(())
 }
 
+fn validate_restored_ingress_parameters(
+    instance_id: &str,
+    ports: &std::collections::HashMap<String, String>,
+    ingress: Option<&crate::system::manifest::IngressConfig>,
+) -> Result<(), String> {
+    validate_safe_identifier(instance_id)?;
+    if let Some(ing) = ingress {
+        if let Some(ref rate) = ing.rate_limit {
+            let digits = rate
+                .strip_suffix("r/s")
+                .or_else(|| rate.strip_suffix("r/m"))
+                .ok_or_else(|| {
+                    format!("Invalid ingress rate_limit '{}': must match ^\\d+r/[sm]$", rate)
+                })?;
+            if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+                return Err(format!(
+                    "Invalid ingress rate_limit '{}': must match ^\\d+r/[sm]$",
+                    rate
+                ));
+            }
+        }
+        if let Some(ref max_body) = ing.client_max_body_size {
+            if max_body.is_empty() {
+                return Err("Ingress client_max_body_size cannot be empty".to_string());
+            }
+            let digits = max_body
+                .strip_suffix(['k', 'K', 'm', 'M', 'g', 'G'])
+                .unwrap_or(max_body);
+            if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+                return Err(format!(
+                    "Invalid ingress client_max_body_size '{}': must match ^\\d+[kKmMgG]?$",
+                    max_body
+                ));
+            }
+        }
+    }
+    for (port_key, domain_url) in ports {
+        if let Some(var_name) = port_key.strip_prefix('$') {
+            validate_safe_identifier(var_name)?;
+        } else {
+            let p = port_key
+                .parse::<u16>()
+                .map_err(|_| format!("Invalid port key '{}' in ports map", port_key))?;
+            if p == 0 {
+                return Err("Port number in ports map cannot be 0".to_string());
+            }
+        }
+        let server_name = domain_url
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/');
+        if !server_name.contains('$') {
+            validate_ingress_server_name(server_name)?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_restored_entry(instance_id: &str, entry: &InstanceEntry) -> Result<(), String> {
     validate_safe_identifier(instance_id)?;
 
@@ -305,7 +363,7 @@ fn validate_restored_entry(instance_id: &str, entry: &InstanceEntry) -> Result<(
             sb.vpn.as_ref(),
             &[],
         )?;
-        validate_nginx_parameters(instance_id, &sb.ports, sb.ingress.as_ref())?;
+        validate_restored_ingress_parameters(instance_id, &sb.ports, sb.ingress.as_ref())?;
     }
 
     Ok(())

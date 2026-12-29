@@ -7,6 +7,15 @@ use webergency_stack_core::error::CodecError;
 
 pub const DEFAULT_INGRESS_HTTP_BIND: &str = "0.0.0.0:80";
 pub const DEFAULT_INGRESS_HTTPS_BIND: &str = "0.0.0.0:443";
+#[cfg(target_os = "linux")]
+pub const DEFAULT_INGRESS_CONTROL_SOCKET: &str = "/run/aether/ingress.sock";
+#[cfg(not(target_os = "linux"))]
+pub const DEFAULT_INGRESS_CONTROL_SOCKET: &str = "/tmp/aether-ingress.sock";
+pub const DEFAULT_UPSTREAM_CONNECT_TIMEOUT_MS: u64 = 3_000;
+pub const DEFAULT_UPSTREAM_RETRY_ATTEMPTS: u32 = 3;
+pub const DEFAULT_UPSTREAM_RETRY_BACKOFF_MS: u64 = 50;
+pub const DEFAULT_UPSTREAM_HOLD_TIMEOUT_SECS: u64 = 15;
+pub const DEFAULT_UPSTREAM_MAX_HELD_REQUESTS: usize = 512;
 pub const DEFAULT_ACME_DIRECTORY_URL: &str = "https://acme-v02.api.letsencrypt.org/directory";
 pub const DEFAULT_ACME_CHALLENGE: &str = "http-01";
 pub const DEFAULT_CERT_STORAGE_DIR: &str = "/var/lib/aether/certs";
@@ -1397,9 +1406,14 @@ pub fn validate_security_headers(sec: &IngressSecurityHeaders) -> Result<(), Str
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct IngressConfig {
-    pub enabled: bool,
     pub http_bind: String,
     pub https_bind: String,
+    pub control_socket: String,
+    pub upstream_connect_timeout_ms: u64,
+    pub upstream_retry_attempts: u32,
+    pub upstream_retry_backoff_ms: u64,
+    pub upstream_hold_timeout_secs: u64,
+    pub upstream_max_held_requests: usize,
     pub cert_mode: IngressCertMode,
     pub acme_email: Option<String>,
     pub acme_directory_url: String,
@@ -1420,9 +1434,14 @@ pub struct IngressConfig {
 impl Default for IngressConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
             http_bind: DEFAULT_INGRESS_HTTP_BIND.to_string(),
             https_bind: DEFAULT_INGRESS_HTTPS_BIND.to_string(),
+            control_socket: DEFAULT_INGRESS_CONTROL_SOCKET.to_string(),
+            upstream_connect_timeout_ms: DEFAULT_UPSTREAM_CONNECT_TIMEOUT_MS,
+            upstream_retry_attempts: DEFAULT_UPSTREAM_RETRY_ATTEMPTS,
+            upstream_retry_backoff_ms: DEFAULT_UPSTREAM_RETRY_BACKOFF_MS,
+            upstream_hold_timeout_secs: DEFAULT_UPSTREAM_HOLD_TIMEOUT_SECS,
+            upstream_max_held_requests: DEFAULT_UPSTREAM_MAX_HELD_REQUESTS,
             cert_mode: IngressCertMode::Auto,
             acme_email: None,
             acme_directory_url: DEFAULT_ACME_DIRECTORY_URL.to_string(),
@@ -1445,9 +1464,23 @@ impl Default for IngressConfig {
 impl fmt::Debug for IngressConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IngressConfig")
-            .field("enabled", &self.enabled)
             .field("http_bind", &self.http_bind)
             .field("https_bind", &self.https_bind)
+            .field("control_socket", &self.control_socket)
+            .field(
+                "upstream_connect_timeout_ms",
+                &self.upstream_connect_timeout_ms,
+            )
+            .field("upstream_retry_attempts", &self.upstream_retry_attempts)
+            .field("upstream_retry_backoff_ms", &self.upstream_retry_backoff_ms)
+            .field(
+                "upstream_hold_timeout_secs",
+                &self.upstream_hold_timeout_secs,
+            )
+            .field(
+                "upstream_max_held_requests",
+                &self.upstream_max_held_requests,
+            )
             .field("cert_mode", &self.cert_mode)
             .field("acme_email", &self.acme_email)
             .field("acme_directory_url", &self.acme_directory_url)
@@ -1470,9 +1503,29 @@ impl fmt::Debug for IngressConfig {
 impl IngressConfig {
     pub fn to_yaml_value(&self) -> ConfigValue {
         let mut map = BTreeMap::new();
-        map.insert("enabled".to_string(), self.enabled.to_json());
         map.insert("http_bind".to_string(), self.http_bind.to_json());
         map.insert("https_bind".to_string(), self.https_bind.to_json());
+        map.insert("control_socket".to_string(), self.control_socket.to_json());
+        map.insert(
+            "upstream_connect_timeout_ms".to_string(),
+            self.upstream_connect_timeout_ms.to_json(),
+        );
+        map.insert(
+            "upstream_retry_attempts".to_string(),
+            self.upstream_retry_attempts.to_json(),
+        );
+        map.insert(
+            "upstream_retry_backoff_ms".to_string(),
+            self.upstream_retry_backoff_ms.to_json(),
+        );
+        map.insert(
+            "upstream_hold_timeout_secs".to_string(),
+            self.upstream_hold_timeout_secs.to_json(),
+        );
+        map.insert(
+            "upstream_max_held_requests".to_string(),
+            self.upstream_max_held_requests.to_json(),
+        );
         map.insert("cert_mode".to_string(), self.cert_mode.to_json());
         if let Some(ref email) = self.acme_email {
             map.insert("acme_email".to_string(), email.to_json());
@@ -1544,9 +1597,29 @@ impl IngressConfig {
 impl ToJson for IngressConfig {
     fn to_json(&self) -> ConfigValue {
         let mut map = BTreeMap::new();
-        map.insert("enabled".to_string(), self.enabled.to_json());
         map.insert("httpBind".to_string(), self.http_bind.to_json());
         map.insert("httpsBind".to_string(), self.https_bind.to_json());
+        map.insert("controlSocket".to_string(), self.control_socket.to_json());
+        map.insert(
+            "upstreamConnectTimeoutMs".to_string(),
+            self.upstream_connect_timeout_ms.to_json(),
+        );
+        map.insert(
+            "upstreamRetryAttempts".to_string(),
+            self.upstream_retry_attempts.to_json(),
+        );
+        map.insert(
+            "upstreamRetryBackoffMs".to_string(),
+            self.upstream_retry_backoff_ms.to_json(),
+        );
+        map.insert(
+            "upstreamHoldTimeoutSecs".to_string(),
+            self.upstream_hold_timeout_secs.to_json(),
+        );
+        map.insert(
+            "upstreamMaxHeldRequests".to_string(),
+            self.upstream_max_held_requests.to_json(),
+        );
         map.insert("certMode".to_string(), self.cert_mode.to_json());
         if let Some(ref email) = self.acme_email {
             map.insert("acmeEmail".to_string(), email.to_json());
@@ -1607,9 +1680,44 @@ impl FromJson for IngressConfig {
             (None, false) => def.hsts_max_age,
         };
         Ok(Self {
-            enabled: dual_get_or(val, "enabled", "enabled", def.enabled)?,
             http_bind: dual_get_or(val, "httpBind", "http_bind", def.http_bind)?,
             https_bind: dual_get_or(val, "httpsBind", "https_bind", def.https_bind)?,
+            control_socket: dual_get_or(
+                val,
+                "controlSocket",
+                "control_socket",
+                def.control_socket,
+            )?,
+            upstream_connect_timeout_ms: dual_get_or(
+                val,
+                "upstreamConnectTimeoutMs",
+                "upstream_connect_timeout_ms",
+                def.upstream_connect_timeout_ms,
+            )?,
+            upstream_retry_attempts: dual_get_or(
+                val,
+                "upstreamRetryAttempts",
+                "upstream_retry_attempts",
+                def.upstream_retry_attempts,
+            )?,
+            upstream_retry_backoff_ms: dual_get_or(
+                val,
+                "upstreamRetryBackoffMs",
+                "upstream_retry_backoff_ms",
+                def.upstream_retry_backoff_ms,
+            )?,
+            upstream_hold_timeout_secs: dual_get_or(
+                val,
+                "upstreamHoldTimeoutSecs",
+                "upstream_hold_timeout_secs",
+                def.upstream_hold_timeout_secs,
+            )?,
+            upstream_max_held_requests: dual_get_or(
+                val,
+                "upstreamMaxHeldRequests",
+                "upstream_max_held_requests",
+                def.upstream_max_held_requests,
+            )?,
             cert_mode: dual_get_or(val, "certMode", "cert_mode", def.cert_mode)?,
             acme_email: dual_get_opt(val, "acmeEmail", "acme_email")?,
             acme_directory_url: dual_get_or(
@@ -1700,6 +1808,17 @@ impl FromJson for IngressCertSummary {
             path,
         })
     }
+}
+
+/// Public wrapper around hostname normalization (strips scheme/path/port/trailing dot, lowercases).
+pub fn normalize_ingress_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let host_part = without_scheme.split('/').next().unwrap_or(without_scheme);
+    normalize_host(host_part)
 }
 
 fn normalize_host(raw: &str) -> String {
@@ -1850,6 +1969,257 @@ fn is_valid_upstream_url(raw: &str) -> bool {
     false
 }
 
+/// Validates a domain / server name pattern for native ingress routing.
+pub fn validate_ingress_server_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 253 {
+        return Err(format!("Invalid ingress server name '{}'", name));
+    }
+    if name.starts_with('-')
+        || name.starts_with('.')
+        || name.ends_with('-')
+        || name.ends_with('.')
+        || name.contains("..")
+    {
+        return Err(format!("Invalid ingress server name '{}'", name));
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '*')
+    {
+        return Err(format!(
+            "Ingress server name '{}' contains disallowed characters",
+            name
+        ));
+    }
+    Ok(())
+}
+
+/// Notifies `aether-ingress` to reload routes and certificates via the Unix domain
+/// control socket, falling back to Linux `SIGHUP` if the socket is unavailable.
+pub fn notify_ingress_reload() {
+    crate::system::ingress_ipc::notify_ingress_reload();
+}
+
+/// Sends a best-effort, non-blocking `SIGHUP` to any running `aether-ingress` process
+/// on Linux. Used as a fallback when the control socket is unreachable.
+pub(crate) fn send_sighup_to_ingress() {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(pid_str) = name.to_str() else {
+                continue;
+            };
+            if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(pid) = pid_str.parse::<u32>() else {
+                continue;
+            };
+            if pid == 0 {
+                continue;
+            }
+            let Ok(raw) = std::fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            let Some(first_arg) = raw
+                .split(|&b| b == 0)
+                .next()
+                .filter(|s| !s.is_empty())
+                .and_then(|s| std::str::from_utf8(s).ok())
+            else {
+                continue;
+            };
+            let exe_name = Path::new(first_arg)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(first_arg);
+            if exe_name == "aether-ingress" {
+                let _ = webergency_stack_core::sys::process::send_signal(
+                    pid,
+                    webergency_stack_core::sys::process::ProcessSignal::Hup,
+                );
+            }
+        }
+    }
+}
+
+fn read_der_tlv(data: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    if data.len() < 2 {
+        return None;
+    }
+    let tag = data[0];
+    let len_byte = data[1];
+    let (len, hdr_len) = if (len_byte & 0x80) == 0 {
+        (len_byte as usize, 2usize)
+    } else {
+        let n = (len_byte & 0x7f) as usize;
+        if n == 0 || n > 4 || data.len() < 2 + n {
+            return None;
+        }
+        let mut l = 0usize;
+        for &b in &data[2..2 + n] {
+            l = (l << 8) | (b as usize);
+        }
+        (l, 2 + n)
+    };
+    let end = hdr_len.checked_add(len)?;
+    if data.len() < end {
+        return None;
+    }
+    Some((tag, &data[hdr_len..end], &data[end..]))
+}
+
+fn extract_issuer_cn(
+    cert: &webergency_stack_core::security::crypto::x509::X509Certificate,
+) -> Option<String> {
+    const OID_CN: &[u8] = &[0x55, 0x04, 0x03];
+    let (tag, mut name_body, _) = read_der_tlv(&cert.issuer_der)?;
+    if tag != 0x30 {
+        return None;
+    }
+    while let Some((rdn_tag, mut rdn_body, rem)) = read_der_tlv(name_body) {
+        name_body = rem;
+        if rdn_tag != 0x31 {
+            continue;
+        }
+        while let Some((atv_tag, atv_body, atv_rem)) = read_der_tlv(rdn_body) {
+            rdn_body = atv_rem;
+            if atv_tag != 0x30 {
+                continue;
+            }
+            let (oid_tag, oid_val, after_oid) = read_der_tlv(atv_body)?;
+            if oid_tag == 0x06
+                && oid_val == OID_CN
+                && let Some((str_tag, str_val, _)) = read_der_tlv(after_oid)
+                && matches!(str_tag, 0x0c | 0x13 | 0x16 | 0x1e)
+                && let Ok(cn) = std::str::from_utf8(str_val)
+            {
+                return Some(cn.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_cert_file_candidate(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    if !(lower.ends_with(".crt") || lower.ends_with(".pem")) {
+        return false;
+    }
+    // Skip private key files so we only parse certificates.
+    if lower == "privkey.pem" || lower.ends_with("-key.pem") || lower.ends_with("_key.pem") || lower.ends_with(".key.pem") {
+        return false;
+    }
+    true
+}
+
+fn parse_cert_summary_from_file(path: &Path, mode: &str, now_unix: u64) -> Option<IngressCertSummary> {
+    use webergency_stack_core::security::crypto::x509::X509Certificate;
+    const SECS_PER_DAY: u64 = 86_400;
+
+    let bytes = std::fs::read(path).ok()?;
+    let cert = if let Ok(text) = std::str::from_utf8(&bytes)
+        && let Ok(bundle) = X509Certificate::from_pem_bundle(text)
+        && let Some(leaf) = bundle.into_iter().next()
+    {
+        leaf
+    } else {
+        X509Certificate::from_der(&bytes).ok()?
+    };
+
+    let days_remaining = if cert.not_after >= now_unix {
+        ((cert.not_after - now_unix) / SECS_PER_DAY) as i64
+    } else {
+        -(((now_unix - cert.not_after) / SECS_PER_DAY) as i64)
+    };
+
+    let sibling_domain = path
+        .parent()
+        .and_then(|p| std::fs::read_to_string(p.join("domain.txt")).ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let domain = sibling_domain
+        .or_else(|| cert.san_dns_names.first().map(|s| s.to_ascii_lowercase()))
+        .or_else(|| cert.common_name.as_deref().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()))
+        .or_else(|| path.file_stem().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()))
+        .unwrap_or_default();
+
+    Some(IngressCertSummary {
+        domain,
+        mode: mode.to_string(),
+        not_after_unix: cert.not_after,
+        days_remaining,
+        issuer: extract_issuer_cn(&cert),
+        path: Some(path.to_string_lossy().to_string()),
+    })
+}
+
+/// Scans `<cert_dir>/{ca,acme,custom}` for `.crt`/`.pem` certificates (flat or one
+/// subdirectory deep) and returns parsed summaries. Never panics if directories are missing.
+pub fn list_ingress_certs_in_dir(cert_dir: &Path) -> Vec<IngressCertSummary> {
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut out = Vec::new();
+
+    for mode in ["ca", "acme", "custom"] {
+        let sub = cert_dir.join(mode);
+        let Ok(entries) = std::fs::read_dir(&sub) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_file() {
+                if is_cert_file_candidate(&path)
+                    && let Some(summary) = parse_cert_summary_from_file(&path, mode, now_unix)
+                {
+                    out.push(summary);
+                }
+            } else if ft.is_dir()
+                && let Ok(inner_entries) = std::fs::read_dir(&path)
+            {
+                let fullchain = path.join("fullchain.pem");
+                if fullchain.is_file() {
+                    if let Some(summary) = parse_cert_summary_from_file(&fullchain, mode, now_unix)
+                    {
+                        out.push(summary);
+                    }
+                    continue;
+                }
+                for inner in inner_entries.flatten() {
+                    let ipath = inner.path();
+                    if inner.file_type().map(|t| t.is_file()).unwrap_or(false)
+                        && is_cert_file_candidate(&ipath)
+                        && let Some(summary) = parse_cert_summary_from_file(&ipath, mode, now_unix)
+                    {
+                        out.push(summary);
+                    }
+                }
+            }
+        }
+    }
+
+    out.sort_by(|a, b| {
+        a.mode
+            .cmp(&b.mode)
+            .then_with(|| a.domain.cmp(&b.domain))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    out
+}
+
 /// Validates an [`IngressConfig`] before persisting or applying it.
 pub fn validate_ingress_config(cfg: &IngressConfig) -> Result<(), String> {
     let http_bind = cfg.http_bind.trim();
@@ -1869,6 +2239,38 @@ pub fn validate_ingress_config(cfg: &IngressConfig) -> Result<(), String> {
     }
 
     validate_absolute_safe_path("ingress.cert_storage_dir", &cfg.cert_storage_dir)?;
+    validate_absolute_safe_path("ingress.control_socket", &cfg.control_socket)?;
+
+    if !(100..=60_000).contains(&cfg.upstream_connect_timeout_ms) {
+        return Err(format!(
+            "Invalid ingress.upstream_connect_timeout_ms ({}): expected 100..=60000",
+            cfg.upstream_connect_timeout_ms
+        ));
+    }
+    if cfg.upstream_retry_attempts > 16 {
+        return Err(format!(
+            "Invalid ingress.upstream_retry_attempts ({}): expected 0..=16",
+            cfg.upstream_retry_attempts
+        ));
+    }
+    if !(10..=5_000).contains(&cfg.upstream_retry_backoff_ms) {
+        return Err(format!(
+            "Invalid ingress.upstream_retry_backoff_ms ({}): expected 10..=5000",
+            cfg.upstream_retry_backoff_ms
+        ));
+    }
+    if cfg.upstream_hold_timeout_secs > 120 {
+        return Err(format!(
+            "Invalid ingress.upstream_hold_timeout_secs ({}): expected 0..=120",
+            cfg.upstream_hold_timeout_secs
+        ));
+    }
+    if cfg.upstream_max_held_requests > 100_000 {
+        return Err(format!(
+            "Invalid ingress.upstream_max_held_requests ({}): expected 0..=100000",
+            cfg.upstream_max_held_requests
+        ));
+    }
 
     let challenge = cfg.acme_challenge.trim().to_ascii_lowercase();
     if challenge != "http-01" && challenge != "dns-01" {
@@ -1977,7 +2379,6 @@ mod tests {
 
     fn sample_config() -> IngressConfig {
         IngressConfig {
-            enabled: true,
             http_bind: "0.0.0.0:8080".to_string(),
             https_bind: "0.0.0.0:8443".to_string(),
             cert_mode: IngressCertMode::SelfCa,
@@ -2054,6 +2455,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            ..IngressConfig::default()
         }
     }
 
@@ -2383,8 +2785,36 @@ mod tests {
     #[test]
     fn validate_ingress_config_accepts_valid_and_rejects_invalid() {
         let mut cfg = IngressConfig::default();
-        assert!(!cfg.enabled);
         assert!(validate_ingress_config(&cfg).is_ok());
+
+        // Legacy `enabled` key in YAML/JSON is silently ignored since ingress is always on.
+        let legacy_val = webergency_stack_core::codec::json::parse_json(
+            r#"{"enabled":false,"httpBind":"0.0.0.0:8080","upstreamRetryAttempts":5,"upstreamHoldTimeoutSecs":20}"#,
+        )
+        .unwrap();
+        let parsed_legacy = IngressConfig::from_json(&legacy_val).unwrap();
+        assert_eq!(parsed_legacy.http_bind, "0.0.0.0:8080");
+        assert_eq!(parsed_legacy.upstream_retry_attempts, 5);
+        assert_eq!(parsed_legacy.upstream_hold_timeout_secs, 20);
+        assert!(parsed_legacy.to_json().get("enabled").is_none());
+        assert!(parsed_legacy.to_yaml_value().get("enabled").is_none());
+
+        // Bounds validation for IPC socket and retry/hold settings.
+        let mut bad_sock = IngressConfig::default();
+        bad_sock.control_socket = "relative/ingress.sock".to_string();
+        assert!(validate_ingress_config(&bad_sock).is_err());
+
+        let mut bad_retry = IngressConfig::default();
+        bad_retry.upstream_retry_attempts = 99;
+        assert!(validate_ingress_config(&bad_retry).is_err());
+
+        let mut bad_hold = IngressConfig::default();
+        bad_hold.upstream_hold_timeout_secs = 999;
+        assert!(validate_ingress_config(&bad_hold).is_err());
+
+        let mut bad_backoff = IngressConfig::default();
+        bad_backoff.upstream_retry_backoff_ms = 5;
+        assert!(validate_ingress_config(&bad_backoff).is_err());
 
         // Accept Atlas http:// and tcp:// passthrough
         cfg.routes = vec![
@@ -2945,5 +3375,65 @@ mod tests {
         disabled_high.tls_session_cache_ttl_secs = 99999;
         disabled_high.tls_session_cache_capacity = 99999;
         assert!(validate_security_headers(&disabled_high).is_ok());
+    }
+
+    #[test]
+    fn validate_ingress_server_name_rules() {
+        assert!(validate_ingress_server_name("example.com").is_ok());
+        assert!(validate_ingress_server_name("*.example.com").is_ok());
+        assert!(validate_ingress_server_name("app-1.sub.example.com").is_ok());
+
+        assert!(validate_ingress_server_name("").is_err());
+        assert!(validate_ingress_server_name("-bad.com").is_err());
+        assert!(validate_ingress_server_name(".bad.com").is_err());
+        assert!(validate_ingress_server_name("bad.com-").is_err());
+        assert!(validate_ingress_server_name("bad.com.").is_err());
+        assert!(validate_ingress_server_name("a..b.com").is_err());
+        assert!(validate_ingress_server_name("bad;inject.com").is_err());
+        assert!(validate_ingress_server_name("bad space.com").is_err());
+    }
+
+    #[test]
+    fn list_ingress_certs_in_dir_handles_missing_and_parses_pem_and_der() {
+        use webergency_stack_core::security::crypto::p384::P384Keypair;
+        use webergency_stack_core::security::crypto::x509::generate_self_signed_p384_cert;
+
+        let dir = std::env::temp_dir().join(format!("aether_ingress_certs_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Missing directory never panics and returns empty
+        assert!(list_ingress_certs_in_dir(&dir).is_empty());
+
+        std::fs::create_dir_all(dir.join("ca")).unwrap();
+        std::fs::create_dir_all(dir.join("acme/app.example.com")).unwrap();
+        std::fs::create_dir_all(dir.join("custom")).unwrap();
+
+        let kp = P384Keypair::generate().unwrap();
+        let (ca_der, _ca_pem) = generate_self_signed_p384_cert("Aether Test CA", &["ca.local"], &kp);
+        let (_acme_der, acme_pem) =
+            generate_self_signed_p384_cert("app.example.com", &["app.example.com"], &kp);
+        let (_custom_der, custom_pem) =
+            generate_self_signed_p384_cert("custom.example.com", &["custom.example.com"], &kp);
+
+        std::fs::write(dir.join("ca/root-ca.crt"), &ca_der).unwrap();
+        std::fs::write(dir.join("acme/app.example.com/fullchain.pem"), &acme_pem).unwrap();
+        std::fs::write(dir.join("acme/app.example.com/privkey.pem"), b"not-a-cert").unwrap();
+        std::fs::write(dir.join("acme/app.example.com/domain.txt"), b"app.example.com\n").unwrap();
+        std::fs::write(dir.join("custom/custom.example.com.pem"), &custom_pem).unwrap();
+
+        let summaries = list_ingress_certs_in_dir(&dir);
+        assert_eq!(summaries.len(), 3);
+        assert_eq!(summaries[0].mode, "acme");
+        assert_eq!(summaries[0].domain, "app.example.com");
+        assert_eq!(summaries[0].issuer.as_deref(), Some("app.example.com"));
+        assert_eq!(summaries[1].mode, "ca");
+        assert_eq!(summaries[1].domain, "ca.local");
+        assert_eq!(summaries[2].mode, "custom");
+        assert_eq!(summaries[2].domain, "custom.example.com");
+
+        // Safe best-effort no-op / scan
+        notify_ingress_reload();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

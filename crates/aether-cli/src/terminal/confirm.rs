@@ -126,9 +126,9 @@ impl ConfirmDialog {
                 let domain = prompt_state.domains.get(prompt_state.current_domain_idx)?;
                 ConfirmModalSpec {
                     min_width: 54,
-                    title: " GENERATE SSL CERTIFICATE ".to_string(),
+                    title: " GENERATE TLS CERTIFICATE ".to_string(),
                     target_name: format!("Domain: {}", domain),
-                    prompt: "Generate SSL certificate via certbot?".to_string(),
+                    prompt: "Generate TLS certificate for aether-ingress?".to_string(),
                     yes_selected: self.yes_selected,
                     on_yes: ClickAction::ConfirmChoice(true),
                     on_no: ClickAction::ConfirmChoice(false),

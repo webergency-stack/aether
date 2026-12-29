@@ -306,29 +306,28 @@ pub fn cert_covers_domain(cert_path: &str, target_domain: &str) -> bool {
 }
 
 pub fn find_cert_dir_for_domain(domain: &str) -> Option<String> {
-    let direct_path = format!("/etc/letsencrypt/live/{}/fullchain.pem", domain);
-    if std::path::Path::new(&direct_path).exists() {
-        return Some(domain.to_string());
-    }
+    let cert_storage_dir = crate::system::config::load_daemon_config()
+        .ingress
+        .cert_storage_dir;
+    find_cert_dir_in(std::path::Path::new(&cert_storage_dir), domain)
+}
 
-    if let Ok(entries) = std::fs::read_dir("/etc/letsencrypt/live") {
-        for entry in entries.flatten() {
-            if let Ok(file_type) = entry.file_type()
-                && file_type.is_dir()
-                && let Some(dir_name) = entry.file_name().to_str()
-            {
-                if dir_name == "README" {
-                    continue;
-                }
-                let cert_path = format!("/etc/letsencrypt/live/{}/cert.pem", dir_name);
-                let fullchain_path = format!("/etc/letsencrypt/live/{}/fullchain.pem", dir_name);
-                if std::path::Path::new(&cert_path).exists()
-                    && std::path::Path::new(&fullchain_path).exists()
-                    && cert_covers_domain(&cert_path, domain)
-                {
-                    return Some(dir_name.to_string());
-                }
-            }
+pub fn find_cert_dir_in(cert_root: &std::path::Path, domain: &str) -> Option<String> {
+    let target = domain.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let summaries = crate::system::ingress::list_ingress_certs_in_dir(cert_root);
+    for summary in summaries {
+        if crate::system::ingress::ingress_host_matches(&summary.domain, target)
+            || match_domain_pattern(target, &summary.domain)
+        {
+            return Some(summary.domain);
+        }
+        if let Some(ref p) = summary.path
+            && cert_covers_domain(p, target)
+        {
+            return Some(summary.domain);
         }
     }
     None
@@ -1051,7 +1050,7 @@ mod tests {
         // Reject invalid and traversal identifiers (Covers AE1)
         assert!(validate_safe_identifier("").is_err());
         assert!(validate_safe_identifier("..").is_err());
-        assert!(validate_safe_identifier("../../etc/nginx").is_err());
+        assert!(validate_safe_identifier("../../etc/hosts").is_err());
         assert!(validate_safe_identifier("foo/bar").is_err());
         assert!(validate_safe_identifier("foo\\bar").is_err());
         assert!(validate_safe_identifier("-leading-dash").is_err());
@@ -1113,7 +1112,7 @@ mod tests {
             "sbkfkv"
         );
         assert!(resolve_registered_instance_id_from_registry(&reg, "unregistered").is_err());
-        assert!(resolve_registered_instance_id_from_registry(&reg, "../../etc/nginx").is_err());
+        assert!(resolve_registered_instance_id_from_registry(&reg, "../../etc/hosts").is_err());
 
         // Managed backup path containment (Covers AE2)
         let ok_basename =

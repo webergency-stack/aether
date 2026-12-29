@@ -1964,7 +1964,7 @@ fn build_dockerfile_and_default_command(
     let dockerfile_content;
 
     if runtime_str == "web" || runtime_str == "static" {
-        // Pure static sites are served directly from host disk via Nginx; no container image is built.
+        // Pure static sites are served directly from host disk via aether-ingress; no container image is built.
         let _ = has_build_script;
         let _ = is_bun;
         default_command = Vec::new();
@@ -2216,7 +2216,7 @@ container:
     }
 
     #[test]
-    fn test_pure_static_bundle_stages_without_dockerfile_or_nginx_static() {
+    fn test_pure_static_bundle_stages_without_dockerfile_or_ingress_static() {
         let root =
             std::env::temp_dir().join(format!("aether-bundler-static-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);

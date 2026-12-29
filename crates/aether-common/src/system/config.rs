@@ -1402,7 +1402,6 @@ storage:
     #[test]
     fn aether_config_wires_ingress_roundtrip_and_validation() {
         let def = AetherConfig::default();
-        assert!(!def.ingress.enabled);
         assert!(validate_daemon_config(&def).is_ok());
 
         // Default ingress is omitted from YAML output
@@ -1428,7 +1427,7 @@ ingress:
       websocket: true
 ";
         let cfg: AetherConfig = crate::system::yaml::from_yaml_str(yaml).unwrap();
-        assert!(cfg.ingress.enabled);
+        // Legacy `enabled: true` key in YAML is accepted/ignored since ingress is always on.
         assert_eq!(
             cfg.ingress.cert_mode,
             crate::system::ingress::IngressCertMode::Acme

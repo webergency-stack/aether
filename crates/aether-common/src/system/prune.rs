@@ -13,7 +13,6 @@ use webergency_stack_core::codec::{ConfigValue, FromJson, ToJson};
 pub struct PruneOptions {
     pub dry_run: bool,
     pub prune_instances: bool,
-    pub prune_nginx: bool,
     pub prune_certs: bool,
     pub prune_containers: bool,
     pub prune_images: bool,
@@ -25,7 +24,6 @@ impl Default for PruneOptions {
         Self {
             dry_run: false,
             prune_instances: true,
-            prune_nginx: true,
             prune_certs: true,
             prune_containers: true,
             prune_images: false,
@@ -39,7 +37,6 @@ impl ToJson for PruneOptions {
         webergency_stack_core::json!({
             "dryRun": self.dry_run,
             "pruneInstances": self.prune_instances,
-            "pruneNginx": self.prune_nginx,
             "pruneCerts": self.prune_certs,
             "pruneContainers": self.prune_containers,
             "pruneImages": self.prune_images,
@@ -54,7 +51,6 @@ impl FromJson for PruneOptions {
         Ok(Self {
             dry_run: val.get_as_or("dryRun", def.dry_run),
             prune_instances: val.get_as_or("pruneInstances", def.prune_instances),
-            prune_nginx: val.get_as_or("pruneNginx", def.prune_nginx),
             prune_certs: val.get_as_or("pruneCerts", def.prune_certs),
             prune_containers: val.get_as_or("pruneContainers", def.prune_containers),
             prune_images: val.get_as_or("pruneImages", def.prune_images),
@@ -67,7 +63,6 @@ impl FromJson for PruneOptions {
 pub struct PruneResult {
     pub dry_run: bool,
     pub removed_instances: Vec<String>,
-    pub removed_nginx_configs: Vec<String>,
     pub removed_certs: Vec<String>,
     pub removed_containers: Vec<String>,
     pub removed_images: Vec<String>,
@@ -81,7 +76,6 @@ impl ToJson for PruneResult {
         webergency_stack_core::json!({
             "dryRun": self.dry_run,
             "removedInstances": self.removed_instances,
-            "removedNginxConfigs": self.removed_nginx_configs,
             "removedCerts": self.removed_certs,
             "removedContainers": self.removed_containers,
             "removedImages": self.removed_images,
@@ -97,7 +91,6 @@ impl FromJson for PruneResult {
         Ok(Self {
             dry_run: val.get_or_default("dryRun"),
             removed_instances: val.get_as_or("removedInstances", Vec::new()),
-            removed_nginx_configs: val.get_as_or("removedNginxConfigs", Vec::new()),
             removed_certs: val.get_as_or("removedCerts", Vec::new()),
             removed_containers: val.get_as_or("removedContainers", Vec::new()),
             removed_images: val.get_as_or("removedImages", Vec::new()),
@@ -195,93 +188,6 @@ pub fn prune_orphaned_instances(options: &PruneOptions, result: &mut PruneResult
     }
 }
 
-/// Prune orphaned Nginx configurations from `/etc/nginx/sites-available` and `/etc/nginx/sites-enabled`
-pub fn prune_orphaned_nginx_configs(options: &PruneOptions, result: &mut PruneResult) {
-    let active_ids = get_active_instance_ids();
-    let mut nginx_changed = false;
-
-    let available_dir = Path::new("/etc/nginx/sites-available");
-    let enabled_dir = Path::new("/etc/nginx/sites-enabled");
-
-    if !available_dir.exists() {
-        return;
-    }
-
-    if let Ok(entries) = fs::read_dir(available_dir) {
-        for entry in entries.flatten() {
-            if let Some(fname) = entry.file_name().to_str() {
-                let should_remove = if fname.starts_with("aether-temp-") && fname.ends_with(".conf")
-                {
-                    // Stale temporary config from past provisioning/ACME challenge
-                    true
-                } else if fname.starts_with("aether-") && fname.ends_with(".conf") {
-                    let id_part = &fname["aether-".len()..fname.len() - ".conf".len()];
-                    !active_ids.contains(id_part)
-                } else {
-                    false
-                };
-
-                if should_remove {
-                    result.removed_nginx_configs.push(fname.to_string());
-                    if !options.dry_run {
-                        let enabled_path = enabled_dir.join(fname);
-                        let available_path = entry.path();
-
-                        if enabled_path.exists() || fs::symlink_metadata(&enabled_path).is_ok() {
-                            let _ = fs::remove_file(&enabled_path);
-                            nginx_changed = true;
-                        }
-                        if available_path.exists() || fs::symlink_metadata(&available_path).is_ok()
-                        {
-                            let _ = fs::remove_file(&available_path);
-                            nginx_changed = true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Also check for broken or orphaned symlinks in sites-enabled
-    if enabled_dir.exists()
-        && let Ok(entries) = fs::read_dir(enabled_dir)
-    {
-        for entry in entries.flatten() {
-            if let Some(fname) = entry.file_name().to_str()
-                && (fname.starts_with("aether-") || fname.starts_with("aether-temp-"))
-                && fname.ends_with(".conf")
-                && !result.removed_nginx_configs.contains(&fname.to_string())
-            {
-                let id_part = if fname.starts_with("aether-temp-") {
-                    ""
-                } else {
-                    &fname["aether-".len()..fname.len() - ".conf".len()]
-                };
-                if id_part.is_empty() || !active_ids.contains(id_part) {
-                    result.removed_nginx_configs.push(fname.to_string());
-                    if !options.dry_run {
-                        let _ = fs::remove_file(entry.path());
-                        nginx_changed = true;
-                    }
-                }
-            }
-        }
-    }
-
-    if nginx_changed && !options.dry_run {
-        let test_status = Command::new("nginx").args(["-t"]).status();
-        if let Ok(status) = test_status {
-            if status.success() {
-                let _ = Command::new("nginx").args(["-s", "reload"]).status();
-            } else {
-                result
-                    .errors
-                    .push("Nginx config test failed after pruning; skipped reload".to_string());
-            }
-        }
-    }
-}
-
 pub fn is_protected_certificate(cert_name: &str, configured_domain: Option<&str>) -> bool {
     match configured_domain.map(str::trim).filter(|d| !d.is_empty()) {
         Some(domain) => cert_name.eq_ignore_ascii_case(domain),
@@ -289,7 +195,7 @@ pub fn is_protected_certificate(cert_name: &str, configured_domain: Option<&str>
     }
 }
 
-/// Prune SSL certificates from Certbot that are not used by any registered instance.
+/// Prune orphaned SSL certificates from `<cert_storage_dir>` not used by any registered instance.
 pub fn prune_orphaned_certificates(options: &PruneOptions, result: &mut PruneResult) {
     let active_domains = get_all_registered_domains();
     let certs = list_certificates();
@@ -484,9 +390,6 @@ pub fn prune_system(options: &PruneOptions) -> PruneResult {
     if options.prune_instances {
         prune_orphaned_instances(options, &mut result);
     }
-    if options.prune_nginx {
-        prune_orphaned_nginx_configs(options, &mut result);
-    }
     if options.prune_certs {
         prune_orphaned_certificates(options, &mut result);
     }
@@ -509,7 +412,6 @@ mod tests {
         let opts = PruneOptions::default();
         assert!(!opts.dry_run);
         assert!(opts.prune_instances);
-        assert!(opts.prune_nginx);
         assert!(opts.prune_certs);
         assert!(opts.prune_containers);
         assert!(!opts.prune_images);
@@ -520,13 +422,12 @@ mod tests {
     fn test_prune_result_serialization() {
         let mut res = PruneResult::default();
         res.removed_instances.push("inst1".to_string());
-        res.removed_nginx_configs
-            .push("aether-inst1.conf".to_string());
+        res.removed_certs.push("old.example.com".to_string());
         res.reclaimed_bytes = 1048576;
 
         let json = webergency_stack_core::codec::json::to_string(&res);
         assert!(json.contains("removedInstances"));
-        assert!(json.contains("removedNginxConfigs"));
+        assert!(json.contains("removedCerts"));
         assert!(json.contains("reclaimedBytes"));
     }
 

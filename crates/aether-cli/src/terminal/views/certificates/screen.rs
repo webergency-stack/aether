@@ -82,6 +82,10 @@ pub fn build_right_pane(
             "   \x1b[1mExpiration Date:\x1b[0m    {}",
             cert.expiration
         )));
+        lines.push(InteractiveLine::plain(format!(
+            "   \x1b[1mCertificate Store:\x1b[0m  {} (ACMEv2 / Custom / Root CA)",
+            aether_common::system::ingress::DEFAULT_CERT_STORAGE_DIR
+        )));
         lines.push(InteractiveLine::plain(String::new()));
         lines.push(InteractiveLine::plain(" \x1b[1;33mCOVERED DOMAINS\x1b[0m"));
         lines.push(InteractiveLine::plain(String::new()));
@@ -103,10 +107,10 @@ pub fn build_right_pane(
             ),
         );
         lines.push(InteractiveLine::plain(
-            "       Removes this certificate from LetsEncrypt storage using certbot.",
+            "       Removes this certificate from aether-ingress storage (ACMEv2 / Custom / Root CA).",
         ));
         lines.push(InteractiveLine::plain(
-            "       Any enabled instances using these domains will prevent this.",
+            "       Any enabled instances using these domains will prevent deletion.",
         ));
     } else {
         lines.push(InteractiveLine::plain(

@@ -66,7 +66,6 @@ impl Default for HotFileCacheConfig {
 }
 
 /// Point-in-time snapshot of [`HotFileCache`] utilization and counters.
-#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HotFileCacheStats {
     pub entries: usize,
@@ -288,7 +287,6 @@ impl HotFileCache {
     }
 
     /// Returns a snapshot of current cache occupancy and hit/eviction counters.
-    #[cfg(test)]
     pub fn stats(&self) -> HotFileCacheStats {
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         HotFileCacheStats {

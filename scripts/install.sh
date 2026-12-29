@@ -285,7 +285,7 @@ if [ "$INSTALL_SYSTEMD" -eq 1 ]; then
   if [ -n "$INGRESS_UNIT_SRC" ]; then
     sed "s|/usr/local/lib/aether/|${LIB_DIR}/|g" "$INGRESS_UNIT_SRC" > "/etc/systemd/system/${INGRESS_UNIT_NAME}.service"
     chmod 0644 "/etc/systemd/system/${INGRESS_UNIT_NAME}.service"
-    echo "Installed systemd unit to /etc/systemd/system/${INGRESS_UNIT_NAME}.service (not enabled automatically)"
+    echo "Installed systemd unit to /etc/systemd/system/${INGRESS_UNIT_NAME}.service"
   fi
 
   LOGROTATE_SRC=""
@@ -335,15 +335,13 @@ if [ "$INSTALL_SYSTEMD" -eq 1 ]; then
     systemctl daemon-reload
     systemctl enable --now "${UNIT_NAME}.service"
     echo "Enabled and started ${UNIT_NAME}.service"
+    if [ -n "$INGRESS_UNIT_SRC" ]; then
+      systemctl enable --now "${INGRESS_UNIT_NAME}.service"
+      echo "Enabled and started ${INGRESS_UNIT_NAME}.service"
+    fi
   fi
 
-  if [ -n "$INGRESS_UNIT_SRC" ]; then
-    echo "Note: ${INGRESS_UNIT_NAME}.service is installed but NOT enabled automatically (to avoid port 80/443 conflicts with nginx)."
-    echo "      To switch from nginx to built-in aether-ingress, configure 'ingress:' in /etc/${SERVICE}/aether.yml, then run:"
-    echo "        systemctl disable --now nginx && systemctl enable --now ${INGRESS_UNIT_NAME}.service"
-  fi
-
-  for dep in podman nginx certbot nft ip logrotate; do
+  for dep in podman nft ip logrotate; do
     if ! command -v "$dep" >/dev/null 2>&1; then
       echo "Note: Optional/runtime tool '${dep}' not found in PATH." >&2
     fi

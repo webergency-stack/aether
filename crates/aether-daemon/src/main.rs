@@ -175,7 +175,7 @@ pub fn load_daemon_tls_acceptor(
     let cert_chain_der: Vec<Vec<u8>> = certs.into_iter().map(|c| c.raw_der).collect();
     let keypair = parse_pkcs8_p384_pem(&key_pem).map_err(|e| {
         format!(
-            "Failed to parse PKCS#8 P-384 private key {:?}: {} (Note: direct daemon TLS in core currently supports PKCS#8 P-384 keys only, not RSA/P-256; terminate TLS with Certbot/Nginx in front of aether-daemon on loopback.)",
+            "Failed to parse PKCS#8 P-384 private key {:?}: {} (Note: direct daemon TLS in core currently supports PKCS#8 P-384 keys only, not RSA/P-256; terminate TLS with aether-ingress in front of aether-daemon on loopback.)",
             key_path, e
         )
     })?;
@@ -1804,7 +1804,9 @@ mod tests {
     #[test]
     fn test_service_allowlist_accepts_aether_and_rejects_sshd_or_flags() {
         webergency_stack_core::rt::block_on(async {
-            assert!(validate_allowed_service("nginx").is_ok());
+            assert!(validate_allowed_service("aether-ingress").is_ok());
+            assert!(validate_allowed_service("nginx").is_err());
+            assert!(validate_allowed_service("certbot").is_err());
             assert!(validate_allowed_service("podman.service").is_ok());
             assert!(validate_allowed_service("aether-worker").is_ok());
             assert!(validate_allowed_service("sshd").is_err());
@@ -1955,7 +1957,7 @@ mod tests {
                 None,
                 false,
                 Some("machine-token"),
-                Some(r#"{"id":"../../etc/nginx"}"#),
+                Some(r#"{"id":"../../etc/passwd"}"#),
             )
             .await;
             assert_eq!(
@@ -3383,7 +3385,6 @@ mod tests {
         }
 
         let mut cfg = system::AetherConfig::default();
-        cfg.ingress.enabled = true;
         cfg.ingress.cert_storage_dir = cert_dir.display().to_string();
         cfg.ingress.acme_challenge = "dns-01".to_string();
         cfg.ingress.acme_dns_provider = Some("cloudflare".to_string());

@@ -96,30 +96,77 @@ pub async fn handle_clear_certificate(Json(payload): Json<ClearCertPayload>) -> 
 
     let name = payload.name.clone();
     let name_for_task = name.clone();
-    let res = spawn_blocking( move || {
-        let cert_path = format!( "/etc/letsencrypt/live/{}/cert.pem", name_for_task );
+    let res = spawn_blocking(move || {
+        let cert_storage_dir = system::load_daemon_config().ingress.cert_storage_dir;
+        let cert_root = std::path::Path::new(&cert_storage_dir);
+        let matches: Vec<_> = system::list_ingress_certs_in_dir(cert_root)
+            .into_iter()
+            .filter(|summary| {
+                if summary.domain.eq_ignore_ascii_case(&name_for_task) {
+                    return true;
+                }
+                if let Some(ref p) = summary.path {
+                    let path = std::path::Path::new(p);
+                    if path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|stem| stem == name_for_task)
+                    {
+                        return true;
+                    }
+                    if let Some(parent) = path.parent()
+                        && parent != cert_root
+                        && parent.parent() != Some(cert_root)
+                        && parent
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|dir_name| dir_name == name_for_task)
+                    {
+                        return true;
+                    }
+                }
+                false
+            })
+            .collect();
 
-        if( !std::path::Path::new( &cert_path ).exists() )
-        {
-            return Err( format!( "Certificate '{}' does not exist", name_for_task ) );
+        if matches.is_empty() {
+            return Err(format!(
+                "Certificate '{}' does not exist in {}",
+                name_for_task, cert_storage_dir
+            ));
         }
 
-        let domains = match system::parse_cert_domains( &cert_path )
-        {
-            Some( d ) => d,
-            None => vec![name_for_task.clone()],
-        };
+        let mut domains = Vec::new();
+        for summary in &matches {
+            if let Some(ref cert_path) = summary.path
+                && let Some(parsed) = system::parse_cert_domains(cert_path)
+            {
+                for d in parsed {
+                    if !domains.contains(&d) {
+                        domains.push(d);
+                    }
+                }
+            } else if !domains.contains(&summary.domain) {
+                domains.push(summary.domain.clone());
+            }
+        }
+        if domains.is_empty() {
+            domains.push(name_for_task.clone());
+        }
 
-        if let Some( ( inst_name, matched_domain ) ) = system::check_cert_in_use_by_enabled_instance( &domains )
+        if let Some((inst_name, matched_domain)) =
+            system::check_cert_in_use_by_enabled_instance(&domains)
         {
-            return Err( format!(
+            return Err(format!(
                 "Cannot delete certificate: domain '{}' is currently in use by enabled instance '{}'.",
                 matched_domain, inst_name
-            ) );
+            ));
         }
 
-        system::delete_certificate( &name_for_task )
-    } )
+        system::delete_certificate(&name_for_task)?;
+        system::notify_ingress_reload();
+        Ok(())
+    })
     .await;
 
     match res {

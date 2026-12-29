@@ -1,6 +1,9 @@
 mod acme;
 mod cache;
 mod certs;
+mod coordinator;
+mod h2;
+mod hpack;
 mod proxy;
 mod sni;
 mod static_files;
@@ -8,7 +11,7 @@ mod static_files;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
 use aether_common::system::config::{AetherConfig, get_config_path, validate_daemon_config};
@@ -21,13 +24,14 @@ use webergency_stack_core::net::tls::{
     TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
     TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256, TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
     TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-    TlsAcceptor, TlsServerConfig,
+    TlsAcceptor, TlsIdentityKey, TlsServerConfig,
 };
 use webergency_stack_core::rt;
 
 use crate::acme::{ACME_RENEWAL_CHECK_INTERVAL_SECS, new_challenge_store, renew_domains_once};
 use crate::cache::{HotFileCache, HotFileCacheConfig};
 use crate::certs::IngressCertResolver;
+use crate::coordinator::{IngressCoordinator, run_control_server};
 use crate::proxy::{ConnStream, ProxyConfig, RouteTable, handle_http_connection};
 use crate::sni::{peek_client_hello_sni, relay_tcp_bidirectional};
 
@@ -38,6 +42,7 @@ pub(crate) fn build_tls_server_config(
     sec: &IngressSecurityHeaders,
 ) -> TlsServerConfig {
     let mut tls_cfg = TlsServerConfig::new(boot_chain, boot_key)
+        .with_alpn_protocols(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
         .with_tls12(sec.tls_allow_v12)
         .with_prefer_server_ciphers(sec.tls_prefer_server_ciphers)
         .with_tls12_cipher_suites(vec![
@@ -74,13 +79,66 @@ pub(crate) fn build_tls_server_config(
     tls_cfg
 }
 
-static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Maximum duration to wait for active client connections to drain on SIGTERM/SIGINT.
+const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TlsPolicySnapshot {
+    pub tls_allow_v12: bool,
+    pub tls_prefer_server_ciphers: bool,
+    pub tls_session_resumption: bool,
+    pub tls_session_cache_ttl_secs: u64,
+    pub tls_session_cache_capacity: usize,
+}
+
+impl TlsPolicySnapshot {
+    pub(crate) fn from_security(sec: &IngressSecurityHeaders) -> Self {
+        Self {
+            tls_allow_v12: sec.tls_allow_v12,
+            tls_prefer_server_ciphers: sec.tls_prefer_server_ciphers,
+            tls_session_resumption: sec.tls_session_resumption,
+            tls_session_cache_ttl_secs: sec.tls_session_cache_ttl_secs,
+            tls_session_cache_capacity: sec.tls_session_cache_capacity,
+        }
+    }
+}
+
+/// Rebuilds and atomically swaps `TlsAcceptor` ONLY when TLS policy toggles changed,
+/// preserving live TLS 1.2/1.3 session caches during route/cert/header-only reloads.
+pub(crate) fn maybe_reload_tls_acceptor(
+    acceptor_lock: &RwLock<Arc<TlsAcceptor>>,
+    policy_lock: &Mutex<TlsPolicySnapshot>,
+    boot_chain: &[Vec<u8>],
+    boot_key: &TlsIdentityKey,
+    resolver: Option<Arc<dyn ServerCertResolver>>,
+    sec: &IngressSecurityHeaders,
+) -> bool {
+    let next = TlsPolicySnapshot::from_security(sec);
+    let mut current = policy_lock.lock().unwrap_or_else(|p| p.into_inner());
+    if *current == next {
+        return false;
+    }
+    let new_cfg = build_tls_server_config(boot_chain.to_vec(), boot_key.clone(), resolver, sec);
+    *acceptor_lock.write().unwrap_or_else(|p| p.into_inner()) =
+        Arc::new(TlsAcceptor::new(new_cfg));
+    *current = next;
+    true
+}
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static RELOAD_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+const SIGHUP: i32 = 1;
 const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
 
 extern "C" fn handle_signal(_sig: i32) {
     SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+extern "C" fn handle_reload_signal(_sig: i32) {
+    // Async-signal-safe: single atomic flag flip, zero allocations or syscalls.
+    RELOAD_REQUESTED.store(true, Ordering::Release);
 }
 
 #[cfg(unix)]
@@ -89,6 +147,7 @@ fn install_signal_handlers() {
         fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
     }
     unsafe {
+        let _ = signal(SIGHUP, handle_reload_signal);
         let _ = signal(SIGINT, handle_signal);
         let _ = signal(SIGTERM, handle_signal);
     }
@@ -159,9 +218,29 @@ fn registry_path_for(config: &AetherConfig) -> (PathBuf, PathBuf) {
 
 fn print_check_summary(cfg: &AetherConfig, table: &RouteTable) {
     println!("Config OK");
-    println!("  enabled: {}", cfg.ingress.enabled);
     println!("  http_bind: {}", cfg.ingress.http_bind);
     println!("  https_bind: {}", cfg.ingress.https_bind);
+    println!("  control_socket: {}", cfg.ingress.control_socket);
+    println!(
+        "  upstream_connect_timeout_ms: {}",
+        cfg.ingress.upstream_connect_timeout_ms
+    );
+    println!(
+        "  upstream_retry_attempts: {}",
+        cfg.ingress.upstream_retry_attempts
+    );
+    println!(
+        "  upstream_retry_backoff_ms: {}",
+        cfg.ingress.upstream_retry_backoff_ms
+    );
+    println!(
+        "  upstream_hold_timeout_secs: {}",
+        cfg.ingress.upstream_hold_timeout_secs
+    );
+    println!(
+        "  upstream_max_held_requests: {}",
+        cfg.ingress.upstream_max_held_requests
+    );
     println!("  cert_mode: {}", cfg.ingress.cert_mode.as_str());
     println!("  cert_storage_dir: {}", cfg.ingress.cert_storage_dir);
     println!("  custom_certs: {}", cfg.ingress.custom_certs.len());
@@ -211,17 +290,21 @@ async fn run_server(
 ) -> Result<(), String> {
     let resolver = Arc::new(IngressCertResolver::new(&initial_cfg.ingress)?);
     let challenge_store = new_challenge_store();
-    let routes = Arc::new(RwLock::new(Arc::new(initial_table)));
-    let live_cfg = Arc::new(RwLock::new(initial_cfg.clone()));
     let hot_cache = Arc::new(HotFileCache::from_security(&initial_cfg.ingress.security));
+    let coordinator = Arc::new(IngressCoordinator::new(initial_table, Arc::clone(&hot_cache)));
+    let live_cfg = Arc::new(RwLock::new(initial_cfg.clone()));
 
     let http_bind = initial_cfg.ingress.http_bind.clone();
     let https_bind = initial_cfg.ingress.https_bind.clone();
-
-    let http_listener = AsyncTcpListener::bind(&http_bind)
-        .map_err(|e| format!("Failed binding HTTP listener '{}': {}", http_bind, e))?;
-    let https_listener = AsyncTcpListener::bind(&https_bind)
-        .map_err(|e| format!("Failed binding HTTPS listener '{}': {}", https_bind, e))?;
+    let control_socket_path = {
+        if let Ok(env_path) = std::env::var("AETHER_INGRESS_SOCKET")
+            && !env_path.trim().is_empty()
+        {
+            PathBuf::from(env_path.trim())
+        } else {
+            PathBuf::from(&initial_cfg.ingress.control_socket)
+        }
+    };
 
     // Bootstrap default fallback identity for TlsServerConfig; actual SNI resolution
     // is handled dynamically by IngressCertResolver.
@@ -229,12 +312,100 @@ async fn run_server(
         .mint_self_ca_cert("localhost")
         .or_else(|_| Err("Failed initializing TLS bootstrap identity".to_string()))?;
     let tls_cfg = build_tls_server_config(
-        boot_chain,
+        boot_chain.clone(),
         (*boot_key).clone(),
         Some(Arc::clone(&resolver) as Arc<dyn ServerCertResolver>),
         &initial_cfg.ingress.security,
     );
-    let tls_acceptor = Arc::new(TlsAcceptor::new(tls_cfg));
+    let tls_acceptor = Arc::new(RwLock::new(Arc::new(TlsAcceptor::new(tls_cfg))));
+    let tls_policy = Arc::new(Mutex::new(TlsPolicySnapshot::from_security(
+        &initial_cfg.ingress.security,
+    )));
+
+    let reload_fn: Arc<dyn Fn(Option<String>, bool) -> usize + Send + Sync> = {
+        let cfg_path = config_path.clone();
+        let cfg_state = Arc::clone(&live_cfg);
+        let coord_state = Arc::clone(&coordinator);
+        let resolver_state = Arc::clone(&resolver);
+        let hot_cache_state = Arc::clone(&hot_cache);
+        let acceptor_state = Arc::clone(&tls_acceptor);
+        let policy_state = Arc::clone(&tls_policy);
+        let boot_chain_state = boot_chain.clone();
+        let boot_key_state = (*boot_key).clone();
+        Arc::new(move |reason: Option<String>, wake: bool| {
+            match load_config_from_path(&cfg_path) {
+                Ok(updated) => {
+                    if let Err(e) = resolver_state.update_config(&updated.ingress) {
+                        eprintln!("[aether-ingress] cert reload error: {}", e);
+                    }
+                    hot_cache_state.reconfigure(HotFileCacheConfig::from_security(
+                        &updated.ingress.security,
+                    ));
+                    if maybe_reload_tls_acceptor(
+                        &acceptor_state,
+                        &policy_state,
+                        &boot_chain_state,
+                        &boot_key_state,
+                        Some(Arc::clone(&resolver_state) as Arc<dyn ServerCertResolver>),
+                        &updated.ingress.security,
+                    ) {
+                        eprintln!(
+                            "[aether-ingress] hot-reloaded TLS policy (tls12={}, prefer_server_ciphers={}, resumption={})",
+                            updated.ingress.security.tls_allow_v12,
+                            updated.ingress.security.tls_prefer_server_ciphers,
+                            updated.ingress.security.tls_session_resumption
+                        );
+                    }
+                    *cfg_state.write().unwrap_or_else(|p| p.into_inner()) = updated;
+                }
+                Err(e) => eprintln!("[aether-ingress] config reload skipped: {}", e),
+            }
+            let cur_cfg_snap = cfg_state
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let (inst_dir, reg_path) = registry_path_for(&cur_cfg_snap);
+            let new_table = Arc::new(RouteTable::build(&cur_cfg_snap, &inst_dir, &reg_path));
+            let woken = if wake {
+                coord_state.replace_routes(new_table)
+            } else {
+                coord_state.replace_routes_quiet(new_table);
+                0
+            };
+            let reloaded_custom = resolver_state.reload_custom_certs_if_changed();
+            if reloaded_custom > 0 {
+                eprintln!(
+                    "[aether-ingress] hot-reloaded {} custom certificate(s)",
+                    reloaded_custom
+                );
+            }
+            if let Some(ref r) = reason {
+                eprintln!(
+                    "[aether-ingress] reload completed (reason={}, woken={})",
+                    r, woken
+                );
+            }
+            woken
+        })
+    };
+
+    let certs_fn: Arc<dyn Fn(&[String]) + Send + Sync> = {
+        let resolver_state = Arc::clone(&resolver);
+        Arc::new(move |_domains: &[String]| {
+            let reloaded = resolver_state.reload_custom_certs_if_changed();
+            if reloaded > 0 {
+                eprintln!(
+                    "[aether-ingress] IPC hot-reloaded {} custom certificate(s)",
+                    reloaded
+                );
+            }
+        })
+    };
+
+    let http_listener = AsyncTcpListener::bind(&http_bind)
+        .map_err(|e| format!("Failed binding HTTP listener '{}': {}", http_bind, e))?;
+    let https_listener = AsyncTcpListener::bind(&https_bind)
+        .map_err(|e| format!("Failed binding HTTPS listener '{}': {}", https_bind, e))?;
 
     let cert_summaries = resolver.list_cert_summaries();
     eprintln!(
@@ -245,45 +416,56 @@ async fn run_server(
         cert_summaries.len()
     );
 
-    // 1. Hot-reload watcher for aether.yml, instances.json, and custom PEM mtimes
+    // 0. Framed Unix-domain-socket control server (daemon <-> ingress IPC)
+    #[cfg(unix)]
+    {
+        let sock_path = control_socket_path.clone();
+        let coord_ipc = Arc::clone(&coordinator);
+        let reload_ipc = Arc::clone(&reload_fn);
+        let certs_ipc = Arc::clone(&certs_fn);
+        rt::spawn(async move {
+            if let Err(e) =
+                run_control_server(sock_path, coord_ipc, reload_ipc, certs_ipc, &SHUTDOWN_REQUESTED)
+                    .await
+            {
+                eprintln!("[aether-ingress] control socket error: {}", e);
+            }
+        });
+    }
+
+    // 1. Hot-reload watcher for SIGHUP (<50ms) and routine aether.yml/instances.json/PEM mtime checks (2s)
     {
         let cfg_path = config_path.clone();
         let cfg_state = Arc::clone(&live_cfg);
-        let routes_state = Arc::clone(&routes);
+        let coord_state = Arc::clone(&coordinator);
         let resolver_state = Arc::clone(&resolver);
-        let hot_cache_state = Arc::clone(&hot_cache);
+        let reload_watch = Arc::clone(&reload_fn);
         rt::spawn(async move {
             let mut last_cfg_mtime = file_mtime(&cfg_path);
             let (_, init_reg) = registry_path_for(&initial_cfg);
             let mut last_reg_mtime = file_mtime(&init_reg);
+            let mut ticks: u32 = 0;
 
             while !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
-                rt::sleep(Duration::from_secs(2)).await;
+                rt::sleep(Duration::from_millis(50)).await;
+                ticks = ticks.wrapping_add(1);
+                let sighup = RELOAD_REQUESTED.swap(false, Ordering::AcqRel);
+                if !sighup && ticks % 40 != 0 {
+                    continue;
+                }
 
                 let cur_cfg_mtime = file_mtime(&cfg_path);
-                let mut rebuild = false;
+                let mut rebuild = sighup;
                 if cur_cfg_mtime != last_cfg_mtime {
                     last_cfg_mtime = cur_cfg_mtime;
-                    match load_config_from_path(&cfg_path) {
-                        Ok(updated) => {
-                            if let Err(e) = resolver_state.update_config(&updated.ingress) {
-                                eprintln!("[aether-ingress] cert reload error: {}", e);
-                            }
-                            hot_cache_state.reconfigure(HotFileCacheConfig::from_security(
-                                &updated.ingress.security,
-                            ));
-                            *cfg_state.write().unwrap_or_else(|p| p.into_inner()) = updated;
-                            rebuild = true;
-                        }
-                        Err(e) => eprintln!("[aether-ingress] config reload skipped: {}", e),
-                    }
+                    rebuild = true;
                 }
 
                 let cur_cfg_snap = cfg_state
                     .read()
                     .unwrap_or_else(|p| p.into_inner())
                     .clone();
-                let (inst_dir, reg_path) = registry_path_for(&cur_cfg_snap);
+                let (_, reg_path) = registry_path_for(&cur_cfg_snap);
                 let cur_reg_mtime = file_mtime(&reg_path);
                 if cur_reg_mtime != last_reg_mtime {
                     last_reg_mtime = cur_reg_mtime;
@@ -291,16 +473,27 @@ async fn run_server(
                 }
 
                 if rebuild {
-                    let new_table = Arc::new(RouteTable::build(&cur_cfg_snap, &inst_dir, &reg_path));
-                    *routes_state.write().unwrap_or_else(|p| p.into_inner()) = new_table;
-                }
-
-                let reloaded_custom = resolver_state.reload_custom_certs_if_changed();
-                if reloaded_custom > 0 {
-                    eprintln!(
-                        "[aether-ingress] hot-reloaded {} custom certificate(s)",
-                        reloaded_custom
-                    );
+                    let reason = if sighup {
+                        Some("sighup".to_string())
+                    } else {
+                        None
+                    };
+                    let woken = reload_watch(reason, true);
+                    if sighup {
+                        eprintln!(
+                            "[aether-ingress] SIGHUP instant reload completed (rev={}, woken={})",
+                            coord_state.control_rev(),
+                            woken
+                        );
+                    }
+                } else {
+                    let reloaded_custom = resolver_state.reload_custom_certs_if_changed();
+                    if reloaded_custom > 0 {
+                        eprintln!(
+                            "[aether-ingress] hot-reloaded {} custom certificate(s)",
+                            reloaded_custom
+                        );
+                    }
                 }
             }
         });
@@ -309,7 +502,7 @@ async fn run_server(
     // 2. ACME renewal background task (checks every 6h)
     {
         let cfg_state = Arc::clone(&live_cfg);
-        let routes_state = Arc::clone(&routes);
+        let coord_state = Arc::clone(&coordinator);
         let resolver_state = Arc::clone(&resolver);
         let chall_state = Arc::clone(&challenge_store);
         rt::spawn(async move {
@@ -320,10 +513,7 @@ async fn run_server(
                     .ingress
                     .clone();
                 if matches!(cfg_snap.cert_mode, IngressCertMode::Acme | IngressCertMode::Auto) {
-                    let domains = routes_state
-                        .read()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .acme_domains();
+                    let domains = coord_state.routes_snapshot().acme_domains();
                     let count =
                         renew_domains_once(&cfg_snap, &resolver_state, &chall_state, &domains).await;
                     if count > 0 {
@@ -344,29 +534,30 @@ async fn run_server(
     // 3. Plain HTTP (:80) listener task (ACME HTTP-01 + optional redirect to HTTPS)
     {
         let cfg_state = Arc::clone(&live_cfg);
-        let routes_state = Arc::clone(&routes);
+        let coord_state = Arc::clone(&coordinator);
         let chall_state = Arc::clone(&challenge_store);
         let hot_cache_state = Arc::clone(&hot_cache);
         rt::spawn(async move {
             while !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
-                match rt::timeout(Duration::from_secs(1), http_listener.accept()).await {
+                match rt::timeout(Duration::from_millis(250), http_listener.accept()).await {
                     Ok(Ok((sock, peer))) => {
-                        let table = Arc::clone(&routes_state.read().unwrap_or_else(|p| p.into_inner()));
+                        let coord = Arc::clone(&coord_state);
                         let chall = Arc::clone(&chall_state);
                         let pcfg = {
                             let c = cfg_state.read().unwrap_or_else(|p| p.into_inner());
-                            ProxyConfig {
-                                redirect_http_to_https: c.ingress.redirect_http_to_https,
-                                hsts_max_age: c.ingress.security.hsts_max_age,
-                                hot_cache: Arc::clone(&hot_cache_state),
-                            }
+                            ProxyConfig::from_ingress(
+                                &c.ingress,
+                                Arc::clone(&hot_cache_state),
+                                c.ingress.redirect_http_to_https,
+                            )
                         };
                         rt::spawn(async move {
+                            let _conn_guard = coord.track_connection();
                             handle_http_connection(
                                 ConnStream::Tcp(sock),
                                 peer.ip().to_string(),
                                 false,
-                                table,
+                                coord,
                                 chall,
                                 pcfg,
                             )
@@ -385,23 +576,20 @@ async fn run_server(
 
     // 4. HTTPS (:443) SNI listener loop (L4 passthrough OR L7 TLS termination)
     while !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
-        match rt::timeout(Duration::from_secs(1), https_listener.accept()).await {
+        match rt::timeout(Duration::from_millis(250), https_listener.accept()).await {
             Ok(Ok((sock, peer))) => {
-                let table = Arc::clone(&routes.read().unwrap_or_else(|p| p.into_inner()));
-                let acceptor = Arc::clone(&tls_acceptor);
+                let coord = Arc::clone(&coordinator);
+                let acceptor = Arc::clone(&tls_acceptor.read().unwrap_or_else(|p| p.into_inner()));
                 let chall = Arc::clone(&challenge_store);
                 let pcfg = {
                     let c = live_cfg.read().unwrap_or_else(|p| p.into_inner());
-                    ProxyConfig {
-                        redirect_http_to_https: false,
-                        hsts_max_age: c.ingress.security.hsts_max_age,
-                        hot_cache: Arc::clone(&hot_cache),
-                    }
+                    ProxyConfig::from_ingress(&c.ingress, Arc::clone(&hot_cache), false)
                 };
                 rt::spawn(async move {
+                    let _conn_guard = coord.track_connection();
                     let sni = peek_client_hello_sni(&sock, Duration::from_secs(3)).await;
                     if let Some(ref host) = sni
-                        && let Some(target) = table.tls_passthrough_target(host)
+                        && let Some(target) = coord.routes_snapshot().tls_passthrough_target(host)
                     {
                         if let Err(e) = relay_tcp_bidirectional(sock, &target).await {
                             eprintln!(
@@ -414,15 +602,27 @@ async fn run_server(
 
                     match acceptor.accept(sock).await {
                         Ok(tls_stream) => {
-                            handle_http_connection(
-                                ConnStream::Tls(tls_stream),
-                                peer.ip().to_string(),
-                                true,
-                                table,
-                                chall,
-                                pcfg,
-                            )
-                            .await;
+                            if tls_stream.negotiated_alpn.as_deref() == Some(b"h2") {
+                                h2::handle_h2_connection(
+                                    ConnStream::Tls(tls_stream),
+                                    peer.ip().to_string(),
+                                    true,
+                                    coord,
+                                    chall,
+                                    pcfg,
+                                )
+                                .await;
+                            } else {
+                                handle_http_connection(
+                                    ConnStream::Tls(tls_stream),
+                                    peer.ip().to_string(),
+                                    true,
+                                    coord,
+                                    chall,
+                                    pcfg,
+                                )
+                                .await;
+                            }
                         }
                         Err(e) => {
                             eprintln!("[aether-ingress] TLS accept error from {}: {}", peer, e);
@@ -438,6 +638,18 @@ async fn run_server(
         }
     }
 
+    drop(https_listener);
+    coordinator.begin_shutdown();
+    let active = coordinator.active_connections();
+    if active > 0 {
+        eprintln!(
+            "[aether-ingress] draining {} active connection(s) (timeout={}s)...",
+            active,
+            GRACEFUL_DRAIN_TIMEOUT.as_secs()
+        );
+        let remaining = coordinator.wait_for_drain(GRACEFUL_DRAIN_TIMEOUT).await;
+        eprintln!("[aether-ingress] drain complete (remaining={})", remaining);
+    }
     eprintln!("[aether-ingress] shutting down cleanly");
     Ok(())
 }
@@ -699,5 +911,72 @@ mod tests {
             assert!(!r2, "TLS 1.2 must not resume when tls_session_resumption=false");
             assert!(!out2.contains("Reused, TLSv1.2"), "unexpected TLS 1.2 reuse:\n{}", out2);
         }
+    }
+
+    #[test]
+    fn live_tls_policy_reload_swaps_only_on_policy_change() {
+        let kp = P256Keypair::generate().unwrap();
+        let (cert_der, _) = generate_self_signed_p256_cert("localhost", &["localhost"], &kp);
+        let boot_chain = vec![cert_der];
+        let boot_key = TlsIdentityKey::from(kp);
+
+        let mut sec = IngressSecurityHeaders::default();
+        sec.tls_allow_v12 = true;
+        sec.tls_session_resumption = true;
+
+        let initial_cfg =
+            build_tls_server_config(boot_chain.clone(), boot_key.clone(), None, &sec);
+        let initial_arc = Arc::new(TlsAcceptor::new(initial_cfg));
+        let acceptor_lock = RwLock::new(Arc::clone(&initial_arc));
+        let policy_lock = Mutex::new(TlsPolicySnapshot::from_security(&sec));
+
+        // Non-TLS change (e.g. referrer_policy / HSTS) must NOT swap acceptor or drop session cache.
+        let mut sec_non_tls = sec.clone();
+        sec_non_tls.hsts_max_age = 3600;
+        sec_non_tls.referrer_policy = Some("no-referrer".to_string());
+        assert!(!maybe_reload_tls_acceptor(
+            &acceptor_lock,
+            &policy_lock,
+            &boot_chain,
+            &boot_key,
+            None,
+            &sec_non_tls,
+        ));
+        assert!(Arc::ptr_eq(
+            &initial_arc,
+            &acceptor_lock.read().unwrap(),
+        ));
+
+        // TLS policy toggle MUST rebuild and swap acceptor.
+        let mut sec_tls_changed = sec_non_tls.clone();
+        sec_tls_changed.tls_allow_v12 = false;
+        sec_tls_changed.tls_session_resumption = false;
+        assert!(maybe_reload_tls_acceptor(
+            &acceptor_lock,
+            &policy_lock,
+            &boot_chain,
+            &boot_key,
+            None,
+            &sec_tls_changed,
+        ));
+        assert!(!Arc::ptr_eq(
+            &initial_arc,
+            &acceptor_lock.read().unwrap(),
+        ));
+        let snap = policy_lock.lock().unwrap().clone();
+        assert!(!snap.tls_allow_v12);
+        assert!(!snap.tls_session_resumption);
+
+        // Repeating the same TLS policy must be a no-op again.
+        let second_arc = Arc::clone(&acceptor_lock.read().unwrap());
+        assert!(!maybe_reload_tls_acceptor(
+            &acceptor_lock,
+            &policy_lock,
+            &boot_chain,
+            &boot_key,
+            None,
+            &sec_tls_changed,
+        ));
+        assert!(Arc::ptr_eq(&second_arc, &acceptor_lock.read().unwrap()));
     }
 }

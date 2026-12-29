@@ -423,56 +423,16 @@ pub fn remove_instance(instance_id: &str) -> Result<(), String> {
         save_instance_registry(&registry);
     }
 
-    // 7. Remove nginx config files for this instance
-    let available_path = format!("/etc/nginx/sites-available/aether-{}.conf", instance_id);
-    let enabled_path = format!("/etc/nginx/sites-enabled/aether-{}.conf", instance_id);
-    let mut nginx_changed = false;
-
-    if std::fs::symlink_metadata(&enabled_path).is_ok() {
-        if let Err(e) = std::fs::remove_file(&enabled_path) {
-            log_aether_event(
-                instance_id,
-                &format!("Failed to remove enabled nginx config: {}", e),
-            );
-        } else {
-            nginx_changed = true;
-        }
-    }
-    if std::fs::symlink_metadata(&available_path).is_ok() {
-        if let Err(e) = std::fs::remove_file(&available_path) {
-            log_aether_event(
-                instance_id,
-                &format!("Failed to remove available nginx config: {}", e),
-            );
-        } else {
-            nginx_changed = true;
-        }
-    }
-    if nginx_changed {
-        log_aether_event(
+    // 7. Notify native ingress that instance domains are stopped & reload routes
+    if !configured_domains.is_empty() {
+        crate::system::ingress_ipc::notify_ingress_service_state(
             instance_id,
-            "Nginx config files deleted. Reloading Nginx...",
+            &configured_domains,
+            crate::system::ingress_ipc::IngressServiceState::Stopped,
+            &[],
         );
-        let reload_status = std::process::Command::new("nginx")
-            .args(["-s", "reload"])
-            .status();
-        match reload_status {
-            Ok(status) if status.success() => {
-                log_aether_event(instance_id, "Nginx reloaded successfully.");
-            }
-            Ok(status) => {
-                log_aether_event(
-                    instance_id,
-                    &format!("Nginx reload exited with error status: {}", status),
-                );
-            }
-            Err(e) => {
-                log_aether_event(
-                    instance_id,
-                    &format!("Failed to execute nginx reload command: {}", e),
-                );
-            }
-        }
+    } else {
+        crate::system::ingress::notify_ingress_reload();
     }
 
     // 8. Clean up unshared SSL certificates
@@ -777,33 +737,30 @@ pub fn update_instance_reconciled_with_progress(
     if is_pure_static {
         let activate_res =
             crate::system::static_assets::activate_static_release(instance_id, new_version);
-        let nginx_ok = if activate_res.is_ok() {
-            let reg_now = load_instance_registry();
-            if let Some(sb) = reg_now.get(instance_id).and_then(|e| e.sandbox.as_ref()) {
-                if let Some(conf) =
-                    crate::system::nginx::generate_nginx_config_for_sandbox(instance_id, sb, &[])
-                {
-                    crate::system::nginx::setup_nginx_proxy(instance_id, &conf)
-                } else {
-                    true
-                }
-            } else {
-                false
-            }
-        } else {
-            false
-        };
 
-        if activate_res.is_ok() && nginx_ok {
+        if activate_res.is_ok() {
             let mut reg_ok = load_instance_registry();
-            if let Some(e) = reg_ok.get_mut(instance_id) {
+            let ready_entry = if let Some(e) = reg_ok.get_mut(instance_id) {
                 let now_iso = get_current_iso_time();
                 e.enabled = true;
                 e.events.started = Some(now_iso.clone());
                 e.events.stopped = None;
                 e.events.updated = now_iso;
                 e.health_status = Some("HEALTHY".to_string());
+                let cloned = e.clone();
                 save_instance_registry(&reg_ok);
+                Some(cloned)
+            } else {
+                None
+            };
+            if let Some(ref e) = ready_entry {
+                crate::system::ingress_ipc::notify_instance_service_state(
+                    instance_id,
+                    e,
+                    crate::system::ingress_ipc::IngressServiceState::Ready,
+                );
+            } else {
+                crate::system::ingress::notify_ingress_reload();
             }
             let _ = crate::system::static_assets::prune_static_releases(instance_id, 3);
             report(
@@ -817,7 +774,7 @@ pub fn update_instance_reconciled_with_progress(
         } else {
             let reason = activate_res
                 .err()
-                .unwrap_or_else(|| "Nginx reload failed".to_string());
+                .unwrap_or_else(|| "Failed to activate static release".to_string());
             let _ = crate::system::static_assets::rollback_static_release(instance_id, &old_version);
             crate::system::static_assets::cleanup_staged_static_release(instance_id, new_version);
 

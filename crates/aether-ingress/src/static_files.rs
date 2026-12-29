@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use aether_common::system::ingress::IngressSecurityHeaders;
+use webergency_stack_core::codec::compress::brotli::brotli_compress;
 use webergency_stack_core::codec::compress::deflate::gzip_compress;
 use webergency_stack_core::codec::compress::zstd::zstd_compress;
 
@@ -135,7 +136,7 @@ pub fn mime_type_for_path(path: &Path) -> &'static str {
 }
 
 /// Returns `true` if `mime` (ignoring parameters like `; charset=utf-8`) is eligible
-/// for dynamic `zstd`/`gzip` compression.
+/// for dynamic `zstd`/`br`/`gzip` compression.
 pub fn is_compressible_mime(mime: &str) -> bool {
     let base = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     base.starts_with("text/")
@@ -157,22 +158,25 @@ pub fn is_compressible_mime(mime: &str) -> bool {
 
 /// Negotiates a dynamic compression encoding from `Accept-Encoding`.
 ///
-/// Honors `q=0` exclusions and prefers `zstd` over `gzip`.
+/// Honors `q=0` exclusions and `q=` weights; ties break in server preference
+/// order: `zstd` -> `br` -> `gzip`.
 pub fn negotiate_dynamic_encoding(accept_encoding: Option<&str>) -> Option<&'static str> {
     let hdr = accept_encoding?;
-    if accept_encoding_allows(hdr, "zstd") {
-        Some("zstd")
-    } else if accept_encoding_allows(hdr, "gzip") {
-        Some("gzip")
-    } else {
-        None
+    let mut best: Option<(&'static str, f32)> = None;
+    for enc in ["zstd", "br", "gzip"] {
+        let q = accept_encoding_quality(hdr, enc);
+        if q > 0.0 && best.is_none_or(|(_, best_q)| q > best_q) {
+            best = Some((enc, q));
+        }
     }
+    best.map(|(enc, _)| enc)
 }
 
-/// Compresses `data` using the pure-Rust `core` codec for `"zstd"` or `"gzip"`.
+/// Compresses `data` using the pure-Rust `core` codec for `"zstd"`, `"br"`, or `"gzip"`.
 pub fn compress_bytes(data: &[u8], encoding: &str) -> Option<Vec<u8>> {
     match encoding {
         "zstd" => Some(zstd_compress(data)),
+        "br" => Some(brotli_compress(data)),
         "gzip" => Some(gzip_compress(data)),
         _ => None,
     }
@@ -458,7 +462,7 @@ fn if_range_matches(if_range: &str, etag: &str, last_modified: &str, mtime_secs:
     }
 }
 
-fn accept_encoding_allows(accept_encoding: &str, target: &str) -> bool {
+fn accept_encoding_quality(accept_encoding: &str, target: &str) -> f32 {
     for part in accept_encoding.split(',') {
         let mut segs = part.split(';');
         let enc = segs.next().unwrap_or("").trim().to_ascii_lowercase();
@@ -470,14 +474,14 @@ fn accept_encoding_allows(accept_encoding: &str, target: &str) -> bool {
             let p = param.trim().to_ascii_lowercase();
             if let Some(q_val) = p.strip_prefix("q=") {
                 quality = match q_val.trim().parse::<f32>() {
-                    Ok(parsed) if parsed.is_finite() => parsed,
+                    Ok(parsed) if parsed.is_finite() => parsed.clamp(0.0, 1.0),
                     _ => 0.0,
                 };
             }
         }
-        return quality > 0.0;
+        return quality;
     }
-    false
+    0.0
 }
 
 struct SidecarCandidate {
@@ -646,7 +650,7 @@ pub fn serve_static_request(
 
 /// Serves a static HTTP GET or HEAD request from `static_root` with optional
 /// [`HotFileCache`], pre-compressed sidecar negotiation (`.zst` -> `.br` -> `.gz`),
-/// dynamic `zstd`/`gzip` compression, and 64 KiB disk-streaming fallback.
+/// dynamic `zstd`/`br`/`gzip` compression, and 64 KiB disk-streaming fallback.
 pub fn serve_static_request_with_cache(
     static_root: &Path,
     req_path: &str,
@@ -710,21 +714,26 @@ pub fn serve_static_request_with_cache(
     let accept_enc_opt = header_value(headers, "Accept-Encoding");
     let accept_enc = accept_enc_opt.unwrap_or("");
     let mut any_sidecar_exists = false;
-    let mut chosen_sidecar: Option<(PathBuf, &'static str, &'static str)> = None;
+    let mut chosen_sidecar: Option<(PathBuf, &'static str, &'static str, f32)> = None;
     if !already_compressed {
         for cand in SIDECAR_ORDER {
             if let Some(sc_path) = safe_sidecar_path(&canonical_root, &base_file_path, cand.file_ext)
             {
                 any_sidecar_exists = true;
-                if !has_range
-                    && chosen_sidecar.is_none()
-                    && accept_encoding_allows(accept_enc, cand.encoding)
-                {
-                    chosen_sidecar = Some((sc_path, cand.encoding, cand.etag_suffix));
+                if !has_range {
+                    let q = accept_encoding_quality(accept_enc, cand.encoding);
+                    if q > 0.0
+                        && chosen_sidecar
+                            .as_ref()
+                            .is_none_or(|(_, _, _, best_q)| q > *best_q)
+                    {
+                        chosen_sidecar = Some((sc_path, cand.encoding, cand.etag_suffix, q));
+                    }
                 }
             }
         }
     }
+    let chosen_sidecar = chosen_sidecar.map(|(p, e, s, _)| (p, e, s));
 
     let sec = &opts.security;
     let cache_control: Option<String> = if is_html {
@@ -1343,6 +1352,18 @@ mod tests {
         assert!(header_value(&rg.headers, "ETag").unwrap().ends_with("-gz\""));
         assert_eq!(rg.body.read_all_bytes().unwrap(), b"gz-bytes");
 
+        // Explicit q-weights override server preference order (br;q=1.0 beats zstd;q=0.5).
+        let rq = serve_static_request(
+            &root,
+            "/bundle.js",
+            "GET",
+            &[("Accept-Encoding".to_string(), "br;q=1.0, zstd;q=0.5".to_string())],
+            &opts,
+        );
+        assert_eq!(header_value(&rq.headers, "Content-Encoding"), Some("br"));
+        assert!(header_value(&rq.headers, "ETag").unwrap().ends_with("-br\""));
+        assert_eq!(rq.body.read_all_bytes().unwrap(), b"br-bytes-1");
+
         // No matching Accept-Encoding still emits Vary: Accept-Encoding.
         let r_plain = serve_static_request(&root, "/bundle.js", "GET", &[], &opts);
         assert_eq!(header_value(&r_plain.headers, "Content-Encoding"), None);
@@ -1503,7 +1524,8 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_compression_roundtrips_zstd_and_gzip_and_respects_guards() {
+    fn dynamic_compression_roundtrips_zstd_br_and_gzip_and_respects_guards() {
+        use webergency_stack_core::codec::compress::brotli::brotli_decompress;
         use webergency_stack_core::codec::compress::deflate::gzip_decompress;
         use webergency_stack_core::codec::compress::zstd::zstd_decompress;
 
@@ -1543,14 +1565,26 @@ mod tests {
         assert!(!is_compressible_mime("application/pdf"));
         assert!(!is_compressible_mime("application/zip"));
 
-        // Accept-Encoding negotiation checks
-        assert_eq!(negotiate_dynamic_encoding(Some("gzip, zstd")), Some("zstd"));
+        // Accept-Encoding negotiation checks (q-weights + server tie-break: zstd -> br -> gzip)
         assert_eq!(
-            negotiate_dynamic_encoding(Some("gzip, zstd;q=0")),
+            negotiate_dynamic_encoding(Some("gzip, br, zstd")),
+            Some("zstd")
+        );
+        assert_eq!(negotiate_dynamic_encoding(Some("gzip, br")), Some("br"));
+        assert_eq!(
+            negotiate_dynamic_encoding(Some("zstd;q=0, br, gzip")),
+            Some("br")
+        );
+        assert_eq!(
+            negotiate_dynamic_encoding(Some("br;q=1.0, zstd;q=0.5")),
+            Some("br")
+        );
+        assert_eq!(
+            negotiate_dynamic_encoding(Some("gzip, br;q=0, zstd;q=0")),
             Some("gzip")
         );
         assert_eq!(
-            negotiate_dynamic_encoding(Some("gzip;q=0, zstd;q=0")),
+            negotiate_dynamic_encoding(Some("gzip;q=0, br;q=0, zstd;q=0")),
             None
         );
         assert_eq!(negotiate_dynamic_encoding(None), None);
@@ -1560,7 +1594,7 @@ mod tests {
             &root,
             "/bundle.js",
             "GET",
-            &[("Accept-Encoding".to_string(), "gzip, zstd".to_string())],
+            &[("Accept-Encoding".to_string(), "gzip, br, zstd".to_string())],
             &opts,
         );
         assert_eq!(rz.status, 200);
@@ -1571,12 +1605,28 @@ mod tests {
         assert!(z_bytes.len() < payload.len());
         assert_eq!(zstd_decompress(&z_bytes).unwrap(), payload.as_bytes());
 
+        // br (Brotli) round-trip
+        let rb = serve_static_request(
+            &root,
+            "/bundle.js",
+            "GET",
+            &[("Accept-Encoding".to_string(), "gzip, br".to_string())],
+            &opts,
+        );
+        assert_eq!(rb.status, 200);
+        assert_eq!(header_value(&rb.headers, "Content-Encoding"), Some("br"));
+        assert_eq!(header_value(&rb.headers, "Vary"), Some("Accept-Encoding"));
+        assert!(header_value(&rb.headers, "ETag").unwrap().ends_with("-br\""));
+        let b_bytes = rb.body.read_all_bytes().unwrap();
+        assert!(b_bytes.len() < payload.len());
+        assert_eq!(brotli_decompress(&b_bytes).unwrap(), payload.as_bytes());
+
         // gzip round-trip
         let rg = serve_static_request(
             &root,
             "/bundle.js",
             "GET",
-            &[("Accept-Encoding".to_string(), "zstd;q=0, gzip".to_string())],
+            &[("Accept-Encoding".to_string(), "zstd;q=0, br;q=0, gzip".to_string())],
             &opts,
         );
         assert_eq!(rg.status, 200);
@@ -1691,6 +1741,28 @@ mod tests {
         assert_eq!(r_sc.status, 200);
         assert_eq!(header_value(&r_sc.headers, "Content-Encoding"), Some("zstd"));
         assert_eq!(r_sc.body.read_all_bytes().unwrap(), b"sidecar-zst-raw");
+
+        // Dynamic Brotli entry is cached separately from zstd under key (path, "br").
+        let br_hdrs = [("Accept-Encoding".to_string(), "br, gzip".to_string())];
+        let br1 = serve_static_request_with_cache(&root, "/app.js", "GET", &br_hdrs, &opts, Some(&cache));
+        assert_eq!(header_value(&br1.headers, "Content-Encoding"), Some("br"));
+        assert!(header_value(&br1.headers, "ETag").unwrap().ends_with("-br\""));
+        let br2 = serve_static_request_with_cache(&root, "/app.js", "GET", &br_hdrs, &opts, Some(&cache));
+        assert_eq!(header_value(&br2.headers, "Content-Encoding"), Some("br"));
+        assert!(matches!(br2.body, StaticBody::Cached(_)));
+        let br3 = serve_static_request_with_cache(&root, "/app.js", "GET", &br_hdrs, &opts, Some(&cache));
+        assert_eq!(header_value(&br3.headers, "Content-Encoding"), Some("br"));
+        assert!(matches!(br3.body, StaticBody::Cached(_)));
+        assert_eq!(cache.stats().hits, 2);
+
+        // Pre-compressed .br sidecar wins over dynamic br compression.
+        let br_sc_payload = "export const sidecar = 'precompressed br sidecar beats dynamic';\n".repeat(60);
+        fs::write(root.join("side_br.js"), br_sc_payload.as_bytes()).unwrap();
+        fs::write(root.join("side_br.js.br"), b"sidecar-br-raw").unwrap();
+        let r_br_sc = serve_static_request_with_cache(&root, "/side_br.js", "GET", &br_hdrs, &opts, Some(&cache));
+        assert_eq!(r_br_sc.status, 200);
+        assert_eq!(header_value(&r_br_sc.headers, "Content-Encoding"), Some("br"));
+        assert_eq!(r_br_sc.body.read_all_bytes().unwrap(), b"sidecar-br-raw");
 
         let _ = fs::remove_dir_all(&root);
     }

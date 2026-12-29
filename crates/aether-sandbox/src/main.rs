@@ -158,7 +158,6 @@ async fn async_main() -> Result<(), String> {
     let mut sandbox_id_override: Option<u32> = None;
     let mut suffix_arg = String::new();
     let mut replica_index_arg: Option<usize> = None;
-    let mut no_nginx_flag = false;
     let mut dry_run_flag = false;
     let mut net_only_flag = false;
     let mut allow_private_dns_flag = false;
@@ -228,7 +227,7 @@ async fn async_main() -> Result<(), String> {
                 }
             }
             "--no-nginx" => {
-                no_nginx_flag = true;
+                // Legacy no-op flag retained for caller compatibility.
                 i += 1;
             }
             "--dry-run" => {
@@ -277,10 +276,7 @@ async fn async_main() -> Result<(), String> {
     let mut config_package = String::new();
     let mut config_version = String::new();
     let mut config_limits: Option<system::PodLimits> = None;
-    let mut config_ingress: Option<system::IngressConfig> = None;
     let mut config_replicas: Option<system::ReplicasConfig> = None;
-    let mut config_replica_sandboxes: Option<Vec<u32>> = None;
-    let mut config_static: Option<system::StaticConfig> = None;
     let mut config_isolation: Option<String> = None;
     let mut config_egress_log_override: Option<PathBuf> = None;
     let mut config_egress_bandwidth_kbps: Option<u32> = None;
@@ -404,19 +400,8 @@ async fn async_main() -> Result<(), String> {
                     config_vpn = webergency_stack_core::codec::json::from_value(vpn).ok();
                 }
 
-                if let Some(ing) = sb.get("ingress") {
-                    config_ingress = webergency_stack_core::codec::json::from_value(ing).ok();
-                }
-
                 if let Some(rep_val) = sb.get("replicas") {
                     config_replicas = webergency_stack_core::codec::json::from_value(rep_val).ok();
-                }
-
-                if let Some(sc_val) = sb
-                    .get("staticConfig")
-                    .or_else(|| sb.get("static_config"))
-                {
-                    config_static = webergency_stack_core::codec::json::from_value(sc_val).ok();
                 }
 
                 if let Some(iso) = sb
@@ -426,19 +411,6 @@ async fn async_main() -> Result<(), String> {
                     .filter(|s| !s.is_empty())
                 {
                     config_isolation = Some(iso);
-                }
-
-                if let Some(sids_val) = sb
-                    .get("replicaSandboxes")
-                    .or_else(|| sb.get("replica_sandboxes"))
-                    .and_then(|v| v.as_array())
-                {
-                    config_replica_sandboxes = Some(
-                        sids_val
-                            .iter()
-                            .filter_map(|v| v.as_u64().map(|n| n as u32))
-                            .collect(),
-                    );
                 }
             }
         } else {
@@ -535,10 +507,6 @@ async fn async_main() -> Result<(), String> {
 
                 if let Some(vpn) = c.get("vpn") {
                     config_vpn = webergency_stack_core::codec::json::from_value(vpn).ok();
-                }
-
-                if let Some(ing) = c.get("ingress") {
-                    config_ingress = webergency_stack_core::codec::json::from_value(ing).ok();
                 }
             } else {
                 if let Some(img) = config.get("image").and_then(|v| v.as_str()) {
@@ -1009,31 +977,9 @@ async fn async_main() -> Result<(), String> {
     let staged_env = StagedEnvFile::create(&effective_instance_id, &env_vars);
     let tmpfs_env_path = staged_env.as_ref().map(|s| s.path.clone());
 
-    // --- Nginx reverse proxy setup ---
-    if !no_nginx_flag && !config_ports.is_empty() {
-        let sb_for_nginx = system::SandboxRegistryConfig {
-            id: sandbox_id,
-            image: None,
-            command: Vec::new(),
-            allowed_ips: Vec::new(),
-            allowed_domains: Vec::new(),
-            ports: config_ports.clone(),
-            mounts: Vec::new(),
-            workdir: None,
-            vpn: None,
-            limits: None,
-            health_check: None,
-            ingress: config_ingress.clone(),
-            replicas: config_replicas.clone(),
-            replica_sandboxes: config_replica_sandboxes.clone(),
-            static_config: config_static.clone(),
-            isolation: config_isolation.clone(),
-        };
-        if let Some(nginx_config) =
-            system::generate_nginx_config_for_sandbox(&instance_id, &sb_for_nginx, &[])
-        {
-            let _ = system::setup_nginx_proxy(&instance_id, &nginx_config);
-        }
+    // Signal aether-ingress to reload routes/upstreams when ports are published.
+    if !is_dry_run && !config_ports.is_empty() {
+        system::notify_ingress_reload_with_reason("sandbox_started");
     }
 
     let replica_count = config_replicas
@@ -1340,6 +1286,7 @@ async fn async_main() -> Result<(), String> {
         if !is_dry_run {
             let _ = system::teardown_nftables_pod(&instance_id_for_cleanup);
             let _ = system::teardown_sandbox_network(&instance_id_for_cleanup, sandbox_id);
+            system::notify_ingress_reload_with_reason("sandbox_stopped");
         }
         guard.disarm();
         write_log_marker(&log_path_for_cleanup, "Instance stopped");
@@ -1545,10 +1492,7 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_nginx_config_with_websocket_and_rate_limit() {
-        let mut ports = HashMap::new();
-        ports.insert("8080".to_string(), "api.example.com".to_string());
-
+    fn test_ingress_config_and_server_name_validation() {
         let ingress = system::IngressConfig {
             websocket: Some(true),
             rate_limit: Some("100r/s".to_string()),
@@ -1559,23 +1503,14 @@ mod tests {
             security: None,
         };
 
-        let conf = system::generate_nginx_config("inst123", 1, &ports, Some(&ingress), None, None)
-            .expect("Nginx config should be generated");
-        assert!(
-            conf.contains("limit_req_zone $binary_remote_addr zone=rate_inst123:10m rate=100r/s;")
-        );
-        assert!(conf.contains("limit_req zone=rate_inst123 burst=20 nodelay;"));
-        assert!(conf.contains("proxy_http_version 1.1;"));
-        assert!(conf.contains("proxy_set_header Upgrade $http_upgrade;"));
-        assert!(conf.contains("proxy_set_header Connection \"upgrade\";"));
-        assert!(conf.contains("client_max_body_size 50m;"));
-        assert!(conf.contains("proxy_read_timeout 120s;"));
-        assert!(conf.contains("proxy_send_timeout 120s;"));
-        assert!(conf.contains(
-            "proxy_next_upstream error timeout invalid_header http_502 http_503 http_504;"
-        ));
-        assert!(conf.contains("proxy_next_upstream_tries 2;"));
-        assert!(conf.contains("proxy_next_upstream_timeout 500ms;"));
+        assert_eq!(ingress.websocket, Some(true));
+        assert_eq!(ingress.rate_limit.as_deref(), Some("100r/s"));
+        assert_eq!(ingress.burst, Some(20));
+        assert_eq!(ingress.client_max_body_size.as_deref(), Some("50m"));
+        assert_eq!(ingress.proxy_timeout_seconds, Some(120));
+        assert_eq!(ingress.drain_timeout_seconds, Some(10));
+        assert!(system::validate_ingress_server_name("api.example.com").is_ok());
+        assert!(system::validate_ingress_server_name("bad host;rm -rf /").is_err());
     }
 
     #[test]

@@ -1,8 +1,8 @@
 [Unit]
 Description=Aether Container and Pod Isolation Orchestrator Daemon
 Documentation=https://github.com/webergency-stack/aether
-After=network.target network-online.target nginx.service
-Wants=network-online.target nginx.service
+After=network.target network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
@@ -20,10 +20,11 @@ LogsDirectory=aether
 ConfigurationDirectory=aether
 ConfigurationDirectoryMode=0700
 # Allow writes to host config/runtime dirs managed by Aether (prefix '-' ignores missing paths).
+# TLS terminates in the standalone aether-ingress.service on :80/:443 (zero external Nginx/Certbot).
 # -/usr/local/bin enables daemon-side gVisor (runsc) auto-install under ProtectSystem=full.
 # Note: OS package-manager installation for krun (apt-get/dnf/pacman) writes to /usr and
 # /var/lib/dpkg and may need to be run once via `sudo aether runtime install krun` on the host.
-ReadWritePaths=-/etc/nginx -/etc/letsencrypt -/etc/logrotate.d -/run/netns -/var/lib/aether -/var/log/aether -/etc/containers -/usr/local/bin
+ReadWritePaths=-/etc/logrotate.d -/run/netns -/run/aether -/var/lib/aether -/var/log/aether -/etc/containers -/usr/local/bin
 EnvironmentFile=-/etc/aether/aether.env
 StandardOutput=journal
 StandardError=journal

@@ -2,10 +2,9 @@ use super::spawn::{
     extract_instance_suffix, log_aether_event, matches_instance_process, spawn_pod_custom,
 };
 use crate::system::config::load_daemon_config;
+use crate::system::ingress::notify_ingress_reload;
+use crate::system::ingress_ipc::{IngressServiceState, notify_instance_service_state};
 use crate::system::metrics::{get_process_list, is_process_alive};
-use crate::system::nginx::{
-    down_indexes_from_probe, generate_nginx_config_for_sandbox, setup_nginx_proxy,
-};
 use crate::system::registry::{load_instance_registry, save_instance_registry};
 use crate::system::utils::{allocate_sandbox_id, get_current_iso_time, get_sandbox_ips};
 use std::process::Command;
@@ -49,20 +48,7 @@ pub(crate) fn probe_endpoints(
     vec![(ip, base_port)]
 }
 
-pub(crate) fn write_nginx_for_entry(
-    instance_id: &str,
-    sb: &crate::system::registry::SandboxRegistryConfig,
-    down: &[usize],
-) {
-    if sb.ports.is_empty() && !sb.is_pure_static() {
-        return;
-    }
-    if let Some(conf) = generate_nginx_config_for_sandbox(instance_id, sb, down) {
-        setup_nginx_proxy(instance_id, &conf);
-    }
-}
-
-pub fn sync_nginx_upstream_health(instance_id: &str) {
+pub fn sync_ingress_upstream_health(instance_id: &str) {
     let registry = load_instance_registry();
     let Some(entry) = registry.get(instance_id) else {
         return;
@@ -73,47 +59,10 @@ pub fn sync_nginx_upstream_health(instance_id: &str) {
     if sb.health_check.is_none() {
         return;
     }
-    let endpoints = probe_endpoints(sb);
-    let health = entry.replica_health.clone().unwrap_or_default();
-    let mode = sb
-        .replicas
-        .as_ref()
-        .map(|r| r.mode.clone())
-        .unwrap_or_else(|| "pod".to_string());
-    let replica_infos: Vec<crate::system::daemon_ext::ReplicaInfo> = endpoints
-        .iter()
-        .enumerate()
-        .map(|(idx, (ip, port))| crate::system::daemon_ext::ReplicaInfo {
-            index: idx,
-            mode: mode.clone(),
-            slot: Some(sb.id),
-            ip: ip.clone(),
-            port: *port,
-            container_name: format!("aether-{}-{}", instance_id, idx),
-            status: "RUNNING".to_string(),
-            pid: None,
-            cpu: 0.0,
-            rss: 0,
-            health_status: health.get(&idx.to_string()).cloned(),
-        })
-        .collect();
-    let ready_ports = crate::system::daemon_ext::select_ready_replica_ports(&replica_infos);
-    let results: Vec<(usize, bool)> = endpoints
-        .iter()
-        .enumerate()
-        .map(|(idx, (_, port))| {
-            let is_ready = health
-                .get(&idx.to_string())
-                .map(|status| status == "HEALTHY")
-                .unwrap_or_else(|| ready_ports.contains(port));
-            (idx, is_ready)
-        })
-        .collect();
-    let down = down_indexes_from_probe(&results);
-    write_nginx_for_entry(instance_id, sb, &down);
+    notify_ingress_reload();
 }
 
-pub fn publish_nginx_after_health_gate(instance_id: &str) {
+pub fn publish_ingress_after_health_gate(instance_id: &str) {
     let registry = load_instance_registry();
     let Some(entry) = registry.get(instance_id).cloned() else {
         return;
@@ -155,7 +104,6 @@ pub fn publish_nginx_after_health_gate(instance_id: &str) {
         }
     }
 
-    let down = down_indexes_from_probe(&results);
     let healthy_count = results.iter().filter(|(_, ok)| *ok).count();
     let total = results.len();
     let status = if total == 0 || healthy_count == 0 {
@@ -167,7 +115,7 @@ pub fn publish_nginx_after_health_gate(instance_id: &str) {
     };
 
     let mut registry = load_instance_registry();
-    if let Some(entry) = registry.get_mut(instance_id) {
+    let updated_entry = if let Some(entry) = registry.get_mut(instance_id) {
         let mut map = std::collections::HashMap::new();
         for (idx, ok) in &results {
             map.insert(
@@ -177,11 +125,22 @@ pub fn publish_nginx_after_health_gate(instance_id: &str) {
         }
         entry.replica_health = Some(map);
         entry.health_status = Some(status);
+        let cloned = entry.clone();
         save_instance_registry(&registry);
-    }
+        Some(cloned)
+    } else {
+        None
+    };
 
-    write_nginx_for_entry(instance_id, &sb, &down);
-    log_aether_event(instance_id, "Nginx upstream published after health gate.");
+    if let Some(ref e) = updated_entry
+        && healthy_count > 0
+    {
+        notify_instance_service_state(instance_id, e, IngressServiceState::Ready);
+        log_aether_event(instance_id, "Ingress ServiceState::Ready signaled after health gate.");
+        return;
+    }
+    notify_ingress_reload();
+    log_aether_event(instance_id, "Ingress reload signaled after health gate.");
 }
 
 pub fn rollout_pod_blue_green(
@@ -502,7 +461,7 @@ pub fn rollout_pod_blue_green(
             save_instance_registry(&reg_update);
         }
 
-        // 2. For hybrid instances, atomically flip `static` symlink at cutover before reloading Nginx
+        // 2. For hybrid instances, atomically flip `static` symlink at cutover before signaling ingress reload
         if sb.has_static_assets() {
             let target_version = load_instance_registry()
                 .get(instance_id)
@@ -532,27 +491,17 @@ pub fn rollout_pod_blue_green(
             }
         }
 
-        // 3. Safe atomic Nginx reload pointing to candidate set
-        let mut updated_sb = sb.clone();
-        updated_sb.id = candidate_sandbox_id;
-        updated_sb.replica_sandboxes = Some(cand_sandbox_ids.clone());
-        if (!updated_sb.ports.is_empty() || updated_sb.is_pure_static())
-            && let Some(nginx_config) =
-                generate_nginx_config_for_sandbox(instance_id, &updated_sb, &[])
-        {
-            let reloaded = setup_nginx_proxy(instance_id, &nginx_config);
-            if reloaded {
-                log_aether_event(
-                    instance_id,
-                    "[Blue-Green] Nginx successfully reloaded with new upstream IP.",
-                );
-            } else {
-                log_aether_event(
-                    instance_id,
-                    "Warning: Nginx reload failed during blue-green cutover.",
-                );
-            }
+        // 3. Push Ready state with new candidate upstreams (triggers instant reload + wakes held waiters)
+        let reg_after = load_instance_registry();
+        if let Some(e) = reg_after.get(instance_id) {
+            notify_instance_service_state(instance_id, e, IngressServiceState::Ready);
+        } else {
+            notify_ingress_reload();
         }
+        log_aether_event(
+            instance_id,
+            "[Blue-Green] Signaled aether-ingress Ready with new upstream IP.",
+        );
 
         // 3. Graceful Draining: wait drain_timeout_seconds before stopping old Blue container
         let drain_secs = sb

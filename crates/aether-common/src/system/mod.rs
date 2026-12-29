@@ -15,9 +15,6 @@ pub use utils::*;
 pub mod daemon_ext;
 pub use daemon_ext::*;
 
-pub mod nginx;
-pub use nginx::*;
-
 pub mod backup;
 pub use backup::*;
 
@@ -81,7 +78,22 @@ pub use doctor::*;
 pub mod ingress;
 pub use ingress::{
     CustomCertEntry, DEFAULT_ACME_CHALLENGE, DEFAULT_ACME_DIRECTORY_URL,
-    DEFAULT_CERT_STORAGE_DIR, DEFAULT_HSTS_MAX_AGE, DEFAULT_INGRESS_HTTP_BIND,
-    DEFAULT_INGRESS_HTTPS_BIND, DEFAULT_OWN_CA_COMMON_NAME, IngressCertMode,
-    IngressCertSummary, IngressRoute, ingress_host_matches, validate_ingress_config,
+    DEFAULT_CERT_STORAGE_DIR, DEFAULT_HSTS_MAX_AGE, DEFAULT_INGRESS_CONTROL_SOCKET,
+    DEFAULT_INGRESS_HTTP_BIND, DEFAULT_INGRESS_HTTPS_BIND, DEFAULT_OWN_CA_COMMON_NAME,
+    DEFAULT_UPSTREAM_CONNECT_TIMEOUT_MS, DEFAULT_UPSTREAM_HOLD_TIMEOUT_SECS,
+    DEFAULT_UPSTREAM_MAX_HELD_REQUESTS, DEFAULT_UPSTREAM_RETRY_ATTEMPTS,
+    DEFAULT_UPSTREAM_RETRY_BACKOFF_MS, IngressCertMode, IngressCertSummary, IngressRoute,
+    ingress_host_matches, list_ingress_certs_in_dir, normalize_ingress_host,
+    notify_ingress_reload, validate_ingress_config, validate_ingress_server_name,
+};
+
+pub mod ingress_ipc;
+pub use ingress_ipc::{
+    INGRESS_IPC_VERSION, IngressControlAck, IngressControlMsg, IngressRuntimeStats,
+    IngressServiceState, MAX_IPC_FRAME_BYTES, encode_ipc_frame, notify_ingress_certs_changed,
+    notify_ingress_reload_with_reason, notify_ingress_service_state,
+    notify_instance_service_state, query_ingress_runtime_stats, read_ipc_frame_sync,
+    resolve_control_socket_path, resolve_instance_host_upstreams,
+    resolve_instance_hosts_and_upstreams, send_ingress_control_msg, send_ingress_control_msg_at,
+    write_ipc_frame_sync,
 };

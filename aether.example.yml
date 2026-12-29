@@ -18,8 +18,8 @@
 runtime: podman
 
 # Address and port that the Aether Daemon HTTP API binds to.
-# TLS terminates at Nginx (Certbot) only; keep the daemon bound to plain HTTP
-# on loopback (http://127.0.0.1:8585) behind the Nginx reverse proxy by default.
+# TLS terminates in the standalone aether-ingress.service on :80/:443; keep the
+# daemon bound to plain HTTP on loopback (http://127.0.0.1:8585).
 # Default: 127.0.0.1:8585
 api_bind: 127.0.0.1:8585
 
@@ -36,8 +36,8 @@ vpn_interface: wg0
 # /etc/aether/auth.token (mode 0600) instead of hardcoding it in YAML.
 # api_token: ""
 
-# Primary host domain used by the daemon and Nginx/Certbot reverse proxy integration.
-# TLS terminates at Nginx (Certbot) only; the daemon itself listens on http://127.0.0.1:8585.
+# Primary host domain used by the daemon and built-in aether-ingress reverse proxy.
+# TLS terminates in aether-ingress.service on :80/:443; the daemon itself listens on http://127.0.0.1:8585.
 # domain: "staging.example.com"
 
 
@@ -199,17 +199,24 @@ memory_limit: 512m
 # 7. Built-in Reverse Proxy, TLS Terminator & ACME Ingress (ingress)
 # ==============================================================================
 
-# Optional standalone ingress binary (aether-ingress.service) using pure
-# snake_case YAML keys. Disabled by default so existing Nginx/Certbot setups
-# keep ports 80/443 until you explicitly opt in:
-#   systemctl disable --now nginx && systemctl enable --now aether-ingress.service
+# Standalone native ingress binary (aether-ingress.service) using pure
+# snake_case YAML keys. Always enabled as the sole edge proxy on ports 80/443
+# with HTTP/1.1 Keep-Alive, RFC 9113 HTTP/2 multiplexing, ACMEv2, framed
+# Unix-socket daemon<->ingress IPC, replica failover, and request holding.
 #
-# ingress:
-#   enabled: false
-#   http_bind: "0.0.0.0:80"
-#   https_bind: "0.0.0.0:443"
-#   # Certificate mode: auto | acme | custom | self_ca
-#   cert_mode: "auto"
+ingress:
+  http_bind: "0.0.0.0:80"
+  https_bind: "0.0.0.0:443"
+  # Unix domain socket for framed daemon <-> ingress control IPC (0600).
+  # control_socket: "/run/aether/ingress.sock"
+  # Upstream connect timeout, retries, backoff, and startup request holding.
+  # upstream_connect_timeout_ms: 3000
+  # upstream_retry_attempts: 3
+  # upstream_retry_backoff_ms: 50
+  # upstream_hold_timeout_secs: 15
+  # upstream_max_held_requests: 512
+  # Certificate mode: auto | acme | custom | self_ca
+  cert_mode: "auto"
 #   # ACMEv2 configuration (used when cert_mode is "acme" or "auto" with email)
 #   acme_email: "admin@example.com"
 #   acme_directory_url: "https://acme-v02.api.letsencrypt.org/directory"
@@ -265,7 +272,7 @@ memory_limit: 512m
 #     tls_allow_v12: true
 #     # Honor client cipher order by default (ssl_prefer_server_ciphers off).
 #     tls_prefer_server_ciphers: false
-#     # Dynamic HTTP response compression (industry-standard 1 KiB–10 MiB range).
+#     # Dynamic HTTP response compression (zstd -> br -> gzip; industry-standard 1 KiB–10 MiB range).
 #     compression_enabled: true
 #     compression_min_bytes: 1024
 #     compression_max_bytes: 10485760

@@ -443,13 +443,17 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
     Ok(())
 }
 
-/// Generate SSL certificates for all HTTPS domains configured on an instance.
-/// Returns true if all certs are available (already existed or newly generated).
+/// Validate HTTPS domains for an instance and notify `aether-ingress` to reload and manage TLS certs.
+/// Returns true if all valid domains are recognized and ingress reload was signaled.
 pub fn generate_instance_certs(instance_id: &str) -> bool {
     // Re-resolve ports from package.json + config.json
     let _ = resolve_instance_sandbox_config(instance_id);
 
     let https_domains = crate::system::utils::get_instance_https_domains(instance_id);
+    let cert_dir = crate::system::config::load_daemon_config()
+        .ingress
+        .cert_storage_dir;
+    let existing = crate::system::ingress::list_ingress_certs_in_dir(std::path::Path::new(&cert_dir));
     let mut all_ok = true;
 
     for domain in &https_domains {
@@ -457,185 +461,43 @@ pub fn generate_instance_certs(instance_id: &str) -> bool {
         if domain.is_empty()
             || domain.contains('$')
             || domain.contains(' ')
-            || crate::system::nginx::validate_nginx_server_name(domain).is_err()
+            || crate::system::ingress::validate_ingress_server_name(domain).is_err()
             || domain.contains('*')
         {
             log_aether_event(
                 instance_id,
-                &format!("Skipping cert generation for invalid domain: '{}'", domain),
+                &format!("Skipping cert check for invalid domain: '{}'", domain),
             );
+            all_ok = false;
             continue;
         }
 
-        if crate::system::utils::find_cert_dir_for_domain(domain).is_none() {
+        let has_cert = existing.iter().any(|c| {
+            crate::system::ingress::ingress_host_matches(&c.domain, domain)
+                || crate::system::utils::match_domain_pattern(domain, &c.domain)
+        });
+        if has_cert {
             log_aether_event(
                 instance_id,
-                &format!("Certificate missing for domain '{}', generating...", domain),
+                &format!(
+                    "Certificate already present in {} for domain '{}'",
+                    cert_dir, domain
+                ),
             );
-
-            let has_nginx_plugin = std::process::Command::new("certbot")
-                .args(["plugins"])
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).contains("nginx"))
-                .unwrap_or(false);
-
-            let mut args = vec![
-                "certonly".to_string(),
-                "--non-interactive".to_string(),
-                "--agree-tos".to_string(),
-                "--register-unsafely-without-email".to_string(),
-            ];
-            if has_nginx_plugin {
-                args.push("--nginx".to_string());
-
-                // Create a temporary nginx server block so certbot --nginx can find it
-                let temp_conf_path =
-                    format!("/etc/nginx/sites-available/aether-temp-{}.conf", domain);
-                let temp_link_path =
-                    format!("/etc/nginx/sites-enabled/aether-temp-{}.conf", domain);
-                let temp_conf_content = format!(
-                    "server {{\n    listen 80;\n    server_name {};\n    root /var/www/html;\n}}\n",
-                    domain
-                );
-
-                // Ensure old symlink is removed before creating a new one
-                let _ = std::fs::remove_file(&temp_link_path);
-
-                if let Err(e) = std::fs::write(&temp_conf_path, &temp_conf_content) {
-                    log_aether_event(
-                        instance_id,
-                        &format!("Failed to write temp nginx config: {}", e),
-                    );
-                    all_ok = false;
-                    continue;
-                }
-                if let Err(e) = std::os::unix::fs::symlink(&temp_conf_path, &temp_link_path) {
-                    log_aether_event(
-                        instance_id,
-                        &format!("Failed to create symlink for temp nginx config: {}", e),
-                    );
-                    let _ = std::fs::remove_file(&temp_conf_path);
-                    all_ok = false;
-                    continue;
-                }
-
-                // Test nginx config before reloading
-                let nginx_test = std::process::Command::new("nginx").args(["-t"]).output();
-                match nginx_test {
-                    Ok(ref output) if !output.status.success() => {
-                        let stderr = String::from_utf8_lossy(&output.stderr);
-                        log_aether_event(
-                            instance_id,
-                            &format!("nginx -t failed for temp cert config: {}", stderr),
-                        );
-                        let _ = std::fs::remove_file(&temp_link_path);
-                        let _ = std::fs::remove_file(&temp_conf_path);
-                        all_ok = false;
-                        continue;
-                    }
-                    Err(e) => {
-                        log_aether_event(instance_id, &format!("Failed to run nginx -t: {}", e));
-                        let _ = std::fs::remove_file(&temp_link_path);
-                        let _ = std::fs::remove_file(&temp_conf_path);
-                        all_ok = false;
-                        continue;
-                    }
-                    _ => {}
-                }
-
-                let _ = std::process::Command::new("nginx")
-                    .args(["-s", "reload"])
-                    .status();
-                // Give nginx a moment to reload
-                std::thread::sleep(std::time::Duration::from_millis(500));
-
-                args.push("-d".to_string());
-                args.push(domain.clone());
-
-                log_aether_event(instance_id, &format!("Running certbot: {:?}", args));
-                let certbot_output = std::process::Command::new("certbot").args(&args).output();
-                match certbot_output {
-                    Ok(output) => {
-                        let stdout = String::from_utf8_lossy(&output.stdout);
-                        let stderr = String::from_utf8_lossy(&output.stderr);
-                        if output.status.success() {
-                            log_aether_event(
-                                instance_id,
-                                &format!("Certificate generated successfully for '{}'", domain),
-                            );
-                        } else {
-                            log_aether_event(
-                                instance_id,
-                                &format!("Certbot failed for '{}': {}{}", domain, stdout, stderr),
-                            );
-                            all_ok = false;
-                        }
-                    }
-                    Err(e) => {
-                        log_aether_event(instance_id, &format!("Failed to execute certbot: {}", e));
-                        all_ok = false;
-                    }
-                }
-
-                // Cleanup temporary nginx server block
-                let _ = std::fs::remove_file(&temp_link_path);
-                let _ = std::fs::remove_file(&temp_conf_path);
-                let nginx_test_cleanup = std::process::Command::new("nginx").args(["-t"]).output();
-                if let Ok(ref output) = nginx_test_cleanup {
-                    if output.status.success() {
-                        let _ = std::process::Command::new("nginx")
-                            .args(["-s", "reload"])
-                            .status();
-                    } else {
-                        let stderr = String::from_utf8_lossy(&output.stderr);
-                        log_aether_event(
-                            instance_id,
-                            &format!(
-                                "Warning: nginx -t failed after temp cert cleanup: {}",
-                                stderr
-                            ),
-                        );
-                    }
-                }
-            } else {
-                args.push("--standalone".to_string());
-                args.push("-d".to_string());
-                args.push(domain.clone());
-
-                log_aether_event(
-                    instance_id,
-                    &format!("Running certbot (standalone): {:?}", args),
-                );
-                let certbot_output = std::process::Command::new("certbot").args(&args).output();
-                match certbot_output {
-                    Ok(output) => {
-                        let stdout = String::from_utf8_lossy(&output.stdout);
-                        let stderr = String::from_utf8_lossy(&output.stderr);
-                        if output.status.success() {
-                            log_aether_event(
-                                instance_id,
-                                &format!("Certificate generated successfully for '{}'", domain),
-                            );
-                        } else {
-                            log_aether_event(
-                                instance_id,
-                                &format!("Certbot failed for '{}': {}{}", domain, stdout, stderr),
-                            );
-                            all_ok = false;
-                        }
-                    }
-                    Err(e) => {
-                        log_aether_event(instance_id, &format!("Failed to execute certbot: {}", e));
-                        all_ok = false;
-                    }
-                }
-            }
         } else {
             log_aether_event(
                 instance_id,
-                &format!("Certificate already exists for domain '{}'", domain),
+                &format!(
+                    "Certificate for domain '{}' is managed natively by aether-ingress; signaling reload",
+                    domain
+                ),
             );
         }
     }
+
+    if !https_domains.is_empty() {
+        crate::system::ingress_ipc::notify_ingress_certs_changed(&https_domains);
+    }
+
     all_ok
 }

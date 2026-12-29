@@ -18,7 +18,7 @@ mod tests {
         let cmd_main = "aether-sandbox --id web --image node:18 -- npm start";
         let cmd_worker = "aether-sandbox --id web-worker --image node:18 -- npm run worker";
         let cmd_cand =
-            "aether-sandbox --id web --suffix next --no-nginx --image node:20 -- npm start";
+            "aether-sandbox --id web --suffix next --image node:20 -- npm start";
 
         // web should match both cmd_main and cmd_cand when suffix is None (active pod on either slot)
         assert!(matches_instance_process(cmd_main, "web", None));
@@ -272,7 +272,7 @@ mod tests {
 
     #[test]
     fn test_remove_instance_rejects_traversal_id() {
-        assert!(remove_instance("../../etc/nginx").is_err());
+        assert!(remove_instance("../../etc/hosts").is_err());
         assert!(remove_instance("../outside").is_err());
         assert!(remove_instance("-flag").is_err());
     }

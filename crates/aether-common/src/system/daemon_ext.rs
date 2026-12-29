@@ -611,13 +611,13 @@ pub fn start_enabled_instances() {
                 .map(|s| s.is_pure_static())
                 .unwrap_or(false);
             if is_pure_static {
-                let enabled_conf = format!("/etc/nginx/sites-enabled/aether-{}.conf", id);
-                if !std::path::Path::new(&enabled_conf).exists() {
+                if !crate::system::static_assets::static_link_path(id).exists() {
                     println!(
-                        "[DAEMON BOOT] Restoring Nginx config for pure static instance '{}'...",
+                        "[DAEMON BOOT] Pure static instance '{}' missing active static symlink; skipping boot start.",
                         id
                     );
-                    start_pod(id, "", &[]);
+                } else {
+                    crate::system::ingress::notify_ingress_reload();
                 }
                 continue;
             }
@@ -927,43 +927,9 @@ pub fn certificate_renewal_due(elapsed_secs: u64) -> bool {
 }
 
 pub fn renew_certificates_and_reload() -> Result<bool, String> {
-    let output = std::process::Command::new("certbot")
-        .args(["renew", "--non-interactive"])
-        .output();
-
-    match output {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if out.status.success() {
-                // If certificates were renewed, reload nginx after nginx -t
-                if stdout.contains("Congratulations") || stdout.contains("renewed") {
-                    println!(
-                        "[TLS RENEWAL] Certificates renewed successfully. Testing Nginx config..."
-                    );
-                    let test = std::process::Command::new("nginx").args(["-t"]).output();
-                    if let Ok(test_out) = test {
-                        if test_out.status.success() {
-                            let _ = std::process::Command::new("nginx")
-                                .args(["-s", "reload"])
-                                .status();
-                            println!("[TLS RENEWAL] Nginx reloaded successfully.");
-                            return Ok(true);
-                        } else {
-                            let test_err = String::from_utf8_lossy(&test_out.stderr);
-                            eprintln!("[TLS RENEWAL] nginx -t failed after renewal: {}", test_err);
-                            return Err(format!("nginx -t failed: {}", test_err));
-                        }
-                    }
-                }
-                Ok(false)
-            } else {
-                eprintln!("[TLS RENEWAL] certbot renew failed: {}{}", stdout, stderr);
-                Err(format!("certbot renew failed: {}", stderr))
-            }
-        }
-        Err(e) => Err(format!("Failed to execute certbot renew: {}", e)),
-    }
+    // Native aether-ingress manages ACME certificate issuance and renewal directly.
+    crate::system::ingress::notify_ingress_reload();
+    Ok(false)
 }
 
 pub async fn get_pod_connections(pid: u32, processes: &[ProcessInfo]) -> Vec<ConnectionInfo> {
@@ -1015,58 +981,60 @@ fn get_cert_cache() -> &'static std::sync::Mutex<CertCacheMap> {
 }
 
 pub fn list_certificates() -> Vec<CertificateInfo> {
+    let cert_storage_dir = crate::system::config::load_daemon_config()
+        .ingress
+        .cert_storage_dir;
+    list_certificates_in_dir(std::path::Path::new(&cert_storage_dir))
+}
+
+fn list_certificates_in_dir(cert_dir: &std::path::Path) -> Vec<CertificateInfo> {
     if let Ok(mut guard) = get_cert_cache().lock() {
         guard.retain(|path, _| std::path::Path::new(path).exists());
     }
 
     let mut certs = Vec::new();
-    let live_dir = std::path::Path::new("/etc/letsencrypt/live");
-    if let Ok(entries) = std::fs::read_dir(live_dir) {
-        for entry in entries.flatten() {
-            if let Ok(file_type) = entry.file_type()
-                && file_type.is_dir()
-                && let Some(dir_name) = entry.file_name().to_str()
-            {
-                if dir_name == "README" {
-                    continue;
-                }
-                let cert_path = live_dir.join(dir_name).join("cert.pem");
-                if cert_path.exists() {
-                    let mtime = std::fs::metadata(&cert_path)
-                        .and_then(|m| m.modified())
-                        .unwrap_or(std::time::UNIX_EPOCH);
-                    let cert_path_str = cert_path.to_string_lossy().to_string();
+    for summary in crate::system::ingress::list_ingress_certs_in_dir(cert_dir) {
+        let Some(cert_path_str) = summary.path else {
+            continue;
+        };
+        let cert_path = std::path::Path::new(&cert_path_str);
+        let mtime = std::fs::metadata(cert_path)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
 
-                    let cached = {
-                        if let Ok(guard) = get_cert_cache().lock() {
-                            guard
-                                .get(&cert_path_str)
-                                .filter(|(cached_mtime, _, _)| *cached_mtime == mtime)
-                                .cloned()
-                        } else {
-                            None
-                        }
-                    };
+        let cached = get_cert_cache()
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .get(&cert_path_str)
+                    .filter(|(cached_mtime, _, _)| *cached_mtime == mtime)
+                    .cloned()
+            });
 
-                    let (expiration, domains) = if let Some((_, exp, doms)) = cached {
-                        (exp, doms)
-                    } else if let Some((exp, doms)) = parse_cert_info(&cert_path_str) {
-                        if let Ok(mut guard) = get_cert_cache().lock() {
-                            guard.insert(cert_path_str, (mtime, exp.clone(), doms.clone()));
-                        }
-                        (exp, doms)
-                    } else {
-                        continue;
-                    };
-
-                    certs.push(CertificateInfo {
-                        name: dir_name.to_string(),
-                        expiration,
-                        domains,
-                    });
-                }
+        let (expiration, domains) = if let Some((_, exp, doms)) = cached {
+            (exp, doms)
+        } else if let Some((exp, doms)) = parse_cert_info(&cert_path_str) {
+            if let Ok(mut guard) = get_cert_cache().lock() {
+                guard.insert(cert_path_str.clone(), (mtime, exp.clone(), doms.clone()));
             }
-        }
+            (exp, doms)
+        } else {
+            let dt = webergency_stack_core::rt::time::UtcDateTime::from_unix_secs(
+                summary.not_after_unix,
+            );
+            let exp = format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}",
+                dt.year, dt.month, dt.day, dt.hour, dt.minute
+            );
+            (exp, vec![summary.domain.clone()])
+        };
+
+        certs.push(CertificateInfo {
+            name: summary.domain,
+            expiration,
+            domains,
+        });
     }
     certs
 }
@@ -1170,21 +1138,48 @@ pub fn check_cert_in_use_by_enabled_instance(cert_domains: &[String]) -> Option<
 
 pub fn delete_certificate(cert_name: &str) -> Result<(), String> {
     crate::system::utils::validate_safe_identifier(cert_name)?;
-    let output = std::process::Command::new("certbot")
-        .args(["delete", "--cert-name", cert_name, "--non-interactive"])
-        .output();
+    let cert_storage_dir = crate::system::config::load_daemon_config()
+        .ingress
+        .cert_storage_dir;
+    let root = std::path::Path::new(&cert_storage_dir);
+    let mut removed = false;
 
-    match output {
-        Ok(out) => {
-            if out.status.success() {
-                Ok(())
-            } else {
-                let err_msg = String::from_utf8_lossy(&out.stderr).to_string();
-                Err(format!("Certbot failed: {}", err_msg))
+    for mode in ["acme", "custom", "ca"] {
+        let dir_candidate = root.join(mode).join(cert_name);
+        if dir_candidate.is_dir() {
+            std::fs::remove_dir_all(&dir_candidate).map_err(|e| {
+                format!(
+                    "Failed to remove certificate directory '{}': {}",
+                    dir_candidate.display(),
+                    e
+                )
+            })?;
+            removed = true;
+        }
+        for ext in ["pem", "crt", "key"] {
+            let file_candidate = root.join(mode).join(format!("{}.{}", cert_name, ext));
+            if file_candidate.is_file() {
+                std::fs::remove_file(&file_candidate).map_err(|e| {
+                    format!(
+                        "Failed to remove certificate file '{}': {}",
+                        file_candidate.display(),
+                        e
+                    )
+                })?;
+                removed = true;
             }
         }
-        Err(e) => Err(format!("Failed to execute certbot: {}", e)),
     }
+
+    if !removed {
+        return Err(format!(
+            "Certificate '{}' not found in {}",
+            cert_name, cert_storage_dir
+        ));
+    }
+
+    crate::system::ingress::notify_ingress_reload();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1406,25 +1401,42 @@ mod tests {
     }
 
     #[test]
-    fn test_installer_pulls_tls_tools_and_waits_for_nginx() {
+    fn test_installer_sets_up_daemon_and_ingress_without_nginx() {
         let installer = include_str!("../../../../dev/package-installer.sh");
         let unit = include_str!("../../../../packaging/aether-daemon.service");
         let logrotate = include_str!("../../../../packaging/aether.logrotate");
 
-        assert!(
-            installer
-                .contains("podman nftables iproute2 nginx certbot python3-certbot-nginx logrotate")
-        );
-        assert!(
-            installer.contains(
-                "podman nftables iproute-tc nginx certbot python3-certbot-nginx logrotate"
-            )
-        );
+        let strip_comments = |s: &str| -> String {
+            s.lines()
+                .filter(|line| !line.trim_start().starts_with('#'))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let installer_code = strip_comments(installer).to_ascii_lowercase();
+        let unit_code = strip_comments(unit).to_ascii_lowercase();
+
+        for forbidden in ["nginx", "certbot", "letsencrypt"] {
+            assert!(
+                !installer_code.contains(forbidden),
+                "dev/package-installer.sh must not reference '{}'",
+                forbidden
+            );
+            assert!(
+                !unit_code.contains(forbidden),
+                "packaging/aether-daemon.service must not reference '{}'",
+                forbidden
+            );
+        }
+
+        assert!(installer.contains("podman nftables iproute2 logrotate tar gzip"));
+        assert!(installer.contains("podman nftables iproute-tc logrotate tar gzip"));
         assert!(!installer.contains("openssl"));
         assert!(!installer.contains("unzip"));
         assert!(!installer.contains("curl"));
-        assert!(installer.contains("After=network.target network-online.target nginx.service"));
-        assert!(installer.contains("Wants=network-online.target nginx.service"));
+        assert!(installer.contains("aether-ingress.service"));
+        assert!(installer.contains("ExecReload=/bin/kill -HUP $MAINPID"));
+        assert!(installer.contains("net.ipv4.ip_forward = 1"));
         assert!(installer.contains("ExecStart=/usr/local/lib/aether/aether-daemon"));
         assert!(installer.contains("KillMode=process"));
         assert!(installer.contains("TimeoutStopSec=30"));
@@ -1434,14 +1446,15 @@ mod tests {
         assert!(installer.contains("aarch64-unknown-linux-musl"));
         assert!(!installer.contains("NoNewPrivileges"));
 
-        // Verify canonical systemd unit matches locked-in layout and hardening
-        assert!(unit.contains("After=network.target network-online.target nginx.service"));
-        assert!(unit.contains("Wants=network-online.target nginx.service"));
+        // Verify canonical systemd unit matches locked-in layout and hardening without nginx
+        assert!(unit.contains("After=network.target network-online.target"));
+        assert!(unit.contains("Wants=network-online.target"));
         assert!(unit.contains("ExecStart=/usr/local/lib/aether/aether-daemon"));
         assert!(unit.contains("KillMode=process"));
         assert!(unit.contains("TimeoutStopSec=30"));
         assert!(unit.contains("Alias=aether.service"));
-        assert!(unit.contains("ReadWritePaths=-/etc/nginx -/etc/letsencrypt -/etc/logrotate.d -/run/netns"));
+        assert!(installer.contains("RuntimeDirectory=aether"));
+        assert!(unit.contains("ReadWritePaths=-/etc/logrotate.d -/run/netns -/run/aether -/var/lib/aether -/var/log/aether -/etc/containers -/usr/local/bin"));
         assert!(!unit.contains("NoNewPrivileges"));
 
         // Verify canonical logrotate policy is identical across daemon, packaging, and installer

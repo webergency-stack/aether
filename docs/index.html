@@ -124,7 +124,7 @@
           </div>
           <div class="stats-grid">
             <div class="stat-card">
-              <div class="stat-value">5 Crates</div>
+              <div class="stat-value">6 Crates</div>
               <div class="stat-label">Pure Rust workspace, 0 external crates.io deps</div>
             </div>
             <div class="stat-card">
@@ -137,7 +137,7 @@
             </div>
             <div class="stat-card">
               <div class="stat-value">32 Replicas</div>
-              <div class="stat-label">Readiness-gated Nginx &amp; 500ms failover</div>
+              <div class="stat-label">Readiness-gated native edge &amp; H2 multiplexing</div>
             </div>
             <div class="stat-card">
               <div class="stat-value">232 Tests</div>
@@ -149,16 +149,16 @@
         <!-- ARCHITECTURE -->
         <section id="architecture" class="doc-section" data-keywords="architecture crates topology aether-common aether-daemon aether-sandbox aether-bundler aether-cli webergency-stack-core">
           <span class="section-eyebrow">Foundation</span>
-          <h2>Architecture &amp; 5-Crate Topology</h2>
+          <h2>Architecture &amp; 6-Crate Topology</h2>
           <p>
-            Every Aether binary compiles as a static <code>x86_64-unknown-linux-musl</code> executable with zero external <code>crates.io</code> dependencies. Production TLS terminates exclusively at Nginx (Certbot); <code>aether-daemon</code> binds locally on <code>http://127.0.0.1:8585</code> and is managed via <strong>TUI + CLI + REST API</strong> (plus MCP) — there is no web dashboard.
+            Every Aether binary compiles as a static <code>x86_64-unknown-linux-musl</code> executable with zero external <code>crates.io</code> dependencies. Production TLS terminates exclusively in the built-in <code>aether-ingress.service</code> on <code>:80</code>/<code>:443</code> (zero external Nginx or Certbot); <code>aether-daemon</code> binds locally on <code>http://127.0.0.1:8585</code> and is managed via <strong>TUI + CLI + REST API</strong> (plus MCP) — there is no web dashboard.
           </p>
           <p>
-            <strong>Canonical install layout:</strong> binaries live under <code>/usr/local/lib/aether/{aether-daemon,aether-sandbox,aether-cli,aether-bundler,aether-ingress}</code> with a <code>/usr/local/bin/aether</code> symlink. Under systemd, <code>aether-daemon.service</code> uses <code>KillMode=process</code> so daemon restarts never tear down running sandboxed workloads, and <code>aether-ingress.service</code> runs independently so control-plane restarts never drop public <code>:80</code>/<code>:443</code> connections.
+            <strong>Canonical install layout:</strong> binaries live under <code>/usr/local/lib/aether/{aether-daemon,aether-sandbox,aether-cli,aether-bundler,aether-ingress}</code> with a <code>/usr/local/bin/aether</code> symlink. Under systemd, <code>aether-daemon.service</code> uses <code>KillMode=process</code> so daemon restarts never tear down running sandboxed workloads, and <code>aether-ingress.service</code> runs independently with <code>ExecReload=/bin/kill -HUP $MAINPID</code> so control-plane restarts never drop public <code>:80</code>/<code>:443</code> connections.
           </p>
 
           <figure class="diagram-card">
-            <svg viewBox="0 0 820 315" role="img" aria-label="Aether architecture showing Nginx reverse proxy, static assets, aether-daemon control plane, isolated container namespaces, and zero-secret credential proxy">
+            <svg viewBox="0 0 820 315" role="img" aria-label="Aether architecture showing native aether-ingress edge, static assets, aether-daemon control plane, isolated container namespaces, and zero-secret credential proxy">
               <defs>
                 <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                   <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>
@@ -174,10 +174,10 @@
               <text x="105" y="174" text-anchor="middle" font-size="11" fill="#64748b">aether CLI / TUI / MCP</text>
               <text x="105" y="188" text-anchor="middle" font-size="11" fill="#64748b">REST API / Bearer / RBAC</text>
 
-              <!-- Nginx -->
+              <!-- aether-ingress -->
               <rect x="255" y="18" width="230" height="72" rx="9" fill="#047857" fill-opacity="0.12" stroke="#10b981" stroke-width="1.5"/>
-              <text x="370" y="42" text-anchor="middle" font-size="13" font-weight="700" fill="currentColor">Nginx Reverse Proxy + TLS</text>
-              <text x="370" y="60" text-anchor="middle" font-size="11" fill="#64748b">Readiness-Gated Upstreams (500ms retry)</text>
+              <text x="370" y="42" text-anchor="middle" font-size="13" font-weight="700" fill="currentColor">aether-ingress Edge + TLS</text>
+              <text x="370" y="60" text-anchor="middle" font-size="11" fill="#64748b">HTTP/1.1 Keep-Alive · HTTP/2 (h2) · SIGHUP</text>
               <text x="370" y="76" text-anchor="middle" font-size="11" fill="#64748b">Static Fast-Path (Pure &amp; Hybrid Mode)</text>
 
               <!-- Static host folder -->
@@ -233,7 +233,7 @@
                   <th><code>aether-common</code></th>
                   <td data-label="Output">Library</td>
                   <td data-label="Core Modules"><code>codec</code>, <code>obs</code>, <code>security</code>, <code>storage</code></td>
-                  <td data-label="Purpose">Shared schemas, <code>static_assets</code>, <code>tasks</code>, <code>ssrf</code>, <code>policy</code>, <code>secret_proxy</code>, <code>jobs</code>, <code>schedules</code>, <code>metering</code>, <code>preview</code>, <code>nftables</code>, <code>nginx</code>, <code>identity</code>, and <code>crypto</code>.</td>
+                  <td data-label="Purpose">Shared schemas, <code>static_assets</code>, <code>tasks</code>, <code>ssrf</code>, <code>policy</code>, <code>secret_proxy</code>, <code>jobs</code>, <code>schedules</code>, <code>metering</code>, <code>preview</code>, <code>nftables</code>, <code>ingress</code>, <code>identity</code>, and <code>crypto</code>.</td>
                 </tr>
                 <tr data-search="aether-daemon rest api sse auth rbac monitor job worker cron ticker preview proxy" data-search-cat="Architecture">
                   <th><code>aether-daemon</code></th>
@@ -271,7 +271,7 @@
         </section>
 
         <!-- HOSTING, PURE STATIC & HYBRID -->
-        <section id="hosting" class="doc-section" data-keywords="hosting blue green replicas process pod nginx failover pure static hybrid static-releases symlink rollback tls certbot backup restore">
+        <section id="hosting" class="doc-section" data-keywords="hosting blue green replicas process pod ingress sighup pure static hybrid static-releases symlink rollback tls acme backup restore">
           <span class="section-eyebrow">Web &amp; Service Hosting</span>
           <h2>Blue-Green, Replicas, Pure Static &amp; Hybrid Mode</h2>
           <p>
@@ -282,12 +282,12 @@
             <article class="card">
               <div class="card-icon pill blue">BG</div>
               <h4>Zero-Downtime Blue-Green</h4>
-              <p>Starts candidate generation beside the live one, probes readiness, atomically flips Nginx upstream and static symlink, and only terminates the old container once traffic is healthy.</p>
+              <p>Starts candidate generation beside the live one, probes readiness, atomically flips <code>aether-ingress</code> routing (<code>SIGHUP</code> reload) and static symlink, and only terminates the old container once traffic is healthy.</p>
             </article>
             <article class="card">
               <div class="card-icon pill emerald">32×</div>
-              <h4>Multi-Replica &amp; Instant Failover</h4>
-              <p>Scale up to 32 workers in <code>process</code> mode (single container, low RAM) or <code>pod</code> mode (separate isolated containers). Only healthy ports enter the Nginx pool via <code>select_ready_replica_ports</code> with <code>500ms</code> retry failover across <code>502/503/504</code>.</p>
+              <h4>Multi-Replica &amp; Readiness Gating</h4>
+              <p>Scale up to 32 workers in <code>process</code> mode (single container, low RAM) or <code>pod</code> mode (separate isolated containers). Only healthy ports enter the active <code>aether-ingress</code> upstream pool via <code>select_ready_replica_ports</code>.</p>
             </article>
             <article class="card">
               <div class="card-icon pill violet">ST</div>
@@ -297,7 +297,7 @@
             <article class="card">
               <div class="card-icon pill amber">HY</div>
               <h4>Hybrid Mode</h4>
-              <p>Static paths (e.g. <code>/_nuxt/</code>, <code>/assets/</code>, <code>/public/</code>) are extracted to the host and served directly by Nginx without shipping Nginx inside your container. Dynamic SSR/API routes proxy into the container.</p>
+              <p>Static paths (e.g. <code>/_nuxt/</code>, <code>/assets/</code>, <code>/public/</code>) are extracted to the host and served directly by <code>aether-ingress</code> without shipping a web server inside your container. Dynamic SSR/API routes proxy into the container.</p>
             </article>
           </div>
 
@@ -308,7 +308,7 @@
 ├── static -&gt; static-releases/2.4.1   # Atomic symlink flipped during blue-green cutover
 └── static-releases/
     ├── 2.4.0/                        # Kept for instant zero-copy rollback
-    └── 2.4.1/                        # Active release served directly by Nginx</code></pre>
+    └── 2.4.1/                        # Active release served directly by aether-ingress</code></pre>
           </div>
 
           <div class="accordion">
@@ -346,7 +346,7 @@ restart_policy:
               <summary>TLS automation, self-signed Ed25519 certs &amp; encrypted backups</summary>
               <div class="details-body">
                 <ul class="clean-list">
-                  <li><strong>Certbot + Nginx TLS:</strong> TLS terminates at Nginx (Certbot) only, with automated provisioning and periodic renewal checks inside <code>aether-daemon</code> (renews when &lt; 12h remain). The daemon itself always binds plain HTTP on <code>http://127.0.0.1:8585</code>.</li>
+                  <li><strong>Native ACMEv2 &amp; Root CA TLS:</strong> TLS terminates exclusively in <code>aether-ingress.service</code> on <code>:80</code>/<code>:443</code> (zero external Nginx or Certbot), supporting ACMEv2 (<code>http-01</code> &amp; <code>dns-01</code>), custom PEM bundles, and the built-in Root CA (<code>self_ca</code>). The daemon itself always binds plain HTTP on <code>http://127.0.0.1:8585</code>.</li>
                   <li><strong>Pure-Rust Ed25519 Self-Signed Certs:</strong> Built-in SAN certificate generation for private/staging domains without shelling out to OpenSSL.</li>
                   <li><strong>Encrypted Backups &amp; Restore:</strong> Creates path-traversal-hardened local <code>.tar.gz</code> archives (<code>backup.rs</code>) supporting PAX long/unicode paths and AES-256-GCM passphrase encryption. Remote S3-compatible / HTTPS upload is handled by <code>aether-bundler</code>, not <code>backup.rs</code>.</li>
                 </ul>
@@ -360,8 +360,13 @@ restart_policy:
           <span class="section-eyebrow">Web &amp; Service Hosting</span>
           <h2>Native TLS Ingress (<code>aether-ingress</code>)</h2>
           <p>
-            <code>aether-ingress</code> is an optional zero-dependency edge proxy running as an independent systemd unit (<code>aether-ingress.service</code>) on <code>:80</code> and <code>:443</code>. Because it is decoupled from <code>aether-daemon.service</code>, daemon restarts never interrupt active TLS connections, WebSocket tunnels, or proxied sibling services.
+            <code>aether-ingress</code> is the sole zero-dependency native edge proxy (zero external Nginx or Certbot), running as an independent systemd unit (<code>aether-ingress.service</code>) on <code>:80</code> and <code>:443</code>. Because it is decoupled from <code>aether-daemon.service</code>, daemon restarts never interrupt active TLS connections, HTTP/2 streams, WebSocket tunnels, or proxied sibling services.
           </p>
+          <ul class="clean-list">
+            <li><strong>HTTP/1.1 client Keep-Alive:</strong> Persistent connections with a <code>60s</code> idle timeout and up to <code>1000</code> requests per connection.</li>
+            <li><strong>RFC 9113 HTTP/2 multiplexing:</strong> Negotiated via ALPN <code>h2</code>, supporting <code>128</code> concurrent streams per connection, RFC 7541 HPACK header compression, and flow-controlled 16 KiB <code>DATA</code> frame streaming.</li>
+            <li><strong><code>SIGHUP</code> instant reload:</strong> Triggered manually via <code>systemctl reload aether-ingress</code> (<code>ExecReload=/bin/kill -HUP $MAINPID</code>) or automatically notified by <code>aether-daemon</code> whenever instances, routes, or TLS certificates change — zero dropped connections.</li>
+          </ul>
           <div class="card-grid">
             <article class="card">
               <div class="card-icon pill emerald">TLS</div>
@@ -371,7 +376,7 @@ restart_policy:
             <article class="card">
               <div class="card-icon pill blue">64K</div>
               <h4>Hot-File Cache, Compression &amp; Resume</h4>
-              <p>Promotes hot small files into a <strong>32 MiB LRU RAM cache</strong> (2-hit admission, 256 KiB cap, <code>(mtime, size)</code> check) while large files stay in the OS page cache via <strong>64 KiB disk streaming</strong>. Adds dynamic <code>zstd</code>/<code>gzip</code> compression (1 KiB–10 MiB), sidecar priority, <code>Accept-Ranges: bytes</code>, <code>If-Range</code>, and <code>416</code>.</p>
+              <p>Promotes hot small files into a <strong>32 MiB LRU RAM cache</strong> (2-hit admission, 256 KiB cap, <code>(mtime, size)</code> check) while large files stay in the OS page cache via <strong>64 KiB disk streaming</strong>. Adds dynamic <code>zstd</code>/<code>br</code>/<code>gzip</code> compression (1 KiB–10 MiB), sidecar priority, <code>Accept-Ranges: bytes</code>, <code>If-Range</code>, and <code>416</code>.</p>
             </article>
             <article class="card">
               <div class="card-icon pill violet">AC</div>
@@ -388,8 +393,8 @@ restart_policy:
           <h3 id="ingress-streaming">Hot-File RAM Cache, Dynamic Compression &amp; Streaming</h3>
           <ul class="clean-list">
             <li><strong>Hot-File RAM Cache (<code>HotFileCache</code>):</strong> Controlled by <code>static_cache_enabled: true</code>, <code>static_cache_max_bytes: 32 MiB</code> (<code>33554432</code>), <code>static_cache_max_file_bytes: 256 KiB</code> (<code>262144</code>), and <code>static_cache_min_hits: 2</code>. A <strong>2-hit admission filter</strong> backed by a bounded <strong>8,192-key hit table with halving decay</strong> (halves all counters and drops zeros when full) prevents one-hit scans from polluting RAM. Entries live under a strict <strong>LRU global byte budget</strong>, validate <code>(mtime, size)</code> on every lookup to evict stale files, and leave larger files in the OS page cache via 64 KiB disk streaming.</li>
-            <li><strong>Dynamic Compression (<code>zstd</code> / <code>gzip</code>):</strong> Enabled by default (<code>compression_enabled: true</code>, <code>compression_min_bytes: 1024</code>, <code>compression_max_bytes: 10 MiB</code> / <code>10485760</code>) for compressible MIME types (<code>text/*</code>, <code>application/javascript</code>, <code>application/x-javascript</code>, <code>application/json</code>, <code>application/xml</code>, <code>application/xhtml+xml</code>, <code>application/wasm</code>, <code>application/manifest+json</code>, <code>application/ld+json</code>, <code>image/svg+xml</code>, <code>font/ttf</code>, <code>font/otf</code>). Never compresses raster images, video, audio, <code>woff2</code>, <code>zip</code>, <code>pdf</code>, or pre-compressed formats. Emits <code>Vary: Accept-Encoding</code> and encoding-scoped <code>ETag</code> (<code>-zst</code> / <code>-gz</code>) only when the compressed output is smaller than raw.</li>
-            <li><strong>Static Priority &amp; Pre-Compressed Sidecars (<code>.zst</code> / <code>.br</code> / <code>.gz</code>):</strong> For non-<code>Range</code> requests, serving checks: (1) <code>HotFileCache</code>, (2) pre-compressed sidecars inside canonicalized <code>static_root</code> (<code>zstd</code> → <code>br</code> → <code>gzip</code>), (3) dynamic <code>zstd</code> → <code>gzip</code> compression, and (4) raw file from cache or 64 KiB disk stream. <code>Range</code> requests bypass compression to preserve exact byte offsets.</li>
+            <li><strong>Dynamic Compression (<code>zstd</code> / <code>br</code> / <code>gzip</code>):</strong> Enabled by default (<code>compression_enabled: true</code>, <code>compression_min_bytes: 1024</code>, <code>compression_max_bytes: 10 MiB</code> / <code>10485760</code>) for compressible MIME types (<code>text/*</code>, <code>application/javascript</code>, <code>application/x-javascript</code>, <code>application/json</code>, <code>application/xml</code>, <code>application/xhtml+xml</code>, <code>application/wasm</code>, <code>application/manifest+json</code>, <code>application/ld+json</code>, <code>image/svg+xml</code>, <code>font/ttf</code>, <code>font/otf</code>) using pure-Rust <code>core</code> codecs including RFC 7932 Brotli (<code>br</code>). Never compresses raster images, video, audio, <code>woff2</code>, <code>zip</code>, <code>pdf</code>, or pre-compressed formats. Honors <code>Accept-Encoding</code> quality weights (tie-break: <code>zstd</code> → <code>br</code> → <code>gzip</code>) and emits <code>Vary: Accept-Encoding</code> and encoding-scoped <code>ETag</code> (<code>-zst</code> / <code>-br</code> / <code>-gz</code>) only when the compressed output is smaller than raw.</li>
+            <li><strong>Static Priority &amp; Pre-Compressed Sidecars (<code>.zst</code> / <code>.br</code> / <code>.gz</code>):</strong> For non-<code>Range</code> requests, serving checks: (1) <code>HotFileCache</code>, (2) pre-compressed sidecars inside canonicalized <code>static_root</code> (<code>zstd</code> → <code>br</code> → <code>gzip</code>), (3) dynamic <code>zstd</code> → <code>br</code> → <code>gzip</code> compression, and (4) raw file from cache or 64 KiB disk stream. <code>Range</code> requests bypass compression to preserve exact byte offsets.</li>
             <li><strong>Proxied Response Compression:</strong> Known-length proxied upstream responses within <code>compression_min_bytes..=compression_max_bytes</code> with compressible MIME types are compressed dynamically (updating <code>Content-Length</code>, adding <code>Content-Encoding</code> and <code>Vary: Accept-Encoding</code>, and scoping strong <code>ETag</code>). SSE (<code>text/event-stream</code>), WebSocket upgrades (<code>101</code>), chunked/unknown-length, <code>HEAD</code>, <code>204</code>/<code>304</code>/<code>1xx</code>, already-encoded, and binary responses stream untouched in 64 KiB chunks.</li>
             <li><strong>Conditional Caching (<code>304 Not Modified</code>) &amp; <code>If-Range</code>:</strong> Every static response emits a strong <code>ETag</code> and RFC 7231 IMF-fixdate <code>Last-Modified</code> header. Honors <code>If-None-Match</code> (comma-separated tags or <code>*</code>) and falls back to <code>If-Modified-Since</code>. <code>If-Range</code> matches strong <code>ETag</code> or <code>Last-Modified</code> (serving <code>206 Partial Content</code> on match or full <code>200 OK</code> on mismatch).</li>
             <li><strong>Tiered <code>Cache-Control</code>:</strong> Configurable under <code>ingress.security</code> (set any tier to <code>null</code> to omit): <code>cache_control_immutable</code> (default <code>public, max-age=31536000, immutable</code> for hashed assets under <code>/assets/</code>, <code>/_nuxt/</code>, <code>/_next/static/</code>), <code>cache_control_html</code> (default <code>no-cache, must-revalidate</code> for HTML and SPA fallbacks), and <code>cache_control_default</code> (default <code>public, max-age=3600</code>).</li>
@@ -401,7 +406,7 @@ restart_policy:
           </p>
           <ul class="clean-list">
             <li><strong>TLS 1.3 Resumption (<code>psk_dhe_ke</code>):</strong> Forward-secret ephemeral ECDHE key exchange on every resume. Uses a <strong>1-hour auto-rotating STEK</strong> (2-slot key ring zeroized on retirement), <strong>SNI-bound AAD</strong> (safe with multi-domain <code>ServerCertResolver</code>), and <strong>zero 0-RTT early data</strong> (replay-immune).</li>
-            <li><strong>TLS 1.2 Resumption (stateful Session-ID cache):</strong> RFC 5246 server-side LRU cache (default <code>4096</code> entries, <code>10m</code> / <code>600s</code> TTL) requiring <strong>RFC 7627 Extended Master Secret (EMS)</strong>, bound to normalized SNI, with <strong>volatile zeroization</strong> of <code>master_secret</code> on eviction, expiry, or drop. <strong>NO legacy RFC 5077 stateless tickets</strong> (<code>tls_session_tickets: false</code>) — matching Nginx <code>ssl_session_cache shared:SSL:10m; ssl_session_timeout 10m; ssl_session_tickets off;</code>.</li>
+            <li><strong>TLS 1.2 Resumption (stateful Session-ID cache):</strong> RFC 5246 server-side LRU cache (default <code>4096</code> entries, <code>10m</code> / <code>600s</code> TTL) requiring <strong>RFC 7627 Extended Master Secret (EMS)</strong>, bound to normalized SNI, with <strong>volatile zeroization</strong> of <code>master_secret</code> on eviction, expiry, or drop. <strong>NO legacy RFC 5077 stateless tickets</strong> (<code>tls_session_tickets: false</code>).</li>
             <li><strong>Configuration &amp; Bounds:</strong> Defaults to <code>tls_session_resumption: true</code> (disableable via <code>false</code>), <code>tls_session_cache_ttl_secs: 600</code> (validated <code>60..=7200</code>), <code>tls_session_cache_capacity: 4096</code> (validated <code>1..=65536</code>), and <code>tls_session_tickets: false</code>.</li>
           </ul>
           <div tabindex="0" role="region" aria-labelledby="tls12-suites-caption" class="table-wrapper">
@@ -498,10 +503,10 @@ restart_policy:
                   <td data-label="Default"><code>true</code> / <code>600</code> / <code>4096</code></td>
                   <td data-label="Behavior">Forward-secret resumption (disableable via <code>false</code>). TLS 1.3 uses <code>psk_dhe_ke</code> (ephemeral ECDHE), 1-hour auto-rotating 2-slot STEK (zeroized on retirement), SNI-bound AAD, and no 0-RTT early data. TLS 1.2 uses a stateful RFC 5246 LRU Session-ID cache (TTL <code>60..=7200</code>s, capacity <code>1..=65536</code>) requiring EMS, SNI binding, and volatile zeroization of <code>master_secret</code>.</td>
                 </tr>
-                <tr data-search="compression_enabled compression_min_bytes compression_max_bytes zstd gzip vary etag" data-search-cat="Ingress">
+                <tr data-search="compression_enabled compression_min_bytes compression_max_bytes zstd br brotli gzip vary etag" data-search-cat="Ingress">
                   <th><code>compression_enabled</code> / <code>compression_min_bytes</code> / <code>compression_max_bytes</code></th>
                   <td data-label="Default"><code>true</code> / <code>1024</code> / <code>10485760</code> (10 MiB)</td>
-                  <td data-label="Behavior">Dynamic <code>zstd</code>/<code>gzip</code> compression for compressible MIME types (sidecars take priority; <code>Range</code> bypassed; skips SSE/WebSocket/chunked/binary proxied responses).</td>
+                  <td data-label="Behavior">Dynamic <code>zstd</code>/<code>br</code>/<code>gzip</code> compression (RFC 7932 pure-Rust Brotli, <code>q=</code> weights, tie-break <code>zstd</code> → <code>br</code> → <code>gzip</code>) for compressible MIME types (sidecars take priority; <code>Range</code> bypassed; skips SSE/WebSocket/chunked/binary proxied responses).</td>
                 </tr>
                 <tr data-search="static_cache_enabled static_cache_max_bytes static_cache_max_file_bytes static_cache_min_hits hotfilecache lru mtime" data-search-cat="Ingress">
                   <th><code>static_cache_enabled</code> / <code>static_cache_max_bytes</code> / <code>static_cache_max_file_bytes</code> / <code>static_cache_min_hits</code></th>
@@ -530,7 +535,14 @@ restart_policy:
                 <div class="code-block">
                   <div class="code-header"><span>yaml — /etc/aether/aether.yml</span><button class="copy-btn" type="button">Copy</button></div>
                   <pre><code>ingress:
-  enabled: true
+  http_bind: "0.0.0.0:80"
+  https_bind: "0.0.0.0:443"
+  control_socket: "/run/aether/ingress.sock"
+  upstream_connect_timeout_ms: 3000
+  upstream_retry_attempts: 3
+  upstream_retry_backoff_ms: 50
+  upstream_hold_timeout_secs: 15
+  upstream_max_held_requests: 512
   security:
     hsts_max_age: 31536000
     hsts_include_subdomains: true
@@ -1070,7 +1082,7 @@ aether_tasks_memory_mb_seconds_total{tenant="acme"} 98500</code></pre>
                   <th><code>/api/service/{start,stop,restart}</code></th>
                   <td data-label="Method"><span class="method post">POST</span></td>
                   <td data-label="Access">System admin</td>
-                  <td data-label="Description">Start, stop, or restart allowlisted host system services (e.g. Nginx).</td>
+                  <td data-label="Description">Start, stop, or restart allowlisted host system services (e.g. <code>aether-ingress</code>).</td>
                 </tr>
                 <tr data-cat="hosting" data-search="npm registry organization scope view" data-search-cat="API">
                   <th><code>/api/npm/{registry,organization,view}</code></th>
@@ -1391,10 +1403,10 @@ aether_tasks_memory_mb_seconds_total{tenant="acme"} 98500</code></pre>
           <span class="section-eyebrow">Reference</span>
           <h2>Configuration (<code>/etc/aether/aether.yml</code>) &amp; Hosting These Docs</h2>
           <p>
-            Aether reads its daemon configuration from <code>/etc/aether/aether.yml</code> (override with <code>AETHER_CONFIG</code>). Atomic saves enforce <code>0o600</code> permissions so API tokens and registry credentials are never world-readable. <strong>Schema convention:</strong> configuration files use <code>snake_case</code> YAML, while the REST JSON API uses <code>camelCase</code>. TLS terminates exclusively at Nginx (Certbot); the daemon binds <code>http://127.0.0.1:8585</code>.
+            Aether reads its daemon configuration from <code>/etc/aether/aether.yml</code> (override with <code>AETHER_CONFIG</code>). Atomic saves enforce <code>0o600</code> permissions so API tokens and registry credentials are never world-readable. <strong>Schema convention:</strong> configuration files use <code>snake_case</code> YAML, while the REST JSON API uses <code>camelCase</code>. TLS terminates exclusively in <code>aether-ingress.service</code> on <code>:80</code>/<code>:443</code> (zero external Nginx or Certbot); the daemon binds <code>http://127.0.0.1:8585</code>.
           </p>
           <p>
-            <strong>Canonical install layout:</strong> binaries in <code>/usr/local/lib/aether/{aether-daemon,aether-sandbox,aether-cli,aether-bundler,aether-ingress}</code>, CLI symlink at <code>/usr/local/bin/aether</code>, <code>aether-daemon.service</code> configured with <code>KillMode=process</code>, and optional independent <code>aether-ingress.service</code> for native <code>:80</code>/<code>:443</code> TLS termination.
+            <strong>Canonical install layout:</strong> binaries in <code>/usr/local/lib/aether/{aether-daemon,aether-sandbox,aether-cli,aether-bundler,aether-ingress}</code>, CLI symlink at <code>/usr/local/bin/aether</code>, <code>aether-daemon.service</code> configured with <code>KillMode=process</code>, and independent <code>aether-ingress.service</code> with <code>ExecReload=/bin/kill -HUP $MAINPID</code> for native <code>:80</code>/<code>:443</code> TLS termination.
           </p>
 
           <div class="accordion">
