@@ -286,9 +286,56 @@ fn build_cli_app() -> CliApp {
             "prune-obsolete",
             "Automatically drop obsolete variables absent from target .env.example",
         ))
+        .with_flag(FlagSpec::value(
+            None,
+            "port",
+            "PORT=TARGET",
+            "Bind or override exposed container port to domain/host port (repeatable)",
+        ))
+        .with_flag(FlagSpec::value(
+            None,
+            "drop-port",
+            "PORT",
+            "Remove a port mapping during update (repeatable)",
+        ))
+        .with_flag(FlagSpec::value(
+            None,
+            "rename-port",
+            "OLD=NEW",
+            "Carry bound target from OLD port onto NEW port and drop OLD (repeatable)",
+        ))
         .with_example("aether update pod-test latest")
         .with_example("aether update pod-test 1.0.8 -y --prune-obsolete")
+        .with_example("aether update pod-test 1.0.8 --port 3012=admin.example.com --rename-port 3012=3022")
         .with_example("aether update pod-test 1.0.8 --rename API_ENDPOINT=SERVICE_API_URL --unset LEGACY_FLAG"),
+    )
+    .with_command(
+        CommandSpec::new(
+            "ports",
+            "Inspect or live-update exposed container port bindings (zero restart)",
+        )
+        .with_category("Instance Management")
+        .with_description(
+            "Inspect active and manifest-exposed ports for an instance, or bind/unbind ports live via aether-ingress with zero container restart.",
+        )
+        .with_arg(ArgSpec::required(
+            "id_or_name",
+            "Instance ID or pod name (required)",
+        ))
+        .with_flag(FlagSpec::value(
+            None,
+            "set",
+            "PORT=TARGET",
+            "Bind or update a port mapping (repeatable; empty target unbinds)",
+        ))
+        .with_flag(FlagSpec::value(
+            None,
+            "unset",
+            "PORT",
+            "Remove a port mapping completely (repeatable)",
+        ))
+        .with_example("aether ports pod-test")
+        .with_example("aether ports pod-test --set 3032=metrics.staging.ramp.global"),
     )
     // Security & Firewall (Egress)
     .with_command(
@@ -3697,6 +3744,10 @@ fn handle_subcommands(args: &[String]) -> bool {
             let mut explicit_vars = std::collections::HashMap::new();
             let mut remove_vars: Vec<String> = Vec::new();
             let mut rename_pairs: Vec<(String, String)> = Vec::new();
+            let mut port_sets: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            let mut port_drops: Vec<String> = Vec::new();
+            let mut port_renames: Vec<(String, String)> = Vec::new();
             let mut prune_obsolete = false;
             let mut assume_yes = false;
             let mut custom_token = None;
@@ -3727,6 +3778,29 @@ fn handle_subcommands(args: &[String]) -> bool {
                 } else if args[i] == "--prune-obsolete" {
                     prune_obsolete = true;
                     i += 1;
+                } else if args[i] == "--port" && i + 1 < args.len() {
+                    if let Some((p, t)) = args[i + 1].split_once('=') {
+                        let pk = p.trim();
+                        if !pk.is_empty() {
+                            port_sets.insert(pk.to_string(), t.trim().to_string());
+                        }
+                    }
+                    i += 2;
+                } else if args[i] == "--drop-port" && i + 1 < args.len() {
+                    let pk = args[i + 1].trim();
+                    if !pk.is_empty() {
+                        port_drops.push(pk.to_string());
+                    }
+                    i += 2;
+                } else if args[i] == "--rename-port" && i + 1 < args.len() {
+                    if let Some((old_p, new_p)) = args[i + 1].split_once('=') {
+                        let op = old_p.trim();
+                        let np = new_p.trim();
+                        if !op.is_empty() && !np.is_empty() {
+                            port_renames.push((op.to_string(), np.to_string()));
+                        }
+                    }
+                    i += 2;
                 } else if args[i] == "-y" || args[i] == "--yes" {
                     assume_yes = true;
                     i += 1;
@@ -3817,7 +3891,7 @@ fn handle_subcommands(args: &[String]) -> bool {
                 }
             }
 
-            let (reconciled_vars, mut merged_removes, port_override) = if assume_yes {
+            let (reconciled_vars, mut merged_removes, mut port_override) = if assume_yes {
                 // Headless mode (explicit `# @renamed-from` directives carry over automatically)
                 let explicit_rename_targets: std::collections::HashSet<&str> = preview
                     .renames
@@ -3865,6 +3939,25 @@ fn handle_subcommands(args: &[String]) -> bool {
                 run_interactive_cli_merge(&preview, &explicit_vars)
             };
 
+            if !port_sets.is_empty() || !port_drops.is_empty() || !port_renames.is_empty() {
+                let mut map = port_override
+                    .unwrap_or_else(|| preview.port_diff.auto_migrated_ports.clone());
+                for (old_p, new_p) in &port_renames {
+                    let carried = map
+                        .remove(old_p)
+                        .or_else(|| preview.port_diff.old_ports.get(old_p).cloned())
+                        .unwrap_or_default();
+                    map.entry(new_p.clone()).or_insert(carried);
+                }
+                for dp in &port_drops {
+                    map.remove(dp);
+                }
+                for (pk, pv) in port_sets {
+                    map.insert(pk, pv);
+                }
+                port_override = Some(map);
+            }
+
             for k in remove_vars {
                 if !merged_removes.contains(&k) {
                     merged_removes.push(k);
@@ -3900,6 +3993,95 @@ fn handle_subcommands(args: &[String]) -> bool {
                     std::process::exit(1);
                 }
             }
+        }
+        "ports" | "port" => {
+            if args.iter().any(|a| a == "--help" || a == "-h") {
+                print_subcommand_help("ports");
+                std::process::exit(0);
+            }
+            let mut positional = Vec::new();
+            let mut set_pairs: Vec<(String, String)> = Vec::new();
+            let mut unset_ports: Vec<String> = Vec::new();
+            let mut custom_token = None;
+            let mut i = 2;
+            while i < args.len() {
+                if args[i] == "--set" && i + 1 < args.len() {
+                    if let Some((p, t)) = args[i + 1].split_once('=') {
+                        set_pairs.push((p.trim().to_string(), t.trim().to_string()));
+                    }
+                    i += 2;
+                } else if args[i] == "--unset" && i + 1 < args.len() {
+                    unset_ports.push(args[i + 1].trim().to_string());
+                    i += 2;
+                } else if (args[i] == "--token" || args[i] == "-t") && i + 1 < args.len() {
+                    custom_token = Some(args[i + 1].clone());
+                    i += 2;
+                } else if !args[i].starts_with('-') {
+                    positional.push(args[i].clone());
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            if positional.is_empty() {
+                eprintln!("Usage: aether ports <id_or_name> [--set PORT=TARGET] [--unset PORT]");
+                std::process::exit(1);
+            }
+            let inst_id = &positional[0];
+            let client = client::DaemonClient::with_token(custom_token);
+            let (mut active, exposed) = match client.fetch_instance_ports(inst_id) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    std::process::exit(1);
+                }
+            };
+            if !set_pairs.is_empty() || !unset_ports.is_empty() {
+                for p in unset_ports {
+                    active.remove(&p);
+                }
+                for (p, t) in set_pairs {
+                    active.insert(p, t);
+                }
+                match client.save_instance_ports(inst_id, &active) {
+                    Ok(saved) => {
+                        active = saved;
+                        println!("Updated ports live for '{}' (zero restart).", inst_id);
+                    }
+                    Err(e) => {
+                        eprintln!("Error updating ports: {}", e);
+                        std::process::exit(1);
+                    }
+                }
+            }
+            let mut all_keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            all_keys.extend(active.keys().cloned());
+            all_keys.extend(exposed.keys().cloned());
+            if out_fmt == OutputFormat::Json {
+                println!(
+                    "{}",
+                    webergency_stack_core::codec::json::to_string_pretty(&webergency_stack_core::json!({
+                        "instanceId": inst_id,
+                        "ports": active,
+                        "exposedPorts": exposed,
+                    }))
+                );
+            } else {
+                println!("{:<8} {:<10} {}", "PORT", "STATUS", "TARGET");
+                for k in all_keys {
+                    let (status, target) = match (active.get(&k), exposed.get(&k)) {
+                        (Some(t), Some(_)) if !t.is_empty() => ("BOUND", t.as_str()),
+                        (Some(_), Some(_)) => ("OPEN", "(unbound)"),
+                        (None, Some(def)) if !def.is_empty() => ("MISSING", def.as_str()),
+                        (None, Some(_)) => ("OPEN", "(unbound)"),
+                        (Some(t), None) if !t.is_empty() => ("CUSTOM", t.as_str()),
+                        (Some(_), None) => ("OBSOLETE", "(unbound)"),
+                        (None, None) => ("?", ""),
+                    };
+                    println!("{:<8} {:<10} {}", k, status, target);
+                }
+            }
+            std::process::exit(0);
         }
         "replicas" | "replica" | "reps" => {
             if top_parsed.is_help() {
@@ -4559,7 +4741,100 @@ fn run_interactive_cli_merge(
         }
     }
 
-    let port_override = if preview.port_diff.auto_migrated {
+    let mut mapped_obsolete_ports = std::collections::HashSet::new();
+    let has_port_changes = !preview.port_diff.added.is_empty()
+        || !preview.port_diff.removed.is_empty()
+        || preview.port_diff.renamed.iter().any(|r| r.explicit);
+
+    let port_override = if has_port_changes {
+        let mut next_ports = preview.port_diff.kept.clone();
+        println!("\n--- Port Reconciliation ---");
+
+        for ren in preview.port_diff.renamed.iter().filter(|r| r.explicit) {
+            println!(
+                "  \x1b[36mPORT RENAMED\x1b[0m: :{} -> :{} (carried: {})",
+                ren.old_port,
+                ren.new_port,
+                if ren.target.is_empty() {
+                    "(unbound)"
+                } else {
+                    ren.target.as_str()
+                }
+            );
+            let input = prompt_input("  Press Enter to keep carried target, or type new binding", None)
+                .unwrap_or_default();
+            let chosen = if input.is_empty() {
+                ren.target.clone()
+            } else {
+                input
+            };
+            next_ports.insert(ren.new_port.clone(), chosen);
+            mapped_obsolete_ports.insert(ren.old_port.clone());
+        }
+
+        for add in &preview.port_diff.added {
+            let hint = preview
+                .port_diff
+                .renamed
+                .iter()
+                .find(|r| !r.explicit && r.new_port == add.port && !mapped_obsolete_ports.contains(&r.old_port));
+            println!(
+                "  \x1b[32mPORT ADDED\x1b[0m: :{} (default: {})",
+                add.port,
+                if add.target.is_empty() {
+                    "(unbound)"
+                } else {
+                    add.target.as_str()
+                }
+            );
+            if let Some(h) = hint {
+                println!(
+                    "  \x1b[36mHint:\x1b[0m Looks renamed from removed :{} (={}). Type 'm' to copy & drop old.",
+                    h.old_port,
+                    if h.target.is_empty() {
+                        "(unbound)"
+                    } else {
+                        h.target.as_str()
+                    }
+                );
+            }
+            let input = prompt_input(
+                "  Enter domain/target (Enter for default/unbound, 'm' to map suggested)",
+                None,
+            )
+            .unwrap_or_default();
+            if input.eq_ignore_ascii_case("m")
+                && let Some(h) = hint
+            {
+                next_ports.insert(add.port.clone(), h.target.clone());
+                mapped_obsolete_ports.insert(h.old_port.clone());
+            } else if input.is_empty() {
+                next_ports.insert(add.port.clone(), add.target.clone());
+            } else {
+                next_ports.insert(add.port.clone(), input);
+            }
+        }
+
+        for rem in &preview.port_diff.removed {
+            if mapped_obsolete_ports.contains(&rem.port) {
+                continue;
+            }
+            println!(
+                "  \x1b[35mPORT REMOVED\x1b[0m: :{} (={})",
+                rem.port,
+                if rem.target.is_empty() {
+                    "(unbound)"
+                } else {
+                    rem.target.as_str()
+                }
+            );
+            if !prompt_confirm("  Drop removed port mapping?", true).unwrap_or(true) {
+                next_ports.insert(rem.port.clone(), rem.target.clone());
+            }
+        }
+
+        Some(next_ports)
+    } else if preview.port_diff.auto_migrated {
         if !preview.port_diff.auto_migrated_ports.is_empty() {
             println!("\nSmart Port Auto-Migration:");
             for (new_port, domain) in &preview.port_diff.auto_migrated_ports {

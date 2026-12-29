@@ -25,11 +25,12 @@ use crate::routes::certs::{handle_clear_certificate, handle_generate_certs};
 use crate::routes::instances::{
     handle_create_instance, handle_disable_instance, handle_enable_instance,
     handle_get_instance_config_raw, handle_get_instance_env_example_raw,
-    handle_get_instance_env_raw, handle_instance_backup, handle_instance_logs,
-    handle_instance_logs_stream, handle_instance_restore, handle_kill, handle_list_backups,
-    handle_post_instance_config_raw, handle_post_instance_env_raw, handle_remove_instance,
-    handle_resolve_version, handle_restart_instance, handle_scale_instance, handle_start,
-    handle_stop, handle_update_instance, handle_update_preview,
+    handle_get_instance_env_raw, handle_get_instance_ports, handle_instance_backup,
+    handle_instance_logs, handle_instance_logs_stream, handle_instance_restore, handle_kill,
+    handle_list_backups, handle_post_instance_config_raw, handle_post_instance_env_raw,
+    handle_remove_instance, handle_resolve_version, handle_restart_instance, handle_scale_instance,
+    handle_start, handle_stop, handle_update_instance, handle_update_instance_ports,
+    handle_update_preview,
 };
 use crate::routes::network::{
     handle_get_allowlist, handle_instance_egress_get, handle_instance_egress_stream,
@@ -530,6 +531,7 @@ pub fn build_app(state: Arc<RwLock<DaemonState>>) -> Router {
         .route("/api/instance/restart", post(handle_restart_instance))
         .route("/api/instance/scale", post(handle_scale_instance))
         .route("/api/instance/allowlist", post(handle_update_allowlist))
+        .route("/api/instance/ports", post(handle_update_instance_ports))
         .route("/api/instance/start", post(handle_start))
         .route("/api/instance/stop", post(handle_stop))
         .route("/api/instance/generate-certs", post(handle_generate_certs))
@@ -557,6 +559,7 @@ pub fn build_app(state: Arc<RwLock<DaemonState>>) -> Router {
             get(handle_get_instance_env_example_raw),
         )
         .route("/api/instance/:id/allowlist", get(handle_get_allowlist))
+        .route("/api/instance/:id/ports", get(handle_get_instance_ports))
         .route("/api/npm/view", post(handle_npm_view))
         .route("/api/instance/logs", post(handle_instance_logs))
         .route(

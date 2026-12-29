@@ -1,6 +1,6 @@
 use crate::terminal::forms::{
-    ActiveForm, CreateInstanceForm, EnvEditorForm, OrganizationForm, PortVariableField,
-    PortVariablesForm, RegistryForm, SettingsForm,
+    ActiveForm, CreateInstanceForm, EnvEditorForm, OrganizationForm, PortEditorForm,
+    PortVariableField, PortVariablesForm, RegistryForm, SettingsForm,
 };
 use crate::terminal::{Activity, ActivityStep, TaskResult, TerminalManager};
 use std::io::{Write, stdout};
@@ -331,6 +331,30 @@ impl TerminalManager {
             Err(err) => {
                 let _ = tx.send(TaskResult::QuickActionComplete {
                     status_msg: format!("Error saving .env: {}", err),
+                    duration_ms: 4000,
+                    refresh: false,
+                });
+            }
+        });
+    }
+
+    pub(crate) fn execute_save_port_editor(&mut self, form: &PortEditorForm) {
+        let inst_id = form.instance_id.clone();
+        let ports = form.to_ports_map();
+        self.show_status("UPDATING PORT BINDINGS LIVE...", 3000);
+        let client = self.client.clone();
+        let tx = self.task_tx.clone();
+        std::thread::spawn(move || match client.save_instance_ports(&inst_id, &ports) {
+            Ok(_) => {
+                let _ = tx.send(TaskResult::QuickActionComplete {
+                    status_msg: "PORTS UPDATED LIVE (ZERO RESTART)".to_string(),
+                    duration_ms: 3500,
+                    refresh: true,
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(TaskResult::QuickActionComplete {
+                    status_msg: format!("Error updating ports: {}", err),
                     duration_ms: 4000,
                     refresh: false,
                 });

@@ -122,27 +122,31 @@ pub fn resolve_instance_sandbox_config(instance_id: &str) -> Result<(), String> 
     }
     allowed_domains = resolved_domains;
 
-    // Resolve ports using variables
+    // Resolve ports using variables (both $VAR and ${VAR}), preserving operator-bound domains
+    // for exposed ports whose manifest target is empty (e.g. array syntax `ports: [3002, 3012]`).
+    let existing_ports = existing_sandbox
+        .as_ref()
+        .map(|s| s.ports.clone())
+        .unwrap_or_default();
+    let expand_vars = |raw: &str| -> String {
+        let mut out = raw.to_string();
+        for (k, v) in &variables {
+            out = out
+                .replace(&format!("${{{}}}", k), v)
+                .replace(&format!("${}", k), v);
+        }
+        out
+    };
     let mut resolved_ports = std::collections::HashMap::new();
     for (raw_key, raw_val) in &raw_ports {
-        let resolved_key = if let Some(stripped) = raw_key.strip_prefix('$') {
-            variables
-                .get(stripped)
-                .cloned()
-                .unwrap_or_else(|| raw_key.clone())
-        } else {
-            raw_key.clone()
-        };
-
-        let resolved_val = if let Some(stripped) = raw_val.strip_prefix('$') {
-            variables
-                .get(stripped)
-                .cloned()
-                .unwrap_or_else(|| raw_val.clone())
-        } else {
-            raw_val.clone()
-        };
-
+        let resolved_key = expand_vars(raw_key);
+        let mut resolved_val = expand_vars(raw_val);
+        if resolved_val.trim().is_empty()
+            && let Some(prev) = existing_ports.get(&resolved_key)
+            && !prev.trim().is_empty()
+        {
+            resolved_val = prev.clone();
+        }
         resolved_ports.insert(resolved_key, resolved_val);
     }
 

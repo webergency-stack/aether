@@ -733,6 +733,7 @@ pub async fn auth_middleware(
             } else if (path == "/api/state"
                 || path == "/api/backups"
                 || path.ends_with("/allowlist")
+                || path.ends_with("/ports")
                 || path.starts_with("/api/tasks")
                 || path.starts_with("/api/jobs")
                 || path.starts_with("/api/schedules")

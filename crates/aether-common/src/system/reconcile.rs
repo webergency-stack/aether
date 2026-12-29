@@ -9,12 +9,70 @@ use crate::system::registry::load_instance_registry;
 use webergency_stack_core::codec::{ConfigValue, FromJson, ToJson};
 pub use webergency_stack_core::storage::migration::{VariableChangeType, VariableDiff};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortChange {
+    pub port: String,
+    pub target: String,
+}
+
+impl ToJson for PortChange {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "port": self.port,
+            "target": self.target
+        })
+    }
+}
+
+impl FromJson for PortChange {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
+        Ok(Self {
+            port: val.get_as("port")?,
+            target: val.get_as_or("target", String::new()),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortRename {
+    pub old_port: String,
+    pub new_port: String,
+    pub target: String,
+    pub explicit: bool,
+}
+
+impl ToJson for PortRename {
+    fn to_json(&self) -> ConfigValue {
+        webergency_stack_core::json!({
+            "oldPort": self.old_port,
+            "newPort": self.new_port,
+            "target": self.target,
+            "explicit": self.explicit
+        })
+    }
+}
+
+impl FromJson for PortRename {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
+        Ok(Self {
+            old_port: val.get_as("oldPort")?,
+            new_port: val.get_as("newPort")?,
+            target: val.get_as_or("target", String::new()),
+            explicit: val.get_or_default("explicit"),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PortDiff {
     pub old_ports: HashMap<String, String>,
     pub new_ports: HashMap<String, String>,
     pub auto_migrated: bool,
     pub auto_migrated_ports: HashMap<String, String>,
+    pub added: Vec<PortChange>,
+    pub removed: Vec<PortChange>,
+    pub renamed: Vec<PortRename>,
+    pub kept: HashMap<String, String>,
 }
 
 impl ToJson for PortDiff {
@@ -23,7 +81,11 @@ impl ToJson for PortDiff {
             "oldPorts": self.old_ports,
             "newPorts": self.new_ports,
             "autoMigrated": self.auto_migrated,
-            "autoMigratedPorts": self.auto_migrated_ports
+            "autoMigratedPorts": self.auto_migrated_ports,
+            "added": self.added,
+            "removed": self.removed,
+            "renamed": self.renamed,
+            "kept": self.kept
         })
     }
 }
@@ -35,6 +97,10 @@ impl FromJson for PortDiff {
             new_ports: val.get_as_or("newPorts", HashMap::new()),
             auto_migrated: val.get_or_default("autoMigrated"),
             auto_migrated_ports: val.get_as_or("autoMigratedPorts", HashMap::new()),
+            added: val.get_as_or("added", Vec::new()),
+            removed: val.get_as_or("removed", Vec::new()),
+            renamed: val.get_as_or("renamed", Vec::new()),
+            kept: val.get_as_or("kept", HashMap::new()),
         })
     }
 }
@@ -375,6 +441,191 @@ fn suggest_heuristic_renames(
     suggestions
 }
 
+/// Read `# @renamed-from <OLD_PORT>` port directives from `aether.yaml` / `aether.yml` in `dir`.
+pub fn extract_manifest_port_renames(dir: &Path) -> HashMap<String, String> {
+    let yaml_yaml = dir.join("aether.yaml");
+    let yaml_yml = dir.join("aether.yml");
+    let ypath = if yaml_yaml.exists() {
+        yaml_yaml
+    } else if yaml_yml.exists() {
+        yaml_yml
+    } else {
+        return HashMap::new();
+    };
+    fs::read_to_string(ypath)
+        .map(|content| crate::system::manifest::extract_port_renames_from_yaml(&content))
+        .unwrap_or_default()
+}
+
+fn expand_port_template(
+    raw: &str,
+    current_vars: &HashMap<String, String>,
+    target_env_example: &HashMap<String, String>,
+) -> String {
+    let mut out = raw.to_string();
+    for (vk, vv) in current_vars {
+        out = out
+            .replace(&format!("${{{}}}", vk), vv)
+            .replace(&format!("${}", vk), vv);
+    }
+    for (vk, vv) in target_env_example {
+        out = out
+            .replace(&format!("${{{}}}", vk), vv)
+            .replace(&format!("${}", vk), vv);
+    }
+    out
+}
+
+pub fn compute_port_diff(
+    old_ports: &HashMap<String, String>,
+    new_raw_ports: &HashMap<String, String>,
+    target_port_renames: &HashMap<String, String>,
+    current_vars: &HashMap<String, String>,
+    target_env_example: &HashMap<String, String>,
+) -> PortDiff {
+    // 1. Expand variable templates in manifest ports
+    let mut resolved_new = HashMap::new();
+    for (raw_p, raw_t) in new_raw_ports {
+        let mut rp = expand_port_template(raw_p, current_vars, target_env_example);
+        if rp.starts_with('$')
+            && let Some(port_val) = current_vars
+                .get("PORT")
+                .or_else(|| target_env_example.get("PORT"))
+            && !port_val.is_empty()
+        {
+            rp = port_val.clone();
+        }
+        let rt = expand_port_template(raw_t, current_vars, target_env_example);
+        resolved_new.insert(rp, rt);
+    }
+
+    let mut kept = HashMap::new();
+    let mut matched_old = HashSet::new();
+    let mut matched_new = HashSet::new();
+
+    // 2. Kept ports (present in both old and new)
+    for (port, new_target) in &resolved_new {
+        if let Some(old_target) = old_ports.get(port) {
+            let effective = if !old_target.trim().is_empty() {
+                old_target.clone()
+            } else {
+                new_target.clone()
+            };
+            kept.insert(port.clone(), effective);
+            matched_old.insert(port.clone());
+            matched_new.insert(port.clone());
+        }
+    }
+
+    // 3. Explicit renames (`# @renamed-from OLD_PORT`)
+    let mut renamed = Vec::new();
+    let mut sorted_renames: Vec<(&String, &String)> = target_port_renames.iter().collect();
+    sorted_renames.sort_by(|a, b| a.0.cmp(b.0));
+    for (new_p, old_p) in sorted_renames {
+        if !matched_old.contains(old_p)
+            && !matched_new.contains(new_p)
+            && let Some(old_target) = old_ports.get(old_p)
+            && let Some(new_target) = resolved_new.get(new_p)
+        {
+            let carried = if !old_target.trim().is_empty() {
+                old_target.clone()
+            } else {
+                new_target.clone()
+            };
+            renamed.push(PortRename {
+                old_port: old_p.clone(),
+                new_port: new_p.clone(),
+                target: carried,
+                explicit: true,
+            });
+            matched_old.insert(old_p.clone());
+            matched_new.insert(new_p.clone());
+        }
+    }
+
+    // 3b. Single-port fallback (1 -> 1 port change carries existing binding automatically)
+    if old_ports.len() == 1
+        && resolved_new.len() == 1
+        && matched_old.is_empty()
+        && matched_new.is_empty()
+    {
+        let (old_p, old_t) = old_ports.iter().next().unwrap();
+        let (new_p, new_t) = resolved_new.iter().next().unwrap();
+        if old_p != new_p {
+            let carried = if !old_t.trim().is_empty() {
+                old_t.clone()
+            } else {
+                new_t.clone()
+            };
+            renamed.push(PortRename {
+                old_port: old_p.clone(),
+                new_port: new_p.clone(),
+                target: carried,
+                explicit: true,
+            });
+            matched_old.insert(old_p.clone());
+            matched_new.insert(new_p.clone());
+        }
+    }
+
+    // 4. Remaining added and removed ports
+    let mut added: Vec<PortChange> = resolved_new
+        .iter()
+        .filter(|(p, _)| !matched_new.contains(*p))
+        .map(|(p, t)| PortChange {
+            port: p.clone(),
+            target: t.clone(),
+        })
+        .collect();
+    added.sort_by(|a, b| a.port.cmp(&b.port));
+
+    let mut removed: Vec<PortChange> = old_ports
+        .iter()
+        .filter(|(p, _)| !matched_old.contains(*p))
+        .map(|(p, t)| PortChange {
+            port: p.clone(),
+            target: t.clone(),
+        })
+        .collect();
+    removed.sort_by(|a, b| a.port.cmp(&b.port));
+
+    // 5. Heuristic rename hint (non-explicit; interactive UI only) when exactly 1 removed + 1 added
+    if removed.len() == 1 && added.len() == 1 {
+        let rem = &removed[0];
+        let add = &added[0];
+        renamed.push(PortRename {
+            old_port: rem.port.clone(),
+            new_port: add.port.clone(),
+            target: rem.target.clone(),
+            explicit: false,
+        });
+    }
+    renamed.sort_by(|a, b| a.new_port.cmp(&b.new_port));
+
+    // 6. Auto-migrated ports map (kept + explicit renames + added; drops removed)
+    let mut auto_migrated_ports = kept.clone();
+    for r in &renamed {
+        if r.explicit {
+            auto_migrated_ports.insert(r.new_port.clone(), r.target.clone());
+        }
+    }
+    for a in &added {
+        auto_migrated_ports.insert(a.port.clone(), a.target.clone());
+    }
+    let auto_migrated = !auto_migrated_ports.is_empty() || !removed.is_empty();
+
+    PortDiff {
+        old_ports: old_ports.clone(),
+        new_ports: new_raw_ports.clone(),
+        auto_migrated,
+        auto_migrated_ports,
+        added,
+        removed,
+        renamed,
+        kept,
+    }
+}
+
 /// Compute preview diff between active variables, historical snapshot, and target manifest.
 /// Pure calculation decoupled from network/downloading for unit testing.
 #[allow(clippy::too_many_arguments)]
@@ -389,7 +640,7 @@ pub fn compute_preview_diff(
     old_ports: &HashMap<String, String>,
     new_raw_ports: &HashMap<String, String>,
 ) -> MigrationPreview {
-    compute_preview_diff_full(
+    compute_preview_diff_with_ports(
         instance_id,
         current_version,
         target_version,
@@ -401,11 +652,10 @@ pub fn compute_preview_diff(
         target_template_vars,
         old_ports,
         new_raw_ports,
+        &HashMap::new(),
     )
 }
 
-/// Full preview diff supporting explicit `# @renamed-from` directives, heuristic rename hints,
-/// and `.env.example` default-value drift detection.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_preview_diff_full(
     instance_id: &str,
@@ -419,6 +669,39 @@ pub fn compute_preview_diff_full(
     target_template_vars: &HashSet<String>,
     old_ports: &HashMap<String, String>,
     new_raw_ports: &HashMap<String, String>,
+) -> MigrationPreview {
+    compute_preview_diff_with_ports(
+        instance_id,
+        current_version,
+        target_version,
+        current_vars,
+        historical_vars,
+        current_env_example,
+        target_env_example,
+        target_renames,
+        target_template_vars,
+        old_ports,
+        new_raw_ports,
+        &HashMap::new(),
+    )
+}
+
+/// Full preview diff supporting explicit `# @renamed-from` directives for both env vars and ports,
+/// heuristic rename hints, and `.env.example` default-value drift detection.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_preview_diff_with_ports(
+    instance_id: &str,
+    current_version: &str,
+    target_version: &str,
+    current_vars: &HashMap<String, String>,
+    historical_vars: Option<&HashMap<String, String>>,
+    current_env_example: &HashMap<String, String>,
+    target_env_example: &HashMap<String, String>,
+    target_renames: &HashMap<String, String>,
+    target_template_vars: &HashSet<String>,
+    old_ports: &HashMap<String, String>,
+    new_raw_ports: &HashMap<String, String>,
+    target_port_renames: &HashMap<String, String>,
 ) -> MigrationPreview {
     let is_downgrade = is_downgrade_version(current_version, target_version);
     let has_history = historical_vars.is_some();
@@ -544,55 +827,14 @@ pub fn compute_preview_diff_full(
     renames.sort_by(|a, b| a.new_key.cmp(&b.new_key));
     default_changes.sort_by(|a, b| a.key.cmp(&b.key));
 
-    // 3. Port Diff and Single-Port Auto-Migration
-    let mut auto_migrated = false;
-    let mut auto_migrated_ports = HashMap::new();
-
-    if old_ports.len() == 1 && new_raw_ports.len() == 1 {
-        let (old_port, old_domain_url) = old_ports.iter().next().unwrap();
-        let (new_port_key, _) = new_raw_ports.iter().next().unwrap();
-
-        let mut resolved_port_key = new_port_key.clone();
-        for (vk, vv) in current_vars {
-            let pat = format!("${}", vk);
-            let pat_b = format!("${{{}}}", vk);
-            resolved_port_key = resolved_port_key.replace(&pat_b, vv).replace(&pat, vv);
-        }
-        for (vk, vv) in target_env_example {
-            let pat = format!("${}", vk);
-            let pat_b = format!("${{{}}}", vk);
-            resolved_port_key = resolved_port_key.replace(&pat_b, vv).replace(&pat, vv);
-        }
-        if resolved_port_key.starts_with('$') {
-            if let Some(port_val) = current_vars
-                .get("PORT")
-                .or_else(|| target_env_example.get("PORT"))
-            {
-                if !port_val.is_empty() {
-                    resolved_port_key = port_val.clone();
-                } else {
-                    resolved_port_key = old_port.clone();
-                }
-            } else {
-                resolved_port_key = old_port.clone();
-            }
-        }
-
-        let mut resolved_domain_val = old_domain_url.clone();
-        for (vk, vv) in current_vars {
-            let pat = format!("${}", vk);
-            let pat_b = format!("${{{}}}", vk);
-            resolved_domain_val = resolved_domain_val.replace(&pat_b, vv).replace(&pat, vv);
-        }
-        for (vk, vv) in target_env_example {
-            let pat = format!("${}", vk);
-            let pat_b = format!("${{{}}}", vk);
-            resolved_domain_val = resolved_domain_val.replace(&pat_b, vv).replace(&pat, vv);
-        }
-
-        auto_migrated = true;
-        auto_migrated_ports.insert(resolved_port_key, resolved_domain_val);
-    }
+    // 3. Structured Port Diff (kept, added, removed, explicit/heuristic renames)
+    let port_diff = compute_port_diff(
+        old_ports,
+        new_raw_ports,
+        target_port_renames,
+        current_vars,
+        target_env_example,
+    );
 
     MigrationPreview {
         instance_id: instance_id.to_string(),
@@ -603,12 +845,7 @@ pub fn compute_preview_diff_full(
         variable_diffs,
         renames,
         default_changes,
-        port_diff: PortDiff {
-            old_ports: old_ports.clone(),
-            new_ports: new_raw_ports.clone(),
-            auto_migrated,
-            auto_migrated_ports,
-        },
+        port_diff,
     }
 }
 
@@ -678,14 +915,15 @@ pub fn compute_migration_preview(
     // Current installed .env.example (for default-value drift detection)
     let current_env_example = parse_env_example_file(&inst_dir.join(".env.example"));
 
-    // Extract target manifest and .env.example (with `# @renamed-from` directives)
+    // Extract target manifest and .env.example (with `# @renamed-from` directives for env & ports)
     // If target history exists, read from historical snapshot
-    let (target_env_example, target_renames, target_template_vars, new_raw_ports) =
+    let (target_env_example, target_renames, target_template_vars, new_raw_ports, target_port_renames) =
         if history_dir.exists() {
             let (env_example, renames) =
                 parse_env_example_with_renames(&history_dir.join(".env.example"));
             let (vars, ports) = extract_manifest_template_vars(&history_dir);
-            (env_example, renames, vars, ports)
+            let port_renames = extract_manifest_port_renames(&history_dir);
+            (env_example, renames, vars, ports, port_renames)
         } else {
             // Fetch/unpack package to a temporary directory using bundler --no-build
             let temp_dir = std::env::temp_dir().join(format!(
@@ -724,25 +962,27 @@ pub fn compute_migration_preview(
                 .output();
 
             let inspect_dir = temp_dir.join("inspect");
-            let (env_example, renames, vars, ports) = if inspect_dir.exists() {
+            let (env_example, renames, vars, ports, port_renames) = if inspect_dir.exists() {
                 let (env_ex, rn) =
                     parse_env_example_with_renames(&inspect_dir.join(".env.example"));
                 let (v, p) = extract_manifest_template_vars(&inspect_dir);
-                (env_ex, rn, v, p)
+                let pr = extract_manifest_port_renames(&inspect_dir);
+                (env_ex, rn, v, p, pr)
             } else {
                 (
                     HashMap::new(),
                     HashMap::new(),
                     HashSet::new(),
                     old_ports.clone(),
+                    HashMap::new(),
                 )
             };
 
             let _ = fs::remove_dir_all(&temp_dir);
-            (env_example, renames, vars, ports)
+            (env_example, renames, vars, ports, port_renames)
         };
 
-    Ok(compute_preview_diff_full(
+    Ok(compute_preview_diff_with_ports(
         instance_id,
         &current_version,
         target_version,
@@ -754,6 +994,7 @@ pub fn compute_migration_preview(
         &target_template_vars,
         &old_ports,
         &new_raw_ports,
+        &target_port_renames,
     ))
 }
 
@@ -1120,5 +1361,67 @@ mod tests {
         assert_eq!(mask_secret_value("REQUIRED_SECRET", "supersecret99"), "su••••99");
         assert_eq!(mask_secret_value("REQUIRED_SECRET", "abc"), "••••••");
         assert_eq!(mask_secret_value("APP_GREETING", "hello"), "hello");
+    }
+
+    #[test]
+    fn test_multi_port_diff_add_remove_rename_and_heuristic() {
+        let empty = HashMap::new();
+
+        // 1. Add exposed port preserving existing domain
+        let old = HashMap::from([("3002".to_string(), "app2.staging.ramp.global".to_string())]);
+        let new_add = HashMap::from([("3002".to_string(), String::new()), ("3012".to_string(), String::new())]);
+        let d_add = compute_port_diff(&old, &new_add, &empty, &empty, &empty);
+        assert_eq!(d_add.kept.get("3002").map(String::as_str), Some("app2.staging.ramp.global"));
+        assert_eq!(d_add.added, vec![PortChange { port: "3012".to_string(), target: String::new() }]);
+        assert!(d_add.removed.is_empty());
+        assert_eq!(d_add.auto_migrated_ports.get("3002").map(String::as_str), Some("app2.staging.ramp.global"));
+        assert_eq!(d_add.auto_migrated_ports.get("3012").map(String::as_str), Some(""));
+
+        // 2. Explicit multi-port rename + add unbound port
+        let old2 = HashMap::from([
+            ("3002".to_string(), "app2.staging.ramp.global".to_string()),
+            ("3012".to_string(), "admin2.staging.ramp.global".to_string()),
+        ]);
+        let new_ren = HashMap::from([
+            ("3002".to_string(), String::new()),
+            ("3022".to_string(), String::new()),
+            ("3032".to_string(), String::new()),
+        ]);
+        let renames = HashMap::from([("3022".to_string(), "3012".to_string())]);
+        let d_ren = compute_port_diff(&old2, &new_ren, &renames, &empty, &empty);
+        assert_eq!(d_ren.renamed.len(), 1);
+        assert!(d_ren.renamed[0].explicit);
+        assert_eq!(d_ren.renamed[0].old_port, "3012");
+        assert_eq!(d_ren.renamed[0].new_port, "3022");
+        assert_eq!(d_ren.renamed[0].target, "admin2.staging.ramp.global");
+        assert_eq!(d_ren.added, vec![PortChange { port: "3032".to_string(), target: String::new() }]);
+        assert!(d_ren.removed.is_empty());
+        assert!(!d_ren.auto_migrated_ports.contains_key("3012"));
+        assert_eq!(d_ren.auto_migrated_ports.get("3022").map(String::as_str), Some("admin2.staging.ramp.global"));
+
+        // 3. Heuristic hint when 1 removed + 1 added without annotation
+        let new_heur = HashMap::from([
+            ("3002".to_string(), String::new()),
+            ("3022".to_string(), String::new()),
+        ]);
+        let d_heur = compute_port_diff(&old2, &new_heur, &empty, &empty, &empty);
+        assert_eq!(d_heur.renamed.len(), 1);
+        assert!(!d_heur.renamed[0].explicit);
+        assert_eq!(d_heur.removed.len(), 1);
+        assert_eq!(d_heur.added.len(), 1);
+        assert!(!d_heur.auto_migrated_ports.contains_key("3012"));
+        assert_eq!(d_heur.auto_migrated_ports.get("3022").map(String::as_str), Some(""));
+
+        // 4. Remove extra ports
+        let old3 = HashMap::from([
+            ("3002".to_string(), "app2.staging.ramp.global".to_string()),
+            ("3022".to_string(), "admin2.staging.ramp.global".to_string()),
+            ("3032".to_string(), "metrics2.staging.ramp.global".to_string()),
+        ]);
+        let new_rem = HashMap::from([("3002".to_string(), String::new())]);
+        let d_rem = compute_port_diff(&old3, &new_rem, &empty, &empty, &empty);
+        assert_eq!(d_rem.removed.len(), 2);
+        assert_eq!(d_rem.auto_migrated_ports.len(), 1);
+        assert_eq!(d_rem.auto_migrated_ports.get("3002").map(String::as_str), Some("app2.staging.ramp.global"));
     }
 }

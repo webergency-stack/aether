@@ -66,17 +66,118 @@ pub fn json_value_as_string(v: &ConfigValue) -> Option<String> {
     None
 }
 
-/// Extract ports map from a container-like object, accepting string or numeric values.
+/// Extract ports map from a container-like object.
+///
+/// Accepts both:
+/// - Object syntax: `ports: { "3001": "app.example.com", "3002": "" }` (null values coerce to `""`)
+/// - Array syntax: `ports: [3001, 3002]` or `ports: ["3001", "3002"]` (exposed unbound -> `""`)
 pub fn extract_ports_map(container: &ConfigValue) -> HashMap<String, String> {
     let mut ports = HashMap::new();
-    if let Some(ports_obj) = container.get("ports").and_then(|p| p.as_object()) {
-        for (k, v) in ports_obj {
-            if let Some(val_str) = json_value_as_string(v) {
+    match container.get("ports") {
+        Some(ConfigValue::Object(ports_obj)) => {
+            for (k, v) in ports_obj {
+                let val_str = if v.is_null() {
+                    String::new()
+                } else if let Some(s) = json_value_as_string(v) {
+                    s
+                } else {
+                    continue;
+                };
                 ports.insert(k.clone(), val_str);
             }
         }
+        Some(ConfigValue::Array(ports_arr)) => {
+            for item in ports_arr {
+                if let Some(port_str) = json_value_as_string(item) {
+                    let trimmed = port_str.trim();
+                    if !trimmed.is_empty() {
+                        ports.insert(trimmed.to_string(), String::new());
+                    }
+                }
+            }
+        }
+        _ => {}
     }
     ports
+}
+
+/// Parse `# @renamed-from <OLD_PORT>` comment directives inside a YAML manifest's `ports:` section.
+/// Returns a map of `new_port -> old_port`. Works for both list (`- 3022`) and map (`"3022": ...`) styles.
+pub fn extract_port_renames_from_yaml(yaml_content: &str) -> HashMap<String, String> {
+    let mut renames = HashMap::new();
+    let mut in_ports = false;
+    let mut ports_indent = 0usize;
+    let mut pending_old: Option<String> = None;
+
+    for line in yaml_content.lines() {
+        let indent = line.bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !in_ports {
+            if let Some(rest) = trimmed.strip_prefix("ports:")
+                && (rest.trim().is_empty() || rest.trim().starts_with('#'))
+            {
+                in_ports = true;
+                ports_indent = indent;
+                pending_old = None;
+            }
+            continue;
+        }
+
+        if let Some(comment) = trimmed.strip_prefix('#') {
+            let ctrim = comment.trim();
+            let lower = ctrim.to_ascii_lowercase();
+            if let Some(pos) = lower.find("@renamed-from") {
+                let rest = ctrim[pos + "@renamed-from".len()..]
+                    .trim()
+                    .trim_start_matches([':', '='])
+                    .trim();
+                if let Some(tok) = rest.split_whitespace().next() {
+                    let clean = tok.trim_matches(|c| c == '"' || c == '\'');
+                    if !clean.is_empty() {
+                        pending_old = Some(clean.to_string());
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Exited the `ports:` block
+        if indent <= ports_indent && !trimmed.starts_with('-') {
+            in_ports = false;
+            pending_old = None;
+            continue;
+        }
+
+        let new_port_opt = if let Some(item) = trimmed.strip_prefix('-') {
+            let val = item.trim().split('#').next().unwrap_or("").trim();
+            let clean = val.trim_matches(|c| c == '"' || c == '\'');
+            if !clean.is_empty() {
+                Some(clean.to_string())
+            } else {
+                None
+            }
+        } else if let Some((k, _)) = trimmed.split_once(':') {
+            let clean = k.trim().trim_matches(|c| c == '"' || c == '\'');
+            if !clean.is_empty() {
+                Some(clean.to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let (Some(old_p), Some(new_p)) = (pending_old.take(), new_port_opt)
+            && old_p != new_p
+        {
+            renames.insert(new_p, old_p);
+        }
+    }
+
+    renames
 }
 
 /// Extract allowed domains from a container-like object.
@@ -1116,5 +1217,57 @@ mod tests {
         });
         let fields = fields_from_container(&val);
         assert_eq!(fields.isolation.as_deref(), Some("krun"));
+    }
+
+    #[test]
+    fn test_extract_ports_array_mixed_object_and_renames() {
+        let arr_val = webergency_stack_core::json!({
+            "ports": [3002, "3012"]
+        });
+        let arr_ports = extract_ports_map(&arr_val);
+        assert_eq!(arr_ports.get("3002").map(String::as_str), Some(""));
+        assert_eq!(arr_ports.get("3012").map(String::as_str), Some(""));
+
+        let mixed_val = webergency_stack_core::json!({
+            "ports": {
+                "3002": "app2.staging.ramp.global",
+                "3012": null,
+                "3022": ""
+            }
+        });
+        let mixed_ports = extract_ports_map(&mixed_val);
+        assert_eq!(
+            mixed_ports.get("3002").map(String::as_str),
+            Some("app2.staging.ramp.global")
+        );
+        assert_eq!(mixed_ports.get("3012").map(String::as_str), Some(""));
+        assert_eq!(mixed_ports.get("3022").map(String::as_str), Some(""));
+
+        let yaml_list = r#"
+name: app2
+container:
+  runtime: node
+  ports:
+    - 3002
+    # @renamed-from 3012
+    - 3022
+    - 3032
+"#;
+        let list_renames = extract_port_renames_from_yaml(yaml_list);
+        assert_eq!(list_renames.get("3022").map(String::as_str), Some("3012"));
+        assert_eq!(list_renames.len(), 1);
+
+        let yaml_map = r#"
+container:
+  ports:
+    "3002": app2.staging.ramp.global
+    # @renamed-from 3012
+    "3022": ""
+  healthCheck:
+    path: /
+"#;
+        let map_renames = extract_port_renames_from_yaml(yaml_map);
+        assert_eq!(map_renames.get("3022").map(String::as_str), Some("3012"));
+        assert_eq!(map_renames.len(), 1);
     }
 }

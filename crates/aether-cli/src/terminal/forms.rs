@@ -891,6 +891,27 @@ pub struct EnvMigrationObsoleteRow {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortMigrationRenameRow {
+    pub old_port: String,
+    pub new_port: String,
+    pub field: InputField,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortMigrationAddedRow {
+    pub port: String,
+    pub field: InputField,
+    pub suggested_from: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortMigrationRemovedRow {
+    pub port: String,
+    pub target: String,
+    pub select: SelectField,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvMigrationForm {
     pub instance_id: String,
     pub current_version: String,
@@ -900,6 +921,10 @@ pub struct EnvMigrationForm {
     pub new_vars: Vec<EnvMigrationNewRow>,
     pub default_changes: Vec<EnvMigrationDefaultRow>,
     pub obsolete_vars: Vec<EnvMigrationObsoleteRow>,
+    pub kept_ports: std::collections::HashMap<String, String>,
+    pub port_renames: Vec<PortMigrationRenameRow>,
+    pub port_added: Vec<PortMigrationAddedRow>,
+    pub port_removed: Vec<PortMigrationRemovedRow>,
     pub port_override: Option<std::collections::HashMap<String, String>>,
     pub reveal_secrets: bool,
     pub active_index: usize,
@@ -991,6 +1016,51 @@ impl EnvMigrationForm {
             })
             .collect();
 
+        let port_renames: Vec<PortMigrationRenameRow> = preview
+            .port_diff
+            .renamed
+            .iter()
+            .filter(|r| r.explicit)
+            .map(|r| PortMigrationRenameRow {
+                old_port: r.old_port.clone(),
+                new_port: r.new_port.clone(),
+                field: InputField::new(r.target.clone()),
+            })
+            .collect();
+
+        let port_added: Vec<PortMigrationAddedRow> = preview
+            .port_diff
+            .added
+            .iter()
+            .map(|a| {
+                let suggested_from = preview
+                    .port_diff
+                    .renamed
+                    .iter()
+                    .find(|r| !r.explicit && r.new_port == a.port)
+                    .map(|r| r.old_port.clone());
+                PortMigrationAddedRow {
+                    port: a.port.clone(),
+                    field: InputField::new(a.target.clone()),
+                    suggested_from,
+                }
+            })
+            .collect();
+
+        let port_removed: Vec<PortMigrationRemovedRow> = preview
+            .port_diff
+            .removed
+            .iter()
+            .map(|r| PortMigrationRemovedRow {
+                port: r.port.clone(),
+                target: r.target.clone(),
+                select: SelectField::new(
+                    vec!["Drop".to_string(), "Keep".to_string()],
+                    "Drop",
+                ),
+            })
+            .collect();
+
         let port_override = if preview.port_diff.auto_migrated
             && !preview.port_diff.auto_migrated_ports.is_empty()
         {
@@ -1008,10 +1078,20 @@ impl EnvMigrationForm {
             new_vars,
             default_changes,
             obsolete_vars,
+            kept_ports: preview.port_diff.kept.clone(),
+            port_renames,
+            port_added,
+            port_removed,
             port_override,
             reveal_secrets: false,
             active_index: 0,
         }
+    }
+
+    fn has_port_section(&self) -> bool {
+        !self.port_renames.is_empty()
+            || !self.port_added.is_empty()
+            || !self.port_removed.is_empty()
     }
 
     fn interactive_count(&self) -> usize {
@@ -1019,6 +1099,9 @@ impl EnvMigrationForm {
             + self.new_vars.len()
             + self.default_changes.len()
             + self.obsolete_vars.len()
+            + self.port_renames.len()
+            + self.port_added.len()
+            + self.port_removed.len()
     }
 
     pub fn toggle_reveal_secrets(&mut self) {
@@ -1039,23 +1122,47 @@ impl EnvMigrationForm {
     pub fn map_focused_from_obsolete(&mut self) -> bool {
         let ren_len = self.renames.len();
         let new_len = self.new_vars.len();
-        if self.active_index < ren_len || self.active_index >= ren_len + new_len {
+        let dc_len = self.default_changes.len();
+        let obs_len = self.obsolete_vars.len();
+        let pr_len = self.port_renames.len();
+        let pa_start = ren_len + new_len + dc_len + obs_len + pr_len;
+
+        // Focused on a new env var
+        if self.active_index >= ren_len && self.active_index < ren_len + new_len {
+            let n_idx = self.active_index - ren_len;
+            let suggested = self.new_vars[n_idx].suggested_from.clone();
+            let obs_pos = suggested
+                .as_deref()
+                .and_then(|s| self.obsolete_vars.iter().position(|o| o.key == s))
+                .or_else(|| if !self.obsolete_vars.is_empty() { Some(0) } else { None });
+            if let Some(pos) = obs_pos {
+                let val = self.obsolete_vars[pos].current_value.clone();
+                self.new_vars[n_idx].field.value = val;
+                self.new_vars[n_idx].field.move_end();
+                self.new_vars[n_idx].error = None;
+                self.obsolete_vars[pos].select.selected_idx = 0; // Drop
+                self.obsolete_vars[pos].select.active_idx = 0;
+                return true;
+            }
             return false;
         }
-        let n_idx = self.active_index - ren_len;
-        let suggested = self.new_vars[n_idx].suggested_from.clone();
-        let obs_pos = suggested
-            .as_deref()
-            .and_then(|s| self.obsolete_vars.iter().position(|o| o.key == s))
-            .or_else(|| if !self.obsolete_vars.is_empty() { Some(0) } else { None });
-        if let Some(pos) = obs_pos {
-            let val = self.obsolete_vars[pos].current_value.clone();
-            self.new_vars[n_idx].field.value = val;
-            self.new_vars[n_idx].field.move_end();
-            self.new_vars[n_idx].error = None;
-            self.obsolete_vars[pos].select.selected_idx = 0; // Drop
-            self.obsolete_vars[pos].select.active_idx = 0;
-            return true;
+
+        // Focused on an added port
+        if self.active_index >= pa_start && self.active_index < pa_start + self.port_added.len() {
+            let pa_idx = self.active_index - pa_start;
+            let suggested = self.port_added[pa_idx].suggested_from.clone();
+            let rem_pos = suggested
+                .as_deref()
+                .and_then(|s| self.port_removed.iter().position(|o| o.port == s))
+                .or_else(|| if !self.port_removed.is_empty() { Some(0) } else { None });
+            if let Some(pos) = rem_pos {
+                let val = self.port_removed[pos].target.clone();
+                self.port_added[pa_idx].field.value = val;
+                self.port_added[pa_idx].field.move_end();
+                self.port_removed[pos].select.selected_idx = 0; // Drop
+                self.port_removed[pos].select.active_idx = 0;
+                return true;
+            }
         }
         false
     }
@@ -1107,7 +1214,25 @@ impl EnvMigrationForm {
             }
         }
 
-        (vars, removes, self.port_override.clone())
+        let ports = if self.has_port_section() {
+            let mut map = self.kept_ports.clone();
+            for r in &self.port_renames {
+                map.insert(r.new_port.clone(), r.field.value.trim().to_string());
+            }
+            for a in &self.port_added {
+                map.insert(a.port.clone(), a.field.value.trim().to_string());
+            }
+            for rem in &self.port_removed {
+                if rem.select.selected_idx == 1 {
+                    map.insert(rem.port.clone(), rem.target.clone());
+                }
+            }
+            Some(map)
+        } else {
+            self.port_override.clone()
+        };
+
+        (vars, removes, ports)
     }
 
     pub fn to_modal_spec(&self, instance_display_name: &str) -> FormModalSpec<ClickAction> {
@@ -1197,19 +1322,66 @@ impl EnvMigrationForm {
             }
         }
 
+        if self.has_port_section() {
+            items.push(FormModalItem::info("  PORTS"));
+            for pr in &self.port_renames {
+                let prompt = format!("  ⇄ :{} -> :{}: ", pr.old_port, pr.new_port);
+                items.push(FormModalItem::input(
+                    idx,
+                    prompt,
+                    &pr.field,
+                    30,
+                    self.active_index == idx,
+                ));
+                idx += 1;
+            }
+            for pa in &self.port_added {
+                let hint = if let Some(ref s) = pa.suggested_from {
+                    format!(" (:{}?)", s)
+                } else {
+                    String::new()
+                };
+                let prompt = format!("  + :{}{}: ", pa.port, hint);
+                items.push(FormModalItem::input(
+                    idx,
+                    prompt,
+                    &pa.field,
+                    30,
+                    self.active_index == idx,
+                ));
+                idx += 1;
+            }
+            for prem in &self.port_removed {
+                let tdisp = if prem.target.is_empty() {
+                    "(unbound)"
+                } else {
+                    prem.target.as_str()
+                };
+                let prompt = format!("  - :{} (={}): ", prem.port, tdisp);
+                items.push(FormModalItem::select(
+                    idx,
+                    prompt,
+                    &prem.select,
+                    16,
+                    self.active_index == idx,
+                    4,
+                ));
+                idx += 1;
+            }
+        }
+
         items.push(FormModalItem::info(format!(
             "  [Ctrl+M] Map obsolete  [Ctrl+R] {} secrets",
             if self.reveal_secrets { "Mask" } else { "Reveal" }
         )));
 
-        build_modal_spec(
-            78,
-            " ENV MIGRATION ",
-            items,
-            false,
-            is_submit,
-            is_cancel,
-        )
+        let title = if self.has_port_section() {
+            " ENV & PORT MIGRATION "
+        } else {
+            " ENV MIGRATION "
+        };
+
+        build_modal_spec(78, title, items, false, is_submit, is_cancel)
     }
 }
 
@@ -1228,15 +1400,38 @@ impl FormModel for EnvMigrationForm {
         let n_len = self.new_vars.len();
         let d_len = self.default_changes.len();
         let o_len = self.obsolete_vars.len();
-        if index < r_len {
-            FormField::Input(&mut self.renames[index].field)
-        } else if index < r_len + n_len {
-            FormField::Input(&mut self.new_vars[index - r_len].field)
-        } else if index < r_len + n_len + d_len {
-            FormField::Select(&mut self.default_changes[index - r_len - n_len].select)
-        } else if index < r_len + n_len + d_len + o_len {
-            FormField::Select(&mut self.obsolete_vars[index - r_len - n_len - d_len].select)
-        } else if index == r_len + n_len + d_len + o_len {
+        let pr_len = self.port_renames.len();
+        let pa_len = self.port_added.len();
+        let prem_len = self.port_removed.len();
+        let mut off = r_len;
+        if index < off {
+            return FormField::Input(&mut self.renames[index].field);
+        }
+        if index < off + n_len {
+            return FormField::Input(&mut self.new_vars[index - off].field);
+        }
+        off += n_len;
+        if index < off + d_len {
+            return FormField::Select(&mut self.default_changes[index - off].select);
+        }
+        off += d_len;
+        if index < off + o_len {
+            return FormField::Select(&mut self.obsolete_vars[index - off].select);
+        }
+        off += o_len;
+        if index < off + pr_len {
+            return FormField::Input(&mut self.port_renames[index - off].field);
+        }
+        off += pr_len;
+        if index < off + pa_len {
+            return FormField::Input(&mut self.port_added[index - off].field);
+        }
+        off += pa_len;
+        if index < off + prem_len {
+            return FormField::Select(&mut self.port_removed[index - off].select);
+        }
+        off += prem_len;
+        if index == off {
             FormField::Submit
         } else {
             FormField::Cancel
@@ -1251,6 +1446,11 @@ impl FormModel for EnvMigrationForm {
         for o in &mut self.obsolete_vars {
             if o.select.is_open {
                 return Some(&mut o.select);
+            }
+        }
+        for prem in &mut self.port_removed {
+            if prem.select.is_open {
+                return Some(&mut prem.select);
             }
         }
         None
@@ -1495,6 +1695,164 @@ impl Form for EnvEditorForm {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortRowStatus {
+    Bound,
+    Open,
+    Missing,
+    Obsolete,
+    Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortEditorRow {
+    pub port: String,
+    pub field: InputField,
+    pub status: PortRowStatus,
+    pub dropped: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortEditorForm {
+    pub instance_id: String,
+    pub rows: Vec<PortEditorRow>,
+    pub active_index: usize,
+}
+
+impl PortEditorForm {
+    pub fn from_maps(
+        instance_id: &str,
+        active_ports: &std::collections::HashMap<String, String>,
+        exposed_ports: &std::collections::HashMap<String, String>,
+    ) -> Self {
+        let mut all_ports: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        all_ports.extend(active_ports.keys().cloned());
+        all_ports.extend(exposed_ports.keys().cloned());
+
+        let rows = all_ports
+            .into_iter()
+            .map(|port| {
+                let (val, status) = match (active_ports.get(&port), exposed_ports.get(&port)) {
+                    (Some(t), Some(_)) if !t.trim().is_empty() => (t.clone(), PortRowStatus::Bound),
+                    (Some(_), Some(_)) => (String::new(), PortRowStatus::Open),
+                    (None, Some(def)) if !def.trim().is_empty() => {
+                        (def.clone(), PortRowStatus::Missing)
+                    }
+                    (None, Some(_)) => (String::new(), PortRowStatus::Open),
+                    (Some(t), None) if !t.trim().is_empty() => (t.clone(), PortRowStatus::Custom),
+                    (Some(_), None) => (String::new(), PortRowStatus::Obsolete),
+                    (None, None) => (String::new(), PortRowStatus::Custom),
+                };
+                PortEditorRow {
+                    port,
+                    field: InputField::new(val),
+                    status,
+                    dropped: false,
+                }
+            })
+            .collect();
+
+        Self {
+            instance_id: instance_id.to_string(),
+            rows,
+            active_index: 0,
+        }
+    }
+
+    pub fn toggle_drop_focused(&mut self) {
+        if let Some(row) = self.rows.get_mut(self.active_index) {
+            row.dropped = !row.dropped;
+        }
+    }
+
+    pub fn prune_all_obsolete(&mut self) {
+        for row in &mut self.rows {
+            if matches!(row.status, PortRowStatus::Obsolete) {
+                row.dropped = true;
+            }
+        }
+    }
+
+    pub fn to_ports_map(&self) -> std::collections::HashMap<String, String> {
+        let mut map = std::collections::HashMap::new();
+        for row in &self.rows {
+            if !row.dropped {
+                map.insert(row.port.clone(), row.field.value.trim().to_string());
+            }
+        }
+        map
+    }
+
+    pub fn to_modal_spec(&self, instance_display_name: &str) -> FormModalSpec<ClickAction> {
+        let rows_len = self.rows.len();
+        let is_submit = self.active_index == rows_len;
+        let is_cancel = self.active_index == rows_len + 1;
+
+        let mut items = Vec::with_capacity(rows_len + 2);
+        items.push(FormModalItem::info(format!(
+            "  Instance: {}  ({} port(s), live reload — zero restart)",
+            instance_display_name, rows_len
+        )));
+        for (i, row) in self.rows.iter().enumerate() {
+            let badge = if row.dropped {
+                "DROP"
+            } else {
+                match row.status {
+                    PortRowStatus::Bound => "BND ",
+                    PortRowStatus::Open => "OPEN",
+                    PortRowStatus::Missing => "MISS",
+                    PortRowStatus::Obsolete => "OBSO",
+                    PortRowStatus::Custom => "CUST",
+                }
+            };
+            let prompt = format!("  [{}] :{:<6} ", badge, row.port);
+            items.push(FormModalItem::input(
+                i,
+                prompt,
+                &row.field,
+                38,
+                self.active_index == i,
+            ));
+        }
+        items.push(FormModalItem::info(
+            "  [Ctrl+D] Drop port  [Ctrl+P] Prune obs  [Enter] Save live",
+        ));
+
+        build_modal_spec(76, " EDIT PORTS (LIVE) ", items, false, is_submit, is_cancel)
+    }
+}
+
+impl FormModel for PortEditorForm {
+    fn field_count(&self) -> usize {
+        self.rows.len() + 2
+    }
+    fn active_index(&self) -> usize {
+        self.active_index
+    }
+    fn set_active_index(&mut self, index: usize) {
+        self.active_index = index;
+    }
+    fn field_at_mut(&mut self, index: usize) -> FormField<'_> {
+        let r_len = self.rows.len();
+        if index < r_len {
+            FormField::Input(&mut self.rows[index].field)
+        } else if index == r_len {
+            FormField::Submit
+        } else {
+            FormField::Cancel
+        }
+    }
+    fn open_dropdown(&mut self) -> Option<&mut SelectField> {
+        None
+    }
+}
+
+impl Form for PortEditorForm {
+    fn validate_form(&mut self) -> bool {
+        true
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveForm {
     Settings(SettingsForm),
@@ -1504,6 +1862,7 @@ pub enum ActiveForm {
     UpdateInstance(UpdateInstanceForm),
     EnvMigration(EnvMigrationForm),
     EnvEditor(EnvEditorForm),
+    PortEditor(PortEditorForm),
     PortVariables(PortVariablesForm),
 }
 
@@ -1528,6 +1887,7 @@ impl ActiveForm {
             ActiveForm::UpdateInstance(f) => f.validate(),
             ActiveForm::EnvMigration(f) => f.validate(),
             ActiveForm::EnvEditor(_) => true,
+            ActiveForm::PortEditor(_) => true,
             ActiveForm::PortVariables(f) => f.validate(),
         }
     }
@@ -1541,6 +1901,7 @@ impl ActiveForm {
             ActiveForm::UpdateInstance(f) => f.clear_error_at(index),
             ActiveForm::EnvMigration(f) => f.clear_error_at(index),
             ActiveForm::EnvEditor(_) => {}
+            ActiveForm::PortEditor(_) => {}
             ActiveForm::PortVariables(f) => f.clear_error_at(index),
         }
     }
@@ -1562,6 +1923,10 @@ impl ActiveForm {
                 Some(f.to_modal_spec(&display_name))
             }
             ActiveForm::EnvEditor(f) => {
+                let display_name = mgr.format_instance_display_name(&f.instance_id);
+                Some(f.to_modal_spec(&display_name))
+            }
+            ActiveForm::PortEditor(f) => {
                 let display_name = mgr.format_instance_display_name(&f.instance_id);
                 Some(f.to_modal_spec(&display_name))
             }
@@ -1621,6 +1986,21 @@ impl ActiveForm {
                 }
                 map_key_result(handle_key_form_generic(f, key), ActiveForm::EnvEditor)
             }
+            ActiveForm::PortEditor(f) => {
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && let KeyCode::Char(c) = key.code
+                {
+                    if c == 'd' || c == 'D' {
+                        f.toggle_drop_focused();
+                        return FormKeyResult::Consumed;
+                    }
+                    if c == 'p' || c == 'P' {
+                        f.prune_all_obsolete();
+                        return FormKeyResult::Consumed;
+                    }
+                }
+                map_key_result(handle_key_form_generic(f, key), ActiveForm::PortEditor)
+            }
             ActiveForm::PortVariables(f) => {
                 map_key_result(handle_key_form_generic(f, key), ActiveForm::PortVariables)
             }
@@ -1638,6 +2018,7 @@ impl FormModel for ActiveForm {
             ActiveForm::UpdateInstance(f) => f.field_count(),
             ActiveForm::EnvMigration(f) => f.field_count(),
             ActiveForm::EnvEditor(f) => f.field_count(),
+            ActiveForm::PortEditor(f) => f.field_count(),
             ActiveForm::PortVariables(f) => f.field_count(),
         }
     }
@@ -1651,6 +2032,7 @@ impl FormModel for ActiveForm {
             ActiveForm::UpdateInstance(f) => f.active_index(),
             ActiveForm::EnvMigration(f) => f.active_index(),
             ActiveForm::EnvEditor(f) => f.active_index(),
+            ActiveForm::PortEditor(f) => f.active_index(),
             ActiveForm::PortVariables(f) => f.active_index(),
         }
     }
@@ -1664,6 +2046,7 @@ impl FormModel for ActiveForm {
             ActiveForm::UpdateInstance(f) => f.set_active_index(index),
             ActiveForm::EnvMigration(f) => f.set_active_index(index),
             ActiveForm::EnvEditor(f) => f.set_active_index(index),
+            ActiveForm::PortEditor(f) => f.set_active_index(index),
             ActiveForm::PortVariables(f) => f.set_active_index(index),
         }
     }
@@ -1677,6 +2060,7 @@ impl FormModel for ActiveForm {
             ActiveForm::UpdateInstance(f) => f.field_at_mut(index),
             ActiveForm::EnvMigration(f) => f.field_at_mut(index),
             ActiveForm::EnvEditor(f) => f.field_at_mut(index),
+            ActiveForm::PortEditor(f) => f.field_at_mut(index),
             ActiveForm::PortVariables(f) => f.field_at_mut(index),
         }
     }
@@ -1690,6 +2074,7 @@ impl FormModel for ActiveForm {
             ActiveForm::UpdateInstance(f) => f.open_dropdown(),
             ActiveForm::EnvMigration(f) => f.open_dropdown(),
             ActiveForm::EnvEditor(f) => f.open_dropdown(),
+            ActiveForm::PortEditor(f) => f.open_dropdown(),
             ActiveForm::PortVariables(f) => f.open_dropdown(),
         }
     }
@@ -2047,5 +2432,26 @@ mod tests {
         assert!(raw.contains("SHARED=val\n"));
         assert!(raw.contains("MISSING_KEY=abc\n"));
         assert!(!raw.contains("OLD_KEY="));
+
+        // PortEditorForm badges, prune, drop, and serialization
+        let mut pe = PortEditorForm::from_maps(
+            "inst1",
+            &std::collections::HashMap::from([
+                ("3002".to_string(), "app2.staging.ramp.global".to_string()),
+                ("3099".to_string(), String::new()),
+            ]),
+            &std::collections::HashMap::from([
+                ("3002".to_string(), String::new()),
+                ("3012".to_string(), String::new()),
+            ]),
+        );
+        assert_eq!(pe.rows.iter().find(|r| r.port == "3002").unwrap().status, PortRowStatus::Bound);
+        assert_eq!(pe.rows.iter().find(|r| r.port == "3012").unwrap().status, PortRowStatus::Open);
+        assert_eq!(pe.rows.iter().find(|r| r.port == "3099").unwrap().status, PortRowStatus::Obsolete);
+        pe.prune_all_obsolete();
+        let saved = pe.to_ports_map();
+        assert_eq!(saved.get("3002").map(String::as_str), Some("app2.staging.ramp.global"));
+        assert_eq!(saved.get("3012").map(String::as_str), Some(""));
+        assert!(!saved.contains_key("3099"));
     }
 }

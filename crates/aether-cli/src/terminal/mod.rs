@@ -216,6 +216,11 @@ pub enum TaskResult {
         raw_env: String,
         raw_example: String,
     },
+    PortEditorLoaded {
+        instance_id: String,
+        active_ports: std::collections::HashMap<String, String>,
+        exposed_ports: std::collections::HashMap<String, String>,
+    },
     QuickActionComplete {
         status_msg: String,
         duration_ms: u64,
@@ -720,7 +725,10 @@ impl TerminalManager {
                 let has_env_changes = !preview.variable_diffs.is_empty()
                     || !preview.renames.is_empty()
                     || !preview.default_changes.is_empty();
-                if !has_env_changes {
+                let has_port_changes = !preview.port_diff.added.is_empty()
+                    || !preview.port_diff.removed.is_empty()
+                    || preview.port_diff.renamed.iter().any(|r| r.explicit);
+                if !has_env_changes && !has_port_changes {
                     let port_override = if preview.port_diff.auto_migrated
                         && !preview.port_diff.auto_migrated_ports.is_empty()
                     {
@@ -767,6 +775,18 @@ impl TerminalManager {
                     is_running,
                 )));
                 self.show_status(".ENV SCHEMA LOADED", 2000);
+            }
+            TaskResult::PortEditorLoaded {
+                instance_id,
+                active_ports,
+                exposed_ports,
+            } => {
+                self.active_form = Some(ActiveForm::PortEditor(forms::PortEditorForm::from_maps(
+                    &instance_id,
+                    &active_ports,
+                    &exposed_ports,
+                )));
+                self.show_status("PORT BINDINGS LOADED", 2000);
             }
             TaskResult::OpenCapabilitiesEditor(cap_editor) => {
                 self.capabilities_state = Some(cap_editor);

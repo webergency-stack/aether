@@ -551,6 +551,59 @@ impl DaemonClient {
         self.save_raw_content(&format!("/api/config/instance/{}/env", real_id), text)
     }
 
+    pub fn fetch_instance_ports(
+        &self,
+        id: &str,
+    ) -> Result<(HashMap<String, String>, HashMap<String, String>), String> {
+        let real_id = self
+            .resolve_instance_id(id)
+            .unwrap_or_else(|_| id.to_string());
+        let res: ConfigValue = self.get_json(&format!("/api/instance/{}/ports", real_id))?;
+        if res.get("success").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(res
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Failed to fetch instance ports")
+                .to_string());
+        }
+        let active: HashMap<String, String> = res
+            .get("ports")
+            .and_then(|v| HashMap::from_json(v).ok())
+            .unwrap_or_default();
+        let exposed: HashMap<String, String> = res
+            .get("exposedPorts")
+            .and_then(|v| HashMap::from_json(v).ok())
+            .unwrap_or_default();
+        Ok((active, exposed))
+    }
+
+    pub fn save_instance_ports(
+        &self,
+        id: &str,
+        ports: &HashMap<String, String>,
+    ) -> Result<HashMap<String, String>, String> {
+        let real_id = self
+            .resolve_instance_id(id)
+            .unwrap_or_else(|_| id.to_string());
+        let payload = json!({
+            "id": real_id,
+            "ports": ports.to_json(),
+        });
+        let res: ConfigValue = self.post_json("/api/instance/ports", &payload)?;
+        if res.get("success").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(res
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Failed to update instance ports")
+                .to_string());
+        }
+        let saved: HashMap<String, String> = res
+            .get("ports")
+            .and_then(|v| HashMap::from_json(v).ok())
+            .unwrap_or_else(|| ports.clone());
+        Ok(saved)
+    }
+
     pub fn fetch_state(
         &self,
         view_mode: &str,

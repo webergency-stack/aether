@@ -261,6 +261,9 @@ impl TerminalManager {
                         ActiveForm::EnvEditor(f) => {
                             handle_click_field_generic(f, idx, click_x, start_x)
                         }
+                        ActiveForm::PortEditor(f) => {
+                            handle_click_field_generic(f, idx, click_x, start_x)
+                        }
                         ActiveForm::PortVariables(f) => {
                             handle_click_field_generic(f, idx, click_x, start_x)
                         }
@@ -370,6 +373,9 @@ impl TerminalManager {
                         }
                         ActiveForm::EnvEditor(editor) => {
                             self.execute_save_env_editor(&editor);
+                        }
+                        ActiveForm::PortEditor(pe) => {
+                            self.execute_save_port_editor(&pe);
                         }
                         ActiveForm::PortVariables(vars) => self.submit_port_variables(vars),
                     }
@@ -1185,6 +1191,9 @@ impl TerminalManager {
                         ActiveForm::EnvEditor(editor) => {
                             self.execute_save_env_editor(&editor);
                         }
+                        ActiveForm::PortEditor(pe) => {
+                            self.execute_save_port_editor(&pe);
+                        }
                         ActiveForm::PortVariables(vars) => self.submit_port_variables(vars),
                     }
                     return false;
@@ -1576,6 +1585,32 @@ impl TerminalManager {
             KeyCode::Char('p') => {
                 if (self.view_mode == ViewMode::Processes) {
                     self.set_sort_column(SortBy::Pid);
+                } else if self.view_mode == ViewMode::Instances {
+                    let instance_name = self
+                        .instances
+                        .get(self.selected_instance_index)
+                        .map(|p| p.id.clone());
+                    if let Some(name) = instance_name {
+                        self.show_status("Fetching port bindings...", 3000);
+                        let client = self.client.clone();
+                        let tx = self.task_tx.clone();
+                        std::thread::spawn(move || match client.fetch_instance_ports(&name) {
+                            Ok((active_ports, exposed_ports)) => {
+                                let _ = tx.send(TaskResult::PortEditorLoaded {
+                                    instance_id: name,
+                                    active_ports,
+                                    exposed_ports,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tx.send(TaskResult::QuickActionComplete {
+                                    status_msg: format!("Error: {}", err),
+                                    duration_ms: 4000,
+                                    refresh: false,
+                                });
+                            }
+                        });
+                    }
                 } else if self.view_mode == ViewMode::Platform
                     && self.platform.active_tab
                         == crate::terminal::views::platform::PlatformTab::Schedules

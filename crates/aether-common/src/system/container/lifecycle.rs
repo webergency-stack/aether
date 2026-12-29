@@ -550,7 +550,7 @@ pub fn update_instance_reconciled_full_with_progress(
     );
 
     let registry = load_instance_registry();
-    let (package, old_version, _command, instance_name, is_pure_static, has_static_assets) =
+    let (package, old_version, _command, instance_name, is_pure_static, has_static_assets, old_ports_snapshot) =
         match registry.get(instance_id) {
             Some(e) => (
                 e.package.clone(),
@@ -568,6 +568,10 @@ pub fn update_instance_reconciled_full_with_progress(
                     .as_ref()
                     .map(|s| s.has_static_assets())
                     .unwrap_or(false),
+                e.sandbox
+                    .as_ref()
+                    .map(|s| s.ports.clone())
+                    .unwrap_or_default(),
             ),
             None => return Err(format!("Instance {} not found in registry", instance_id)),
         };
@@ -834,13 +838,17 @@ pub fn update_instance_reconciled_full_with_progress(
                     );
                 }
 
-                // Revert registry version back to old_version
+                // Revert registry version and ports back to old_version
                 let mut reg_revert = load_instance_registry();
                 if let Some(e) = reg_revert.get_mut(instance_id) {
                     e.version = old_version.clone();
+                    if let Some(ref mut sb) = e.sandbox {
+                        sb.ports = old_ports_snapshot.clone();
+                    }
                     e.events.updated = get_current_iso_time();
                     save_instance_registry(&reg_revert);
                 }
+                crate::system::ingress::notify_ingress_reload();
 
                 // Restore previous config.json and .env.enc
                 if history_dir.join("config.json").exists() {

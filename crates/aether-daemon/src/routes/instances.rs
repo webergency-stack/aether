@@ -3718,3 +3718,191 @@ pub async fn handle_list_backups(caller: Caller) -> Response {
             .into_response(),
     }
 }
+
+fn validate_port_bindings(
+    raw: &std::collections::HashMap<String, String>,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let mut clean = std::collections::HashMap::with_capacity(raw.len());
+    for (k, v) in raw {
+        let port_str = k.trim();
+        let parsed = port_str
+            .parse::<u16>()
+            .map_err(|_| format!("Invalid port number '{}': must be 1..=65535", port_str))?;
+        if parsed == 0 {
+            return Err("Invalid port number '0': must be 1..=65535".to_string());
+        }
+        clean.insert(parsed.to_string(), v.trim().to_string());
+    }
+    Ok(clean)
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateInstancePortsPayload {
+    pub id: String,
+    pub ports: std::collections::HashMap<String, String>,
+}
+
+impl FromJson for UpdateInstancePortsPayload {
+    fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
+        Ok(UpdateInstancePortsPayload {
+            id: val.get_or_default("id"),
+            ports: val.get_as_or("ports", std::collections::HashMap::new()),
+        })
+    }
+}
+
+pub async fn handle_get_instance_ports(
+    AxumPath(raw_id): AxumPath<String>,
+) -> Response {
+    let id = match resolve_valid_instance_id(&raw_id) {
+        Ok(id) => id,
+        Err((status, err)) => {
+            return (
+                status,
+                Json(json!({ "success": false, "error": err })),
+            )
+                .into_response();
+        }
+    };
+
+    let res = spawn_blocking(move || -> Result<ConfigValue, String> {
+        let registry = system::load_instance_registry();
+        let entry = registry
+            .get(&id)
+            .ok_or_else(|| format!("Instance '{}' not found", id))?;
+        let active_ports = entry
+            .sandbox
+            .as_ref()
+            .map(|s| s.ports.clone())
+            .unwrap_or_default();
+        let inst_dir = system::get_instances_path().join(&id);
+        let (_, exposed_ports) = system::reconcile::extract_manifest_template_vars(&inst_dir);
+        Ok(json!({
+            "success": true,
+            "instanceId": id,
+            "ports": active_ports,
+            "exposedPorts": exposed_ports,
+        }))
+    })
+    .await;
+
+    match res {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "success": false, "error": e })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "success": false, "error": format!("Join error: {}", e) })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn handle_update_instance_ports(
+    State(state): State<Arc<RwLock<DaemonState>>>,
+    Json(payload): Json<UpdateInstancePortsPayload>,
+) -> Response {
+    if payload.id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "success": false, "error": "Instance ID cannot be empty" })),
+        )
+            .into_response();
+    }
+    let id = match resolve_valid_instance_id(&payload.id) {
+        Ok(id) => id,
+        Err((status, err)) => {
+            return (status, Json(json!({ "success": false, "error": err }))).into_response();
+        }
+    };
+
+    let validated = match validate_port_bindings(&payload.ports) {
+        Ok(v) => v,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "success": false, "error": err })),
+            )
+                .into_response();
+        }
+    };
+
+    let id_task = id.clone();
+    let ports_task = validated.clone();
+    let res = spawn_blocking(move || -> Result<std::collections::HashMap<String, String>, String> {
+        let mut registry = system::load_instance_registry();
+        let entry = registry
+            .get_mut(&id_task)
+            .ok_or_else(|| format!("Instance '{}' not found", id_task))?;
+        if let Some(ref mut sb) = entry.sandbox {
+            sb.ports = ports_task.clone();
+        } else {
+            return Err(format!("Instance '{}' has no sandbox configuration", id_task));
+        }
+        entry.events.updated = system::utils::get_current_iso_time();
+        let updated_entry = entry.clone();
+        system::save_instance_registry(&registry);
+
+        system::ingress_ipc::notify_instance_service_state(
+            &id_task,
+            &updated_entry,
+            system::ingress_ipc::IngressServiceState::Ready,
+        );
+        system::log_audit(
+            "INSTANCE_PORTS_UPDATE",
+            "client",
+            Some(&id_task),
+            "SUCCESS",
+            None,
+            Some(json!({ "ports": ports_task })),
+        );
+        Ok(ports_task)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(saved_ports)) => {
+            sync_instance_state(&state).await;
+            Json(json!({
+                "success": true,
+                "instanceId": id,
+                "ports": saved_ports,
+            }))
+            .into_response()
+        }
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "success": false, "error": e })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "success": false, "error": format!("Join error: {}", e) })),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod port_validation_tests {
+    use super::validate_port_bindings;
+    use std::collections::HashMap;
+
+    #[test]
+    fn validates_port_bindings_range_and_trimming() {
+        let ok = validate_port_bindings(&HashMap::from([
+            ("3002".to_string(), " app2.staging.ramp.global ".to_string()),
+            ("3032".to_string(), "   ".to_string()),
+        ]))
+        .unwrap();
+        assert_eq!(ok.get("3002").map(String::as_str), Some("app2.staging.ramp.global"));
+        assert_eq!(ok.get("3032").map(String::as_str), Some(""));
+
+        assert!(validate_port_bindings(&HashMap::from([("0".to_string(), "a.b".to_string())])).is_err());
+        assert!(validate_port_bindings(&HashMap::from([("70000".to_string(), "a.b".to_string())])).is_err());
+        assert!(validate_port_bindings(&HashMap::from([("abc".to_string(), "a.b".to_string())])).is_err());
+    }
+}
