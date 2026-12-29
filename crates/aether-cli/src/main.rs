@@ -4091,16 +4091,18 @@ fn handle_subcommands(args: &[String]) -> bool {
             std::process::exit(0);
         }
         "replicas" | "replica" | "reps" => {
-            if top_parsed.is_help() {
+            if args.iter().any(|a| a == "--help" || a == "-h") {
                 print_subcommand_help("replicas");
                 std::process::exit(0);
             }
-            if let Err(err) = app.validate_args(&top_parsed) {
-                eprintln!("{}", err);
+            let parsed = CliArgs::parse_from_index(args, 2, &[]);
+            let Some(inst_id) = parsed.positional(0) else {
+                eprintln!(
+                    "Usage: aether replicas <id_or_name> [--token <token>]\nRun 'aether help replicas' for more details."
+                );
                 std::process::exit(1);
-            }
-            let inst_id = top_parsed.positional(0).unwrap();
-            let custom_token = top_parsed.flag_or("token", "t").map(|s| s.to_string());
+            };
+            let custom_token = parsed.flag_or("token", "t").map(|s| s.to_string());
             let client = client::DaemonClient::with_token(custom_token);
             print_instance_replicas(&client, inst_id, out_fmt);
             std::process::exit(0);
