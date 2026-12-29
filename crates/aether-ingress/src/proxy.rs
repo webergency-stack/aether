@@ -29,13 +29,17 @@ use crate::acme::Http01ChallengeStore;
 use crate::cache::HotFileCache;
 use crate::coordinator::{IngressCoordinator, UpstreamPool};
 use crate::static_files::{
-    STATIC_STREAM_CHUNK_SIZE, StaticBody, StaticServeOptions, compress_bytes,
-    encoding_etag_suffix, is_compressible_mime, negotiate_dynamic_encoding,
-    serve_static_request_with_cache,
+    COMPRESS_OFFLOAD_THRESHOLD, STATIC_STREAM_CHUNK_SIZE, StaticBody, StaticServeOptions,
+    compress_bytes, encoding_etag_suffix, is_compressible_mime, negotiate_dynamic_encoding,
+    serve_static_request_with_cache_async,
 };
 
 pub(crate) const MAX_HEADER_BYTES: usize = 64 * 1024;
 pub(crate) const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Incoming request bodies up to this size are buffered in RAM for full failover/retry replay.
+/// Larger or chunked uploads stream directly to the upstream and hold *before* accepting the
+/// body (backpressuring at TCP/TLS or HTTP/2 stream window level) when no service is up.
+pub const REQUEST_BODY_REPLAY_BUFFER_BYTES: usize = 256 * 1024;
 pub(crate) const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
 const RELAY_BUF_SIZE: usize = 16 * 1024;
 pub(crate) const STREAM_BUF_SIZE: usize = 64 * 1024;
@@ -258,11 +262,14 @@ pub fn check_csrf_request(
 pub struct DiscoveredStaticRoute {
     pub prefix: String,
     pub root: PathBuf,
+    pub canonical_root: Option<PathBuf>,
     pub immutable: bool,
     pub spa: bool,
     pub route_domains: Vec<String>,
     pub allowed_domains: Vec<String>,
     pub security: IngressSecurityHeaders,
+    pub sec_headers_https: Arc<Vec<(String, String)>>,
+    pub sec_headers_http: Arc<Vec<(String, String)>>,
 }
 
 /// A resolved ingress route entry in the live routing table.
@@ -273,6 +280,7 @@ pub struct ActiveRoute {
     pub tls_passthrough: bool,
     pub tls_insecure_skip_verify: bool,
     pub static_root: Option<PathBuf>,
+    pub canonical_static_root: Option<PathBuf>,
     pub static_prefix: Option<String>,
     pub static_routes: Vec<DiscoveredStaticRoute>,
     pub spa: bool,
@@ -287,6 +295,8 @@ pub struct ActiveRoute {
     pub route_domains: Vec<String>,
     pub allowed_domains: Vec<String>,
     pub security: IngressSecurityHeaders,
+    pub sec_headers_https: Arc<Vec<(String, String)>>,
+    pub sec_headers_http: Arc<Vec<(String, String)>>,
 }
 
 /// Live immutable routing snapshot swapped atomically on config/registry hot-reload.
@@ -295,6 +305,9 @@ pub struct RouteTable {
     rr_counters: Vec<AtomicUsize>,
     rate_limiters: HashMap<String, Arc<KeyedRateLimiter>>,
     default_security: IngressSecurityHeaders,
+    default_sec_headers_https: Arc<Vec<(String, String)>>,
+    default_sec_headers_http: Arc<Vec<(String, String)>>,
+    has_tls_passthrough: bool,
 }
 
 pub(crate) fn normalize_host(raw: &str) -> String {
@@ -444,16 +457,24 @@ impl RouteTable {
                 .map(|s| vec![s.to_string()])
                 .unwrap_or_default();
             let security = resolve_security_headers(&global_sec, r.security.as_ref());
+            let r_domains = vec![host.clone()];
+            let sec_headers_https = Arc::new(build_security_response_headers(&security, true, &r_domains, &[]));
+            let sec_headers_http = Arc::new(build_security_response_headers(&security, false, &r_domains, &[]));
+            let static_root = r.static_root.as_ref().map(PathBuf::from);
+            let canonical_static_root = static_root.as_ref().and_then(|p| fs::canonicalize(p).ok());
             claimed_hosts.insert(host.clone());
             routes.push(ActiveRoute {
-                route_domains: vec![host.clone()],
+                route_domains: r_domains,
                 allowed_domains: Vec::new(),
                 security,
+                sec_headers_https,
+                sec_headers_http,
                 host,
                 upstreams,
                 tls_passthrough: r.tls_passthrough,
                 tls_insecure_skip_verify: r.tls_insecure_skip_verify,
-                static_root: r.static_root.as_ref().map(PathBuf::from),
+                static_root,
+                canonical_static_root,
                 static_prefix: r.static_prefix.clone(),
                 static_routes: Vec::new(),
                 spa: r.static_root.is_some() && r.upstream.is_none(),
@@ -540,17 +561,26 @@ impl RouteTable {
                     } else {
                         static_link_dir.join(sr.dir.trim_start_matches('/'))
                     };
+                    let canonical_root = fs::canonicalize(&sub_root).ok();
+                    let sr_https = Arc::new(build_security_response_headers(&security, true, &route_domains, &allowed_domains));
+                    let sr_http = Arc::new(build_security_response_headers(&security, false, &route_domains, &allowed_domains));
                     discovered_static.push(DiscoveredStaticRoute {
                         prefix: sr.path.clone(),
                         root: sub_root,
+                        canonical_root,
                         immutable: sr.immutable,
                         spa: sr.spa || sc.spa,
                         route_domains: route_domains.clone(),
                         allowed_domains: allowed_domains.clone(),
                         security: security.clone(),
+                        sec_headers_https: sr_https,
+                        sec_headers_http: sr_http,
                     });
                 }
             }
+            let route_sec_https = Arc::new(build_security_response_headers(&security, true, &route_domains, &allowed_domains));
+            let route_sec_http = Arc::new(build_security_response_headers(&security, false, &route_domains, &allowed_domains));
+            let canonical_static_link = fs::canonicalize(&static_link_dir).ok();
 
             let cert_mode = None;
             let websocket = sb
@@ -580,6 +610,7 @@ impl RouteTable {
                         tls_passthrough: false,
                         tls_insecure_skip_verify: false,
                         static_root: Some(static_link_dir.clone()),
+                        canonical_static_root: canonical_static_link.clone(),
                         static_prefix: None,
                         static_routes: discovered_static.clone(),
                         spa: is_spa,
@@ -593,6 +624,8 @@ impl RouteTable {
                         route_domains: route_domains.clone(),
                         allowed_domains: allowed_domains.clone(),
                         security: security.clone(),
+                        sec_headers_https: Arc::clone(&route_sec_https),
+                        sec_headers_http: Arc::clone(&route_sec_http),
                     });
                 }
                 continue;
@@ -644,6 +677,7 @@ impl RouteTable {
                     tls_passthrough: false,
                     tls_insecure_skip_verify: false,
                     static_root: None,
+                    canonical_static_root: None,
                     static_prefix: None,
                     static_routes: discovered_static.clone(),
                     spa: is_spa,
@@ -657,6 +691,8 @@ impl RouteTable {
                     route_domains: route_domains.clone(),
                     allowed_domains: allowed_domains.clone(),
                     security: security.clone(),
+                    sec_headers_https: Arc::clone(&route_sec_https),
+                    sec_headers_http: Arc::clone(&route_sec_http),
                 });
             }
         }
@@ -673,15 +709,21 @@ impl RouteTable {
                     format!("*.{}", base)
                 };
                 if claimed_hosts.insert(pattern.clone()) {
+                    let p_domains = vec![pattern.clone()];
+                    let p_https = Arc::new(build_security_response_headers(&global_sec, true, &p_domains, &[]));
+                    let p_http = Arc::new(build_security_response_headers(&global_sec, false, &p_domains, &[]));
                     routes.push(ActiveRoute {
-                        route_domains: vec![pattern.clone()],
+                        route_domains: p_domains,
                         allowed_domains: Vec::new(),
                         security: global_sec.clone(),
+                        sec_headers_https: p_https,
+                        sec_headers_http: p_http,
                         host: pattern,
                         upstreams: vec![daemon_upstream.clone()],
                         tls_passthrough: false,
                         tls_insecure_skip_verify: false,
                         static_root: None,
+                        canonical_static_root: None,
                         static_prefix: None,
                         static_routes: Vec::new(),
                         spa: false,
@@ -701,15 +743,21 @@ impl RouteTable {
         if let Some(ref domain) = config.domain {
             let host = normalize_host(domain);
             if !host.is_empty() && claimed_hosts.insert(host.clone()) {
+                let d_domains = vec![host.clone()];
+                let d_https = Arc::new(build_security_response_headers(&global_sec, true, &d_domains, &[]));
+                let d_http = Arc::new(build_security_response_headers(&global_sec, false, &d_domains, &[]));
                 routes.push(ActiveRoute {
-                    route_domains: vec![host.clone()],
+                    route_domains: d_domains,
                     allowed_domains: Vec::new(),
                     security: global_sec.clone(),
+                    sec_headers_https: d_https,
+                    sec_headers_http: d_http,
                     host,
                     upstreams: vec![daemon_upstream],
                     tls_passthrough: false,
                     tls_insecure_skip_verify: false,
                     static_root: None,
+                    canonical_static_root: None,
                     static_prefix: None,
                     static_routes: Vec::new(),
                     spa: false,
@@ -724,6 +772,9 @@ impl RouteTable {
             }
         }
 
+        let has_tls_passthrough = routes.iter().any(|r| r.tls_passthrough);
+        let default_sec_headers_https = Arc::new(build_security_response_headers(&global_sec, true, &[], &[]));
+        let default_sec_headers_http = Arc::new(build_security_response_headers(&global_sec, false, &[], &[]));
         let rr_counters = (0..routes.len()).map(|_| AtomicUsize::new(0)).collect();
         let mut rate_limiters = HashMap::new();
         for r in &routes {
@@ -747,6 +798,23 @@ impl RouteTable {
             rr_counters,
             rate_limiters,
             default_security: global_sec,
+            default_sec_headers_https,
+            default_sec_headers_http,
+            has_tls_passthrough,
+        }
+    }
+
+    /// Returns `true` if any configured route uses L4 `tls_passthrough`.
+    pub fn has_tls_passthrough(&self) -> bool {
+        self.has_tls_passthrough
+    }
+
+    /// Returns pre-computed global security headers when HSTS matches default config.
+    pub fn default_sec_headers(&self, is_https: bool) -> Arc<Vec<(String, String)>> {
+        if is_https {
+            Arc::clone(&self.default_sec_headers_https)
+        } else {
+            Arc::clone(&self.default_sec_headers_http)
         }
     }
 
@@ -1249,16 +1317,29 @@ async fn write_simple_response(
 
 async fn stream_file_to_conn(
     client: &mut ConnStream,
-    mut file: File,
+    file: File,
     offset: u64,
     length: u64,
 ) -> io::Result<()> {
-    file.seek(SeekFrom::Start(offset))?;
+    let mut file = rt::spawn_blocking(move || {
+        let mut f = file;
+        f.seek(SeekFrom::Start(offset)).map(|_| f)
+    })
+    .await
+    .map_err(|e| io::Error::other(format!("file seek worker failed: {}", e)))??;
     let mut buf = vec![0u8; STATIC_STREAM_CHUNK_SIZE];
     let mut remaining = length;
     while remaining > 0 {
         let to_read = (remaining as usize).min(buf.len());
-        let n = file.read(&mut buf[..to_read])?;
+        let (f_back, b_back, n) = rt::spawn_blocking(move || {
+            let res = file.read(&mut buf[..to_read]);
+            (file, buf, res)
+        })
+        .await
+        .map_err(|e| io::Error::other(format!("file read worker failed: {}", e)))?;
+        file = f_back;
+        buf = b_back;
+        let n = n?;
         if n == 0 {
             break;
         }
@@ -1418,13 +1499,21 @@ fn try_decode_chunked_complete(
     }
 }
 
-async fn read_http_request(
+struct ParsedHttpHead {
+    method: String,
+    target: String,
+    is_http10: bool,
+    headers: Vec<(String, String)>,
+    is_chunked: bool,
+    content_length: Option<usize>,
+}
+
+async fn read_http_request_head(
     stream: &mut ConnStream,
     buf: &mut Vec<u8>,
-    max_body_bytes: usize,
     idle_timeout: Duration,
     shutdown_check: &(dyn Fn() -> bool + Send + Sync),
-) -> Result<Option<ParsedHttpRequest>, (u16, &'static str)> {
+) -> Result<Option<ParsedHttpHead>, (u16, &'static str)> {
     let mut chunk = [0u8; 4096];
     let deadline = Instant::now() + idle_timeout;
 
@@ -1479,12 +1568,43 @@ async fn read_http_request(
     let is_chunked = header_get(&headers, "transfer-encoding")
         .map(|v| v.to_ascii_lowercase().contains("chunked"))
         .unwrap_or(false);
+    let content_length = if is_chunked {
+        None
+    } else if let Some(cl_str) = header_get(&headers, "content-length") {
+        Some(
+            cl_str
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| (400, "Bad Request"))?,
+        )
+    } else {
+        None
+    };
 
-    let body = if is_chunked {
+    Ok(Some(ParsedHttpHead {
+        method,
+        target,
+        is_http10,
+        headers,
+        is_chunked,
+        content_length,
+    }))
+}
+
+async fn read_buffered_request_body(
+    stream: &mut ConnStream,
+    buf: &mut Vec<u8>,
+    is_chunked: bool,
+    content_length: Option<usize>,
+    max_body_bytes: usize,
+    idle_timeout: Duration,
+) -> Result<Vec<u8>, (u16, &'static str)> {
+    let mut chunk = [0u8; 4096];
+    if is_chunked {
         loop {
             if let Some((decoded, consumed)) = try_decode_chunked_complete(buf, max_body_bytes)? {
                 buf.drain(..consumed);
-                break decoded;
+                return Ok(decoded);
             }
             if buf.len() > max_body_bytes.saturating_add(64 * 1024) {
                 return Err((413, "Payload Too Large"));
@@ -1495,11 +1615,7 @@ async fn read_http_request(
                 Ok(Err(_)) | Err(_) => return Err((400, "Bad Request")),
             }
         }
-    } else if let Some(cl_str) = header_get(&headers, "content-length") {
-        let cl = cl_str
-            .trim()
-            .parse::<usize>()
-            .map_err(|_| (400, "Bad Request"))?;
+    } else if let Some(cl) = content_length {
         if cl > max_body_bytes {
             return Err((413, "Payload Too Large"));
         }
@@ -1510,18 +1626,168 @@ async fn read_http_request(
                 Ok(Err(_)) | Err(_) => return Err((400, "Bad Request")),
             }
         }
-        buf.drain(..cl).collect()
+        Ok(buf.drain(..cl).collect())
     } else {
-        Vec::new()
-    };
+        Ok(Vec::new())
+    }
+}
 
-    Ok(Some(ParsedHttpRequest {
-        method,
-        target,
-        is_http10,
-        headers,
-        body,
-    }))
+/// Streams a fixed-length HTTP/1.1 request body from `(read_buf, client)` directly to `upstream`.
+async fn stream_fixed_request_body(
+    client: &mut ConnStream,
+    read_buf: &mut Vec<u8>,
+    upstream: &mut ConnStream,
+    total_len: usize,
+) -> io::Result<()> {
+    let mut remaining = total_len;
+    if !read_buf.is_empty() && remaining > 0 {
+        let take = remaining.min(read_buf.len());
+        let chunk: Vec<u8> = read_buf.drain(..take).collect();
+        rt::timeout(UPSTREAM_TIMEOUT, upstream.write_all(&chunk))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "upstream body write timeout"))??;
+        remaining -= take;
+    }
+    let mut buf = vec![0u8; STREAM_BUF_SIZE];
+    while remaining > 0 {
+        let to_read = remaining.min(buf.len());
+        let n = rt::timeout(UPSTREAM_TIMEOUT, client.read(&mut buf[..to_read]))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "client body read timeout"))??;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "client closed connection mid-upload",
+            ));
+        }
+        rt::timeout(UPSTREAM_TIMEOUT, upstream.write_all(&buf[..n]))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "upstream body write timeout"))??;
+        remaining -= n;
+    }
+    upstream.flush().await
+}
+
+/// Streams a chunked HTTP/1.1 request body from `(read_buf, client)` directly to `upstream`,
+/// enforcing `max_body_bytes` without buffering the whole upload in memory.
+async fn stream_chunked_request_body(
+    client: &mut ConnStream,
+    read_buf: &mut Vec<u8>,
+    upstream: &mut ConnStream,
+    max_body_bytes: usize,
+) -> Result<(), (u16, &'static str)> {
+    enum State {
+        SizeLine,
+        ChunkData(usize),
+        ChunkCrlf,
+        Trailers,
+        Done,
+    }
+
+    let mut state = State::SizeLine;
+    let mut total_decoded = 0usize;
+    let mut buf = vec![0u8; STREAM_BUF_SIZE];
+
+    loop {
+        loop {
+            match state {
+                State::SizeLine => {
+                    let Some(pos) = read_buf.windows(2).position(|w| w == b"\r\n") else {
+                        if read_buf.len() > 4096 {
+                            return Err((400, "Bad Request"));
+                        }
+                        break;
+                    };
+                    let line = String::from_utf8_lossy(&read_buf[..pos]).into_owned();
+                    read_buf.drain(..pos + 2);
+                    let hex = line.split(';').next().unwrap_or("").trim();
+                    let Ok(chunk_len) = usize::from_str_radix(hex, 16) else {
+                        return Err((400, "Bad Request"));
+                    };
+                    total_decoded = total_decoded.saturating_add(chunk_len);
+                    if total_decoded > max_body_bytes {
+                        return Err((413, "Payload Too Large"));
+                    }
+                    if chunk_len == 0 {
+                        state = State::Trailers;
+                    } else {
+                        let hdr = format!("{:x}\r\n", chunk_len);
+                        if rt::timeout(UPSTREAM_TIMEOUT, upstream.write_all(hdr.as_bytes()))
+                            .await
+                            .is_err_and(|_| true)
+                        {
+                            return Err((504, "Gateway Timeout"));
+                        }
+                        state = State::ChunkData(chunk_len);
+                    }
+                }
+                State::ChunkData(rem) => {
+                    if read_buf.is_empty() {
+                        break;
+                    }
+                    let take = rem.min(read_buf.len());
+                    let data: Vec<u8> = read_buf.drain(..take).collect();
+                    match rt::timeout(UPSTREAM_TIMEOUT, upstream.write_all(&data)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => return Err((502, "Bad Gateway")),
+                        Err(_) => return Err((504, "Gateway Timeout")),
+                    }
+                    let left = rem - take;
+                    if left == 0 {
+                        match rt::timeout(UPSTREAM_TIMEOUT, upstream.write_all(b"\r\n")).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => return Err((502, "Bad Gateway")),
+                            Err(_) => return Err((504, "Gateway Timeout")),
+                        }
+                        state = State::ChunkCrlf;
+                    } else {
+                        state = State::ChunkData(left);
+                    }
+                }
+                State::ChunkCrlf => {
+                    if read_buf.len() < 2 {
+                        break;
+                    }
+                    if &read_buf[..2] != b"\r\n" {
+                        return Err((400, "Bad Request"));
+                    }
+                    read_buf.drain(..2);
+                    state = State::SizeLine;
+                }
+                State::Trailers => {
+                    if read_buf.starts_with(b"\r\n") {
+                        read_buf.drain(..2);
+                        match rt::timeout(UPSTREAM_TIMEOUT, upstream.write_all(b"0\r\n\r\n")).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => return Err((502, "Bad Gateway")),
+                            Err(_) => return Err((504, "Gateway Timeout")),
+                        }
+                        state = State::Done;
+                        break;
+                    }
+                    let Some(pos) = read_buf.windows(2).position(|w| w == b"\r\n") else {
+                        if read_buf.len() > MAX_HEADER_BYTES {
+                            return Err((431, "Request Header Fields Too Large"));
+                        }
+                        break;
+                    };
+                    read_buf.drain(..pos + 2);
+                }
+                State::Done => break,
+            }
+        }
+
+        if matches!(state, State::Done) {
+            let _ = upstream.flush().await;
+            return Ok(());
+        }
+
+        match rt::timeout(UPSTREAM_TIMEOUT, client.read(&mut buf)).await {
+            Ok(Ok(0)) => return Err((400, "Bad Request")),
+            Ok(Ok(n)) => read_buf.extend_from_slice(&buf[..n]),
+            Ok(Err(_)) | Err(_) => return Err((408, "Request Timeout")),
+        }
+    }
 }
 
 struct ParsedUpstream {
@@ -1619,18 +1885,24 @@ async fn connect_upstream(
     insecure_skip_verify: bool,
     connect_timeout: Duration,
 ) -> Result<ConnStream, UpstreamConnectError> {
-    let addrs: Vec<_> = (parsed.host.as_str(), parsed.port)
-        .to_socket_addrs()
-        .map_err(|e| {
-            UpstreamConnectError::Fatal(format!(
-                "Failed resolving upstream '{}:{}': {}",
-                parsed.host, parsed.port, e
-            ))
+    let addr = if let Ok(ip) = parsed.host.parse::<std::net::IpAddr>() {
+        SocketAddr::new(ip, parsed.port)
+    } else {
+        let host = parsed.host.clone();
+        let port = parsed.port;
+        let addrs = rt::spawn_blocking(move || (host.as_str(), port).to_socket_addrs().map(|it| it.collect::<Vec<_>>()))
+            .await
+            .map_err(|e| UpstreamConnectError::Fatal(format!("DNS worker failed: {}", e)))?
+            .map_err(|e| {
+                UpstreamConnectError::Fatal(format!(
+                    "Failed resolving upstream '{}:{}': {}",
+                    parsed.host, parsed.port, e
+                ))
+            })?;
+        addrs.first().copied().ok_or_else(|| {
+            UpstreamConnectError::Fatal(format!("No address found for upstream '{}'", parsed.host))
         })?
-        .collect();
-    let addr = addrs.first().copied().ok_or_else(|| {
-        UpstreamConnectError::Fatal(format!("No address found for upstream '{}'", parsed.host))
-    })?;
+    };
 
     let tcp = rt::timeout(connect_timeout, AsyncTcpStream::connect(addr))
         .await
@@ -1648,6 +1920,7 @@ async fn connect_upstream(
                 UpstreamConnectError::Fatal(msg)
             }
         })?;
+    let _ = tcp.set_nodelay(true);
 
     if parsed.https {
         let tls_cfg = if insecure_skip_verify {
@@ -1685,7 +1958,7 @@ fn rewrite_preview_target(host: &str, target: &str) -> String {
 fn match_static_prefix<'a>(
     route: &'a ActiveRoute,
     req_path: &'a str,
-) -> Option<(&'a Path, &'a str, StaticServeOptions, &'a IngressSecurityHeaders, &'a [String], &'a [String])> {
+) -> Option<(&'a Path, &'a str, StaticServeOptions, &'a IngressSecurityHeaders, &'a [String], &'a [String], &'a Arc<Vec<(String, String)>>, &'a Arc<Vec<(String, String)>>)> {
     let path_only = req_path.split('?').next().unwrap_or(req_path);
 
     // Hybrid instance static routes (longest prefix match)
@@ -1702,8 +1975,9 @@ fn match_static_prefix<'a>(
     if let Some((sr, _)) = best {
         let stripped = path_only.strip_prefix(sr.prefix.as_str()).unwrap_or(path_only);
         let rel = if stripped.is_empty() { "/" } else { stripped };
+        let eff_root = sr.canonical_root.as_deref().unwrap_or(sr.root.as_path());
         return Some((
-            sr.root.as_path(),
+            eff_root,
             rel,
             StaticServeOptions {
                 immutable: sr.immutable,
@@ -1714,16 +1988,19 @@ fn match_static_prefix<'a>(
             &sr.security,
             &sr.route_domains,
             &sr.allowed_domains,
+            &sr.sec_headers_https,
+            &sr.sec_headers_http,
         ));
     }
 
     // Route-level static_root
     if let Some(ref root) = route.static_root {
+        let eff_root = route.canonical_static_root.as_deref().unwrap_or(root.as_path());
         if let Some(ref pref) = route.static_prefix {
             if let Some(stripped) = path_only.strip_prefix(pref.as_str()) {
                 let rel = if stripped.is_empty() { "/" } else { stripped };
                 return Some((
-                    root.as_path(),
+                    eff_root,
                     rel,
                     StaticServeOptions {
                         immutable: false,
@@ -1734,11 +2011,13 @@ fn match_static_prefix<'a>(
                     &route.security,
                     &route.route_domains,
                     &route.allowed_domains,
+                    &route.sec_headers_https,
+                    &route.sec_headers_http,
                 ));
             }
         } else {
             return Some((
-                root.as_path(),
+                eff_root,
                 path_only,
                 StaticServeOptions {
                     immutable: false,
@@ -1749,6 +2028,8 @@ fn match_static_prefix<'a>(
                 &route.security,
                 &route.route_domains,
                 &route.allowed_domains,
+                &route.sec_headers_https,
+                &route.sec_headers_http,
             ));
         }
     }
@@ -2035,28 +2316,37 @@ pub async fn process_request(
                     &r_hdrs,
                 ));
             }
-            // 6. Static asset serving (pure static or hybrid prefix match) with true disk streaming
+            // 6. Static asset serving (pure static or hybrid prefix match) with async offload
             let has_upstream = !route.upstreams.is_empty();
-            if let Some((root, rel_path, static_opts, sr_sec, sr_domains, sr_allowed)) =
+            if let Some((root, rel_path, static_opts, sr_sec, sr_domains, sr_allowed, sr_https, sr_http)) =
                 match_static_prefix(route, &req.target)
             {
-                let resp = serve_static_request_with_cache(
-                    root,
-                    rel_path,
-                    &req.method,
-                    &req.headers,
-                    &static_opts,
-                    Some(&proxy_cfg.hot_cache),
-                );
+                let resp = serve_static_request_with_cache_async(
+                    root.to_path_buf(),
+                    rel_path.to_string(),
+                    req.method.clone(),
+                    req.headers.clone(),
+                    static_opts.clone(),
+                    Some(Arc::clone(&proxy_cfg.hot_cache)),
+                )
+                .await;
                 // For hybrid routes, fall through to upstream if a prefix didn't exist on disk.
                 if !(has_upstream && resp.status == 404 && !static_opts.spa) {
-                    let eff_sr_sec = effective_sec_with_proxy_hsts(sr_sec, proxy_cfg);
-                    let sr_sec_headers = build_security_response_headers(
-                        &eff_sr_sec,
-                        is_https,
-                        sr_domains,
-                        sr_allowed,
-                    );
+                    let sr_sec_headers = if proxy_cfg.hsts_max_age == sr_sec.hsts_max_age {
+                        if is_https {
+                            sr_https.as_ref().clone()
+                        } else {
+                            sr_http.as_ref().clone()
+                        }
+                    } else {
+                        let eff_sr_sec = effective_sec_with_proxy_hsts(sr_sec, proxy_cfg);
+                        build_security_response_headers(
+                            &eff_sr_sec,
+                            is_https,
+                            sr_domains,
+                            sr_allowed,
+                        )
+                    };
                     let mut headers = Vec::with_capacity(resp.headers.len() + sr_sec_headers.len());
                     for (k, v) in resp.headers {
                         if is_fingerprint_header(&k) || header_list_contains(&sr_sec_headers, &k) {
@@ -2226,25 +2516,34 @@ pub async fn process_request(
                 ));
             }
             let has_upstream = !route.upstreams.is_empty();
-            if let Some((root, rel_path, static_opts, sr_sec, sr_domains, sr_allowed)) =
+            if let Some((root, rel_path, static_opts, sr_sec, sr_domains, sr_allowed, sr_https, sr_http)) =
                 match_static_prefix(route, &req.target)
             {
-                let resp = serve_static_request_with_cache(
-                    root,
-                    rel_path,
-                    &req.method,
-                    &req.headers,
-                    &static_opts,
-                    Some(&proxy_cfg.hot_cache),
-                );
+                let resp = serve_static_request_with_cache_async(
+                    root.to_path_buf(),
+                    rel_path.to_string(),
+                    req.method.clone(),
+                    req.headers.clone(),
+                    static_opts.clone(),
+                    Some(Arc::clone(&proxy_cfg.hot_cache)),
+                )
+                .await;
                 if !(has_upstream && resp.status == 404 && !static_opts.spa) {
-                    let eff_sr_sec = effective_sec_with_proxy_hsts(sr_sec, proxy_cfg);
-                    let sr_sec_headers = build_security_response_headers(
-                        &eff_sr_sec,
-                        is_https,
-                        sr_domains,
-                        sr_allowed,
-                    );
+                    let sr_sec_headers = if proxy_cfg.hsts_max_age == sr_sec.hsts_max_age {
+                        if is_https {
+                            sr_https.as_ref().clone()
+                        } else {
+                            sr_http.as_ref().clone()
+                        }
+                    } else {
+                        let eff_sr_sec = effective_sec_with_proxy_hsts(sr_sec, proxy_cfg);
+                        build_security_response_headers(
+                            &eff_sr_sec,
+                            is_https,
+                            sr_domains,
+                            sr_allowed,
+                        )
+                    };
                     let mut headers = Vec::with_capacity(resp.headers.len() + sr_sec_headers.len());
                     for (k, v) in resp.headers {
                         if is_fingerprint_header(&k) || header_list_contains(&sr_sec_headers, &k) {
@@ -2743,8 +3042,25 @@ pub async fn process_request(
         }
 
         let body_complete = body.len() == expected;
-        let payload = if body_complete
-            && let Some(compressed) = compress_bytes(&body, enc)
+        let compressed_opt = if body_complete {
+            if body.len() >= COMPRESS_OFFLOAD_THRESHOLD {
+                let b_len = body.len();
+                let owned_body = std::mem::take(&mut body);
+                let (orig, comp) = rt::spawn_blocking(move || {
+                    let c = compress_bytes(&owned_body, enc);
+                    (owned_body, c)
+                })
+                .await
+                .unwrap_or((Vec::new(), None));
+                body = orig;
+                if body.len() == b_len { comp } else { None }
+            } else {
+                compress_bytes(&body, enc)
+            }
+        } else {
+            None
+        };
+        let payload = if let Some(compressed) = compressed_opt
             && compressed.len() < body.len()
         {
             set_or_insert_header(&mut resp_hdrs, "Content-Length", compressed.len().to_string());
@@ -2827,6 +3143,709 @@ pub async fn process_request(
     })
 }
 
+/// Connected upstream + resolved route policy returned by [`acquire_upstream_for_streaming`]
+/// before reading a large/chunked request body from the client socket or HTTP/2 stream.
+pub(crate) struct AcquiredUpstream {
+    pub(crate) upstream: ConnStream,
+    pub(crate) url: String,
+    pub(crate) allow_pool: bool,
+    pub(crate) route_sec: IngressSecurityHeaders,
+    pub(crate) route_sec_headers: Vec<(String, String)>,
+    pub(crate) route_preserve_host: bool,
+    pub(crate) route_preview_prefix: bool,
+    pub(crate) host_header: String,
+    pub(crate) base_path: String,
+    pub(crate) max_body_bytes: Option<usize>,
+}
+
+/// Validates headers (route, body limit, rate limit, CSRF) and waits for a connected upstream
+/// **without** reading any client request body bytes, allowing TCP/TLS and HTTP/2 flow control
+/// to naturally hold large uploads while a service is `Starting` or temporarily down.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn acquire_upstream_for_streaming(
+    method: &str,
+    target: &str,
+    raw_host: &str,
+    headers: &[(String, String)],
+    declared_body_len: Option<usize>,
+    peer_ip: &str,
+    is_https: bool,
+    coordinator: &IngressCoordinator,
+    proxy_cfg: &ProxyConfig,
+    cancel_check: Option<&(dyn Fn() -> bool + Send + Sync)>,
+) -> Result<AcquiredUpstream, IngressResponse> {
+    let initial_routes = coordinator.routes_snapshot();
+    let default_sec = effective_sec_with_proxy_hsts(initial_routes.default_security(), proxy_cfg);
+    let norm_host = normalize_host(raw_host);
+
+    let matched_initial = initial_routes.match_route(&norm_host);
+    let starting_cold = matched_initial.is_none()
+        && matches!(
+            coordinator.host_state(&norm_host),
+            Some((IngressServiceState::Starting, _))
+        );
+    if matched_initial.is_none() && !starting_cold {
+        let err_domains: Vec<String> = if norm_host.is_empty() {
+            Vec::new()
+        } else {
+            vec![norm_host.clone()]
+        };
+        let sec_hdrs = build_security_response_headers(&default_sec, is_https, &err_domains, &[]);
+        return Err(build_simple_ingress_response(
+            404,
+            "Not Found",
+            "No ingress route configured\n",
+            &[],
+            &sec_hdrs,
+        ));
+    }
+
+    let mut applied_route_policy = matched_initial.is_some();
+    let (mut route_sec, mut route_sec_headers, mut route_max_body, mut route_preserve_host, mut route_preview_prefix, mut route_insecure_tls) =
+        if let Some((_, route)) = matched_initial {
+            let r_sec = effective_sec_with_proxy_hsts(&route.security, proxy_cfg);
+            let r_hdrs = if proxy_cfg.hsts_max_age == route.security.hsts_max_age {
+                if is_https {
+                    route.sec_headers_https.as_ref().clone()
+                } else {
+                    route.sec_headers_http.as_ref().clone()
+                }
+            } else {
+                build_security_response_headers(
+                    &r_sec,
+                    is_https,
+                    &route.route_domains,
+                    &route.allowed_domains,
+                )
+            };
+            if let Some(limit) = route.max_body_bytes
+                && let Some(cl) = declared_body_len
+                && cl > limit
+            {
+                return Err(build_simple_ingress_response(
+                    413,
+                    "Payload Too Large",
+                    "Payload Too Large\n",
+                    &[],
+                    &r_hdrs,
+                ));
+            }
+            if !initial_routes.check_rate_limit(&route.host, peer_ip) {
+                return Err(build_simple_ingress_response(
+                    429,
+                    "Too Many Requests",
+                    "Rate limit exceeded\n",
+                    &[("Retry-After", "1")],
+                    &r_hdrs,
+                ));
+            }
+            if let Err(reason_msg) =
+                check_csrf_request(method, target, headers, &route.route_domains, &r_sec)
+            {
+                return Err(build_simple_ingress_response(
+                    403,
+                    "Forbidden",
+                    reason_msg,
+                    &[],
+                    &r_hdrs,
+                ));
+            }
+            (
+                r_sec,
+                r_hdrs,
+                route.max_body_bytes,
+                route.preserve_host,
+                route.preview_prefix,
+                route.tls_insecure_skip_verify,
+            )
+        } else {
+            let err_domains: Vec<String> = if norm_host.is_empty() {
+                Vec::new()
+            } else {
+                vec![norm_host.clone()]
+            };
+            let hdrs = build_security_response_headers(&default_sec, is_https, &err_domains, &[]);
+            (default_sec.clone(), hdrs, None, true, false, false)
+        };
+
+    let hold_enabled = proxy_cfg.upstream_hold_timeout_secs > 0;
+    let hold_deadline = if hold_enabled {
+        Some(Instant::now() + Duration::from_secs(proxy_cfg.upstream_hold_timeout_secs))
+    } else {
+        None
+    };
+    let base_backoff = Duration::from_millis(proxy_cfg.upstream_retry_backoff_ms.max(10));
+    let mut backoff = base_backoff;
+    let mut retry_attempt: u32 = 0;
+    let mut held_guard = None;
+    let host_waiter = coordinator.host_waiter(&norm_host);
+    let mut last_err = "No upstream configured".to_string();
+
+    let (upstream, url, allow_pool, host_header, base_path) = 'attempt_loop: loop {
+        if cancel_check.is_some_and(|f| f()) {
+            return Err(build_simple_ingress_response(
+                499,
+                "Client Closed Request",
+                "",
+                &[],
+                &route_sec_headers,
+            ));
+        }
+
+        let seen_ver = host_waiter.version();
+        let live_state = coordinator.host_state(&norm_host);
+        let is_starting = matches!(live_state, Some((IngressServiceState::Starting, _)));
+        if matches!(live_state, Some((IngressServiceState::Stopped, _))) {
+            return Err(build_simple_ingress_response(
+                503,
+                "Service Unavailable",
+                "Service is stopped\n",
+                &[],
+                &route_sec_headers,
+            ));
+        }
+
+        let live_routes = coordinator.routes_snapshot();
+        if !applied_route_policy
+            && let Some((_, route)) = live_routes.match_route(&norm_host)
+        {
+            route_sec = effective_sec_with_proxy_hsts(&route.security, proxy_cfg);
+            route_sec_headers = build_security_response_headers(
+                &route_sec,
+                is_https,
+                &route.route_domains,
+                &route.allowed_domains,
+            );
+            route_max_body = route.max_body_bytes;
+            route_preserve_host = route.preserve_host;
+            route_preview_prefix = route.preview_prefix;
+            route_insecure_tls = route.tls_insecure_skip_verify;
+            applied_route_policy = true;
+
+            if let Some(limit) = route.max_body_bytes
+                && let Some(cl) = declared_body_len
+                && cl > limit
+            {
+                return Err(build_simple_ingress_response(
+                    413,
+                    "Payload Too Large",
+                    "Payload Too Large\n",
+                    &[],
+                    &route_sec_headers,
+                ));
+            }
+            if !live_routes.check_rate_limit(&route.host, peer_ip) {
+                return Err(build_simple_ingress_response(
+                    429,
+                    "Too Many Requests",
+                    "Rate limit exceeded\n",
+                    &[("Retry-After", "1")],
+                    &route_sec_headers,
+                ));
+            }
+            if let Err(reason_msg) =
+                check_csrf_request(method, target, headers, &route.route_domains, &route_sec)
+            {
+                return Err(build_simple_ingress_response(
+                    403,
+                    "Forbidden",
+                    reason_msg,
+                    &[],
+                    &route_sec_headers,
+                ));
+            }
+        }
+
+        let mut candidates: Vec<String> = if let Some((r_idx, _)) = live_routes.match_route(&norm_host) {
+            live_routes.ordered_upstreams(r_idx)
+        } else {
+            Vec::new()
+        };
+        if let Some((_, ipc_upstreams)) = live_state
+            && !ipc_upstreams.is_empty()
+            && candidates.is_empty()
+        {
+            candidates = ipc_upstreams;
+        }
+        if candidates.len() > 1 {
+            let (mut healthy, degraded): (Vec<String>, Vec<String>) = candidates
+                .into_iter()
+                .partition(|u| !coordinator.is_upstream_degraded(u));
+            healthy.extend(degraded);
+            candidates = healthy;
+        }
+
+        let mut saw_retryable = candidates.is_empty() && is_starting;
+        for upstream_url in &candidates {
+            let parsed = match parse_upstream_url(upstream_url) {
+                Ok(p) => p,
+                Err(e) => {
+                    return Err(build_simple_ingress_response(
+                        502,
+                        "Bad Gateway",
+                        &e,
+                        &[],
+                        &route_sec_headers,
+                    ));
+                }
+            };
+            let connect_timeout = {
+                let base = Duration::from_millis(proxy_cfg.upstream_connect_timeout_ms.max(100));
+                match hold_deadline {
+                    Some(dl) => base.min(dl.saturating_duration_since(Instant::now()).max(Duration::from_millis(50))),
+                    None => base,
+                }
+            };
+            let allow_pool = !parsed.https && !coordinator.is_shutting_down();
+            // Always dial fresh for non-idempotent streaming uploads to avoid stale socket writes.
+            match connect_upstream(&parsed, route_insecure_tls, connect_timeout).await {
+                Ok(u) => {
+                    coordinator.clear_upstream_degraded(upstream_url);
+                    break 'attempt_loop (
+                        u,
+                        upstream_url.clone(),
+                        allow_pool,
+                        parsed.host_header,
+                        parsed.base_path,
+                    );
+                }
+                Err(UpstreamConnectError::Retryable(msg)) => {
+                    coordinator.mark_upstream_degraded(upstream_url);
+                    last_err = msg;
+                    saw_retryable = true;
+                }
+                Err(UpstreamConnectError::Fatal(msg)) => {
+                    return Err(build_simple_ingress_response(
+                        502,
+                        "Bad Gateway",
+                        &format!("{}\n", msg),
+                        &[],
+                        &route_sec_headers,
+                    ));
+                }
+            }
+        }
+
+        if !saw_retryable {
+            return Err(build_simple_ingress_response(
+                502,
+                "Bad Gateway",
+                &format!("{}\n", last_err),
+                &[],
+                &route_sec_headers,
+            ));
+        }
+
+        let in_fast_retry = retry_attempt < proxy_cfg.upstream_retry_attempts;
+        let remaining_hold = hold_deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
+        let can_hold = matches!(remaining_hold, Some(rem) if !rem.is_zero());
+
+        if !in_fast_retry && !can_hold {
+            if held_guard.is_some() {
+                coordinator.record_held_timed_out();
+                return Err(build_simple_ingress_response(
+                    503,
+                    "Service Unavailable",
+                    "Upstream service unavailable (hold timeout)\n",
+                    &[("Retry-After", "2")],
+                    &route_sec_headers,
+                ));
+            }
+            return Err(build_simple_ingress_response(
+                502,
+                "Bad Gateway",
+                &format!("{}\n", last_err),
+                &[],
+                &route_sec_headers,
+            ));
+        }
+
+        if held_guard.is_none() && (is_starting || !in_fast_retry) {
+            match coordinator.try_acquire_hold(proxy_cfg.upstream_max_held_requests) {
+                Some(g) => held_guard = Some(g),
+                None => {
+                    return Err(build_simple_ingress_response(
+                        503,
+                        "Service Unavailable",
+                        "Too many held requests waiting for upstream\n",
+                        &[("Retry-After", "1")],
+                        &route_sec_headers,
+                    ));
+                }
+            }
+        }
+
+        if coordinator.is_shutting_down() {
+            return Err(build_simple_ingress_response(
+                503,
+                "Service Unavailable",
+                "Ingress shutting down\n",
+                &[("Retry-After", "1")],
+                &route_sec_headers,
+            ));
+        }
+
+        retry_attempt = retry_attempt.saturating_add(1);
+        coordinator.record_retry();
+        let wait_dur = match remaining_hold {
+            Some(rem) if !rem.is_zero() => backoff.min(rem),
+            _ => backoff,
+        };
+        match rt::timeout(wait_dur, host_waiter.wait_since(seen_ver)).await {
+            Ok(_) => {
+                if held_guard.is_some() {
+                    coordinator.record_held_woken();
+                }
+                backoff = base_backoff;
+            }
+            Err(_) => {
+                backoff = (backoff * 2).min(Duration::from_millis(500));
+            }
+        }
+    };
+    drop(held_guard);
+
+    Ok(AcquiredUpstream {
+        upstream,
+        url,
+        allow_pool,
+        route_sec,
+        route_sec_headers,
+        route_preserve_host,
+        route_preview_prefix,
+        host_header,
+        base_path,
+        max_body_bytes: route_max_body,
+    })
+}
+
+/// Formats sanitized HTTP/1.1 request headers for an upstream forward.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_upstream_request_head(
+    method: &str,
+    target: &str,
+    raw_host: &str,
+    headers: &[(String, String)],
+    peer_ip: &str,
+    is_https: bool,
+    acq: &AcquiredUpstream,
+    chunked_upload: bool,
+    content_length: Option<usize>,
+) -> Vec<u8> {
+    let rewritten_target = if acq.route_preview_prefix {
+        rewrite_preview_target(raw_host, target)
+    } else if !acq.base_path.is_empty() {
+        format!("{}{}", acq.base_path, target)
+    } else {
+        target.to_string()
+    };
+    let host_to_send = if acq.route_preserve_host && !raw_host.is_empty() {
+        raw_host
+    } else {
+        &acq.host_header
+    };
+    let existing_xff = header_get(headers, "x-forwarded-for");
+    let xff_val = match existing_xff {
+        Some(prev) if !prev.is_empty() => format!("{}, {}", prev, peer_ip),
+        _ => peer_ip.to_string(),
+    };
+    let proto = if is_https { "https" } else { "http" };
+
+    let mut up_req = format!(
+        "{} {} HTTP/1.1\r\nHost: {}\r\n",
+        method, rewritten_target, host_to_send
+    );
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("host")
+            || k.eq_ignore_ascii_case("content-length")
+            || k.eq_ignore_ascii_case("expect")
+            || k.eq_ignore_ascii_case("x-forwarded-for")
+            || k.eq_ignore_ascii_case("x-forwarded-proto")
+            || k.eq_ignore_ascii_case("x-forwarded-host")
+            || k.eq_ignore_ascii_case("x-real-ip")
+            || is_hop_by_hop(k, false)
+        {
+            continue;
+        }
+        up_req.push_str(&format!("{}: {}\r\n", k, v));
+    }
+    up_req.push_str(&format!("X-Forwarded-For: {}\r\n", xff_val));
+    up_req.push_str(&format!("X-Forwarded-Proto: {}\r\n", proto));
+    if !raw_host.is_empty() {
+        up_req.push_str(&format!("X-Forwarded-Host: {}\r\n", raw_host));
+    }
+    up_req.push_str(&format!("X-Real-IP: {}\r\n", peer_ip));
+    if acq.allow_pool {
+        up_req.push_str("Connection: keep-alive\r\n");
+    } else {
+        up_req.push_str("Connection: close\r\n");
+    }
+    if chunked_upload {
+        up_req.push_str("Transfer-Encoding: chunked\r\n");
+    } else if let Some(cl) = content_length {
+        up_req.push_str(&format!("Content-Length: {}\r\n", cl));
+    }
+    up_req.push_str("\r\n");
+    up_req.into_bytes()
+}
+
+/// Reads upstream HTTP/1.1 response headers and constructs a streaming [`IngressResponse`]
+/// with security header injection, fingerprint stripping, dynamic compression offload, and pool return.
+pub(crate) async fn read_and_build_upstream_response(
+    method: &str,
+    req_headers: &[(String, String)],
+    mut acq: AcquiredUpstream,
+    coordinator: &IngressCoordinator,
+) -> IngressResponse {
+    let mut rbuf = Vec::with_capacity(4096);
+    let mut rchunk = [0u8; 4096];
+    let hdr_end = loop {
+        match rt::timeout(UPSTREAM_TIMEOUT, acq.upstream.read(&mut rchunk)).await {
+            Ok(Ok(0)) => {
+                return build_simple_ingress_response(
+                    502,
+                    "Bad Gateway",
+                    "Upstream closed connection\n",
+                    &[],
+                    &acq.route_sec_headers,
+                );
+            }
+            Ok(Ok(n)) => {
+                rbuf.extend_from_slice(&rchunk[..n]);
+                if let Some(pos) = find_header_end(&rbuf) {
+                    break pos;
+                }
+                if rbuf.len() > MAX_HEADER_BYTES {
+                    return build_simple_ingress_response(
+                        502,
+                        "Bad Gateway",
+                        "Upstream headers too large\n",
+                        &[],
+                        &acq.route_sec_headers,
+                    );
+                }
+            }
+            Ok(Err(_)) => {
+                return build_simple_ingress_response(
+                    502,
+                    "Bad Gateway",
+                    "Upstream read error\n",
+                    &[],
+                    &acq.route_sec_headers,
+                );
+            }
+            Err(_) => {
+                return build_simple_ingress_response(
+                    504,
+                    "Gateway Timeout",
+                    "Upstream timed out\n",
+                    &[],
+                    &acq.route_sec_headers,
+                );
+            }
+        }
+    };
+
+    let resp_head = String::from_utf8_lossy(&rbuf[..hdr_end]).into_owned();
+    let leftover = rbuf[hdr_end + 4..].to_vec();
+    let mut lines = resp_head.split("\r\n");
+    let status_line = lines.next().unwrap_or("HTTP/1.1 502 Bad Gateway");
+    let mut sl_parts = status_line.splitn(3, ' ');
+    let sl_ver = sl_parts.next().unwrap_or("HTTP/1.1");
+    let up_is_http10 = sl_ver.eq_ignore_ascii_case("HTTP/1.0");
+    let status_code = sl_parts
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(502);
+    let status_reason = sl_parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| reason_phrase(status_code))
+        .to_string();
+
+    let mut resp_hdrs = Vec::new();
+    let mut is_chunked = false;
+    let mut content_len: Option<u64> = None;
+    let mut upstream_wants_close = false;
+    let mut upstream_has_keepalive = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let kt = k.trim();
+            let vt = v.trim();
+            if kt.eq_ignore_ascii_case("connection") {
+                for tok in vt.split(',') {
+                    let t = tok.trim();
+                    if t.eq_ignore_ascii_case("close") {
+                        upstream_wants_close = true;
+                    } else if t.eq_ignore_ascii_case("keep-alive") {
+                        upstream_has_keepalive = true;
+                    }
+                }
+            }
+            if kt.eq_ignore_ascii_case("transfer-encoding")
+                && vt.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            }
+            if kt.eq_ignore_ascii_case("content-length") {
+                content_len = vt.parse::<u64>().ok();
+            }
+            if is_hop_by_hop(kt, false) {
+                continue;
+            }
+            if acq.route_sec.strip_server_headers && is_fingerprint_header(kt) {
+                continue;
+            }
+            if header_list_contains(&acq.route_sec_headers, kt) {
+                continue;
+            }
+            resp_hdrs.push((kt.to_string(), vt.to_string()));
+        }
+    }
+    if up_is_http10 && !upstream_has_keepalive {
+        upstream_wants_close = true;
+    }
+    let can_return_upstream = acq.allow_pool
+        && !upstream_wants_close
+        && !coordinator.is_shutting_down()
+        && acq.upstream.is_poolable();
+    let no_body = method.eq_ignore_ascii_case("HEAD")
+        || status_code == 204
+        || status_code == 304
+        || (100..200).contains(&status_code);
+
+    let dynamic_proxy_enc = if acq.route_sec.compression_enabled
+        && !no_body
+        && !is_chunked
+        && let Some(cl) = content_len
+        && cl >= acq.route_sec.compression_min_bytes as u64
+        && cl <= acq.route_sec.compression_max_bytes as u64
+        && header_get(&resp_hdrs, "content-encoding").is_none()
+        && let Some(ct) = header_get(&resp_hdrs, "content-type")
+        && !is_sse_mime(ct)
+        && is_compressible_mime(ct)
+    {
+        negotiate_dynamic_encoding(header_get(req_headers, "accept-encoding"))
+    } else {
+        None
+    };
+
+    if let Some(enc) = dynamic_proxy_enc
+        && let Some(cl) = content_len
+    {
+        let expected = cl as usize;
+        let mut body = Vec::with_capacity(expected);
+        let initial_take = expected.min(leftover.len());
+        body.extend_from_slice(&leftover[..initial_take]);
+        let mut sbuf = vec![0u8; STREAM_BUF_SIZE];
+        while body.len() < expected {
+            let to_read = (expected - body.len()).min(sbuf.len());
+            match rt::timeout(UPSTREAM_TIMEOUT, acq.upstream.read(&mut sbuf[..to_read])).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => body.extend_from_slice(&sbuf[..n]),
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
+        let body_complete = body.len() == expected;
+        let compressed_opt = if body_complete {
+            if body.len() >= COMPRESS_OFFLOAD_THRESHOLD {
+                let b_len = body.len();
+                let owned_body = std::mem::take(&mut body);
+                let (orig, comp) = rt::spawn_blocking(move || {
+                    let c = compress_bytes(&owned_body, enc);
+                    (owned_body, c)
+                })
+                .await
+                .unwrap_or((Vec::new(), None));
+                body = orig;
+                if body.len() == b_len { comp } else { None }
+            } else {
+                compress_bytes(&body, enc)
+            }
+        } else {
+            None
+        };
+        let payload = if let Some(compressed) = compressed_opt
+            && compressed.len() < body.len()
+        {
+            set_or_insert_header(&mut resp_hdrs, "Content-Length", compressed.len().to_string());
+            set_or_insert_header(&mut resp_hdrs, "Content-Encoding", enc.to_string());
+            append_vary_accept_encoding(&mut resp_hdrs);
+            rewrite_etag_for_encoding(&mut resp_hdrs, enc);
+            compressed
+        } else {
+            body
+        };
+        if can_return_upstream && body_complete && leftover.len() <= expected {
+            coordinator.upstream_pool().put(&acq.url, acq.upstream);
+        }
+        for (k, v) in acq.route_sec_headers {
+            resp_hdrs.push((k, v));
+        }
+        return IngressResponse {
+            status: status_code,
+            reason: status_reason,
+            headers: resp_hdrs,
+            body: if payload.is_empty() {
+                ResponseBody::Empty
+            } else {
+                ResponseBody::Bytes(payload)
+            },
+        };
+    }
+
+    if is_chunked {
+        resp_hdrs.retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
+        if !no_body {
+            resp_hdrs.push(("Transfer-Encoding".to_string(), "chunked".to_string()));
+        }
+    }
+    for (k, v) in acq.route_sec_headers {
+        resp_hdrs.push((k, v));
+    }
+    let pool_return = if can_return_upstream {
+        Some(PoolReturn {
+            pool: Arc::clone(coordinator.upstream_pool()),
+            url: acq.url,
+        })
+    } else {
+        None
+    };
+    let body = if no_body {
+        if let Some(pr) = pool_return
+            && leftover.is_empty()
+        {
+            pr.release(acq.upstream);
+        }
+        ResponseBody::Empty
+    } else if is_chunked {
+        ResponseBody::UpstreamChunked {
+            upstream: acq.upstream,
+            leftover,
+            pool_return,
+        }
+    } else if let Some(cl) = content_len {
+        ResponseBody::UpstreamFixed {
+            upstream: acq.upstream,
+            leftover,
+            remaining: cl,
+            pool_return,
+        }
+    } else {
+        ResponseBody::UpstreamCloseDelimited {
+            upstream: acq.upstream,
+            leftover,
+        }
+    };
+
+    IngressResponse {
+        status: status_code,
+        reason: status_reason,
+        headers: resp_hdrs,
+        body,
+    }
+}
+
 /// Handles an incoming HTTP/1.1 or HTTP/1.0 connection (plain `:80` or TLS-terminated `:443`)
 /// with persistent Keep-Alive support (60s idle timeout, up to 1000 requests per connection).
 pub async fn handle_http_connection(
@@ -2837,9 +3856,15 @@ pub async fn handle_http_connection(
     challenge_store: Http01ChallengeStore,
     proxy_cfg: ProxyConfig,
 ) {
-    let default_sec =
-        effective_sec_with_proxy_hsts(coordinator.routes_snapshot().default_security(), &proxy_cfg);
-    let default_sec_headers = build_security_response_headers(&default_sec, is_https, &[], &[]);
+    let default_sec_headers: Vec<(String, String)> = {
+        let routes = coordinator.routes_snapshot();
+        if proxy_cfg.hsts_max_age == routes.default_security().hsts_max_age {
+            routes.default_sec_headers(is_https).as_ref().clone()
+        } else {
+            let default_sec = effective_sec_with_proxy_hsts(routes.default_security(), &proxy_cfg);
+            build_security_response_headers(&default_sec, is_https, &[], &[])
+        }
+    };
     let mut read_buf = Vec::with_capacity(2048);
     let mut requests_served: usize = 0;
 
@@ -2848,16 +3873,15 @@ pub async fn handle_http_connection(
             break;
         }
         let shutdown_chk = || coordinator.is_shutting_down();
-        let req = match read_http_request(
+        let head = match read_http_request_head(
             &mut client,
             &mut read_buf,
-            DEFAULT_MAX_BODY_BYTES,
             KEEP_ALIVE_TIMEOUT,
             &shutdown_chk,
         )
         .await
         {
-            Ok(Some(r)) => r,
+            Ok(Some(h)) => h,
             Ok(None) => break,
             Err((status, reason)) => {
                 write_simple_response(
@@ -2873,27 +3897,193 @@ pub async fn handle_http_connection(
             }
         };
 
-        let wants_ka = client_wants_keep_alive(&req);
-        let raw_host = header_get(&req.headers, "host").unwrap_or("").to_string();
-        let incoming = IncomingRequest {
-            method: req.method,
-            target: req.target,
-            host: raw_host,
-            headers: req.headers,
-            body: req.body,
-        };
+        let is_ws_head = is_websocket_upgrade(&head.headers);
+        let should_stream_body = !is_ws_head
+            && (head.is_chunked
+                || head
+                    .content_length
+                    .is_some_and(|cl| cl > REQUEST_BODY_REPLAY_BUFFER_BYTES));
 
-        let outcome = process_request(
-            incoming,
-            &peer_ip,
-            is_https,
-            &coordinator,
-            &challenge_store,
-            &proxy_cfg,
-            true,
-            None,
-        )
-        .await;
+        let (wants_ka, outcome, force_close_after) = if should_stream_body {
+            let raw_host = header_get(&head.headers, "host").unwrap_or("").to_string();
+            let path_only = head.target.split('?').next().unwrap_or(&head.target);
+            if !is_https && proxy_cfg.redirect_http_to_https && !path_only.starts_with("/.well-known/acme-challenge/") {
+                let norm_host = normalize_host(&raw_host);
+                let loc_host = if norm_host.is_empty() { &raw_host } else { &norm_host };
+                let location = format!("https://{}{}", loc_host, head.target);
+                (
+                    false,
+                    ProcessOutcome::Response(build_simple_ingress_response(
+                        301,
+                        "Moved Permanently",
+                        "",
+                        &[("Location", &location)],
+                        &default_sec_headers,
+                    )),
+                    true,
+                )
+            } else {
+                // Hold BEFORE accepting/reading request body from TLS/TCP socket!
+                let acq_res = acquire_upstream_for_streaming(
+                    &head.method,
+                    &head.target,
+                    &raw_host,
+                    &head.headers,
+                    head.content_length,
+                    &peer_ip,
+                    is_https,
+                    &coordinator,
+                    &proxy_cfg,
+                    None,
+                )
+                .await;
+                match acq_res {
+                    Err(err_resp) => (false, ProcessOutcome::Response(err_resp), true),
+                    Ok(mut acq) => {
+                        let up_head = build_upstream_request_head(
+                            &head.method,
+                            &head.target,
+                            &raw_host,
+                            &head.headers,
+                            &peer_ip,
+                            is_https,
+                            &acq,
+                            head.is_chunked,
+                            head.content_length,
+                        );
+                        let write_ok = rt::timeout(UPSTREAM_TIMEOUT, acq.upstream.write_all(&up_head))
+                            .await
+                            .is_ok_and(|r| r.is_ok());
+                        if !write_ok {
+                            let err = build_simple_ingress_response(
+                                502,
+                                "Bad Gateway",
+                                "Upstream write failed\n",
+                                &[],
+                                &acq.route_sec_headers,
+                            );
+                            (false, ProcessOutcome::Response(err), true)
+                        } else {
+                            let expects_100 = header_get(&head.headers, "expect")
+                                .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"));
+                            if expects_100 {
+                                let _ = client.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
+                                let _ = client.flush().await;
+                            }
+                            let max_bytes = acq.max_body_bytes.unwrap_or(DEFAULT_MAX_BODY_BYTES);
+                            let body_res: Result<(), (u16, &'static str)> = if head.is_chunked {
+                                stream_chunked_request_body(
+                                    &mut client,
+                                    &mut read_buf,
+                                    &mut acq.upstream,
+                                    max_bytes,
+                                )
+                                .await
+                            } else if let Some(cl) = head.content_length {
+                                if cl > max_bytes {
+                                    Err((413, "Payload Too Large"))
+                                } else {
+                                    stream_fixed_request_body(
+                                        &mut client,
+                                        &mut read_buf,
+                                        &mut acq.upstream,
+                                        cl,
+                                    )
+                                    .await
+                                    .map_err(|e| {
+                                        if e.kind() == io::ErrorKind::TimedOut {
+                                            (408, "Request Timeout")
+                                        } else {
+                                            (502, "Bad Gateway")
+                                        }
+                                    })
+                                }
+                            } else {
+                                Ok(())
+                            };
+                            match body_res {
+                                Ok(()) => {
+                                    let resp = read_and_build_upstream_response(
+                                        &head.method,
+                                        &head.headers,
+                                        acq,
+                                        &coordinator,
+                                    )
+                                    .await;
+                                    let wants = !connection_token_present(&head.headers, "close")
+                                        && (connection_token_present(&head.headers, "keep-alive")
+                                            || !head.is_http10);
+                                    (wants, ProcessOutcome::Response(resp), false)
+                                }
+                                Err((code, reason)) => {
+                                    let err = build_simple_ingress_response(
+                                        code,
+                                        reason,
+                                        &format!("{}\n", reason),
+                                        &[],
+                                        &acq.route_sec_headers,
+                                    );
+                                    (false, ProcessOutcome::Response(err), true)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let body = match read_buffered_request_body(
+                &mut client,
+                &mut read_buf,
+                head.is_chunked,
+                head.content_length,
+                DEFAULT_MAX_BODY_BYTES,
+                KEEP_ALIVE_TIMEOUT,
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err((status, reason)) => {
+                    write_simple_response(
+                        &mut client,
+                        status,
+                        reason,
+                        reason,
+                        &[],
+                        &default_sec_headers,
+                    )
+                    .await;
+                    break;
+                }
+            };
+            let req = ParsedHttpRequest {
+                method: head.method,
+                target: head.target,
+                is_http10: head.is_http10,
+                headers: head.headers,
+                body,
+            };
+            let wants = client_wants_keep_alive(&req);
+            let raw_host = header_get(&req.headers, "host").unwrap_or("").to_string();
+            let incoming = IncomingRequest {
+                method: req.method,
+                target: req.target,
+                host: raw_host,
+                headers: req.headers,
+                body: req.body,
+            };
+            let out = process_request(
+                incoming,
+                &peer_ip,
+                is_https,
+                &coordinator,
+                &challenge_store,
+                &proxy_cfg,
+                true,
+                None,
+            )
+            .await;
+            (wants, out, false)
+        };
         requests_served += 1;
 
         match outcome {
@@ -2918,6 +4108,7 @@ pub async fn handle_http_connection(
                 );
                 let remaining_reqs = KEEP_ALIVE_MAX_REQUESTS.saturating_sub(requests_served);
                 let keep_alive = wants_ka
+                    && !force_close_after
                     && !is_close_delimited
                     && remaining_reqs > 0
                     && !coordinator.is_shutting_down();
@@ -5278,5 +6469,129 @@ mod tests {
 
         srv_thread.join().unwrap();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn large_upload_holds_before_accepting_body_then_streams_and_enforces_limit() {
+        let up_std = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_addr = up_std.local_addr().unwrap();
+        up_std.set_nonblocking(true).unwrap();
+
+        let body_len = REQUEST_BODY_REPLAY_BUFFER_BYTES + 64 * 1024; // 320 KiB > 256 KiB replay cap
+        let received_len = Arc::new(AtomicUsize::new(0));
+        let received_len_srv = Arc::clone(&received_len);
+
+        let up_thread = std::thread::spawn(move || {
+            rt::block_on(async move {
+                let l = AsyncTcpListener::from_std(up_std).unwrap();
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 16 * 1024];
+                let hdr_end = loop {
+                    let n = s.read(&mut tmp).await.unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = find_header_end(&buf) {
+                        break pos;
+                    }
+                };
+                let mut got = buf.len() - (hdr_end + 4);
+                while got < body_len {
+                    let n = s.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    got += n;
+                }
+                received_len_srv.store(got, Ordering::Release);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nConnection: close\r\n\r\nstreamedok"
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.flush().await;
+            });
+        });
+
+        let coord = IngressCoordinator::for_test(RouteTable::build(
+            &AetherConfig::default(),
+            Path::new("/nonexistent/instances"),
+            Path::new("/nonexistent/instances.json"),
+        ));
+        coord.apply_service_state(
+            "upload-svc".to_string(),
+            &["upload.local".to_string()],
+            IngressServiceState::Starting,
+            vec![],
+        );
+        let chall = crate::acme::new_challenge_store();
+        let mut pcfg = ProxyConfig::test_with_cache(Arc::new(HotFileCache::default()));
+        pcfg.upstream_hold_timeout_secs = 5;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let coord_srv = Arc::clone(&coord);
+        let srv_thread = std::thread::spawn(move || {
+            rt::block_on(async move {
+                let l = AsyncTcpListener::from_std(listener).unwrap();
+                let (sock, _) = l.accept().await.unwrap();
+                handle_http_connection(
+                    ConnStream::Tcp(sock),
+                    "127.0.0.1".to_string(),
+                    false,
+                    coord_srv,
+                    chall,
+                    pcfg,
+                )
+                .await;
+            });
+        });
+
+        use std::io::{Read as _, Write as _};
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        // Send ONLY headers with Expect: 100-continue; server MUST hold before emitting 100 Continue!
+        let req_hdr = format!(
+            "POST /upload HTTP/1.1\r\nHost: upload.local\r\nContent-Length: {}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
+            body_len
+        );
+        client.write_all(req_hdr.as_bytes()).unwrap();
+        client.flush().unwrap();
+
+        for _ in 0..50 {
+            if coord.runtime_stats().held_requests >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(coord.runtime_stats().held_requests >= 1, "large upload must hold before reading body");
+
+        // Now mark service Ready -> server emits 100 Continue and streams full 320 KiB body.
+        coord.apply_service_state(
+            "upload-svc".to_string(),
+            &["upload.local".to_string()],
+            IngressServiceState::Ready,
+            vec![format!("http://{}", up_addr)],
+        );
+
+        let mut resp_buf = [0u8; 1024];
+        let n1 = client.read(&mut resp_buf).unwrap();
+        let cont = String::from_utf8_lossy(&resp_buf[..n1]);
+        assert!(cont.contains("100 Continue"), "expected 100 Continue after Ready, got: {}", cont);
+
+        let payload = vec![b'x'; body_len];
+        client.write_all(&payload).unwrap();
+        client.flush().unwrap();
+
+        let mut final_resp = Vec::new();
+        client.read_to_end(&mut final_resp).unwrap();
+        let final_str = String::from_utf8_lossy(&final_resp);
+        assert!(final_str.contains("200 OK"), "unexpected response: {}", final_str);
+        assert!(final_str.contains("streamedok"));
+
+        up_thread.join().unwrap();
+        srv_thread.join().unwrap();
+        assert_eq!(received_len.load(Ordering::Acquire), body_len);
     }
 }

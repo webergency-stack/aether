@@ -18,6 +18,8 @@ pub struct BoundedIpCache {
     next_gen: u64,
     /// FIFO eviction queue of `(key, domain, generation)`.
     order: VecDeque<(String, String, u64)>,
+    /// Earliest known expiration timestamp for O(1) fast-path skip in `purge_expired_at`.
+    next_expiry: Option<Instant>,
 }
 
 impl BoundedIpCache {
@@ -49,12 +51,18 @@ impl BoundedIpCache {
             binding_gen: HashMap::with_capacity(capacity),
             next_gen: 0,
             order: VecDeque::with_capacity(capacity),
+            next_expiry: None,
         }
     }
 
     #[cfg(test)]
     pub fn contains(&self, ip: &str) -> bool {
         self.entries.contains(ip)
+    }
+
+    /// Returns `true` iff every key in `keys` is currently present in the active cache set.
+    pub fn contains_all_keys(&self, keys: &[String]) -> bool {
+        keys.iter().all(|k| self.entries.contains(k))
     }
 
     fn normalize_domain(domain: &str) -> String {
@@ -68,17 +76,25 @@ impl BoundedIpCache {
 
     /// Removes all expired `(key, domain)` bindings at `now`. Keys whose reference count drops to
     /// zero (and are not pinned) are removed from `entries` and returned so nftables deletes them.
+    /// Runs in O(1) when no entry has reached `next_expiry`.
     pub fn purge_expired_at(&mut self, now: Instant) -> Vec<String> {
+        if self.next_expiry.is_none_or(|ne| now < ne) {
+            return Vec::new();
+        }
         let mut expired_pairs: Vec<(String, String)> = Vec::new();
+        let mut min_future: Option<Instant> = None;
         for (key, domains) in &self.ref_domains {
             for (domain, exp_opt) in domains {
-                if let Some(exp) = exp_opt
-                    && *exp <= now
-                {
-                    expired_pairs.push((key.clone(), domain.clone()));
+                if let Some(exp) = exp_opt {
+                    if *exp <= now {
+                        expired_pairs.push((key.clone(), domain.clone()));
+                    } else {
+                        min_future = Some(min_future.map_or(*exp, |m| m.min(*exp)));
+                    }
                 }
             }
         }
+        self.next_expiry = min_future;
 
         let mut evicted = Vec::new();
         for (key, domain) in expired_pairs {
@@ -134,6 +150,9 @@ impl BoundedIpCache {
         let mut evicted = self.purge_expired_at(now);
         let norm_domain = Self::normalize_domain(domain);
         let expiry = ttl.map(|d| now + d);
+        if let Some(exp) = expiry {
+            self.next_expiry = Some(self.next_expiry.map_or(exp, |m| m.min(exp)));
+        }
 
         // Existing key: update domain refcount & expiry and bump FIFO generation
         if self.entries.contains(&ip) {
@@ -430,5 +449,6 @@ mod tests {
         let ev2 = cache.purge_expired_at(t0 + Duration::from_secs(200));
         assert_eq!(ev2, vec!["5.5.5.5".to_string()]);
         assert!(!cache.contains("5.5.5.5"));
+        assert!(!cache.contains_all_keys(&["5.5.5.5".to_string()]));
     }
 }

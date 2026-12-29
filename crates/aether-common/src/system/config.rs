@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use webergency_stack_core::codec::{ConfigValue, FromJson, ToJson};
 
@@ -832,7 +832,7 @@ pub fn write_secret_config_atomic(path: &Path, content: &str) -> Result<(), std:
 #[derive(Clone)]
 struct CachedConfig {
     mtime: Option<std::time::SystemTime>,
-    config: AetherConfig,
+    config: Arc<AetherConfig>,
 }
 
 #[cfg(test)]
@@ -870,7 +870,9 @@ fn config_file_mtime(path: &Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
 
-pub fn load_daemon_config() -> AetherConfig {
+/// Loads the daemon configuration as a shared `Arc<AetherConfig>`, returning a cached
+/// pointer without deep-cloning when `aether.yml`'s modification time has not changed.
+pub fn load_daemon_config_arc() -> Arc<AetherConfig> {
     let path = get_config_path();
     let current_mtime = config_file_mtime(&path);
 
@@ -878,12 +880,12 @@ pub fn load_daemon_config() -> AetherConfig {
     if let Some(ref cached) = existing
         && cached.mtime == current_mtime
     {
-        return cached.config.clone();
+        return Arc::clone(&cached.config);
     }
 
     let config = match std::fs::read_to_string(&path) {
         Ok(content) => match crate::system::yaml::from_yaml_str::<AetherConfig>(&content) {
-            Ok(parsed) => parsed,
+            Ok(parsed) => Arc::new(parsed),
             Err(e) => {
                 eprintln!(
                     "[aether] ERROR: failed to parse daemon config {:?}: {}",
@@ -892,14 +894,14 @@ pub fn load_daemon_config() -> AetherConfig {
                 if let Some(prev) = existing {
                     set_cached_config(CachedConfig {
                         mtime: current_mtime,
-                        config: prev.config.clone(),
+                        config: Arc::clone(&prev.config),
                     });
                     return prev.config;
                 }
-                AetherConfig::default()
+                Arc::new(AetherConfig::default())
             }
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => AetherConfig::default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Arc::new(AetherConfig::default()),
         Err(e) => {
             eprintln!(
                 "[aether] ERROR: failed to read daemon config {:?}: {}",
@@ -908,19 +910,23 @@ pub fn load_daemon_config() -> AetherConfig {
             if let Some(prev) = existing {
                 set_cached_config(CachedConfig {
                     mtime: current_mtime,
-                    config: prev.config.clone(),
+                    config: Arc::clone(&prev.config),
                 });
                 return prev.config;
             }
-            AetherConfig::default()
+            Arc::new(AetherConfig::default())
         }
     };
 
     set_cached_config(CachedConfig {
         mtime: current_mtime,
-        config: config.clone(),
+        config: Arc::clone(&config),
     });
     config
+}
+
+pub fn load_daemon_config() -> AetherConfig {
+    (*load_daemon_config_arc()).clone()
 }
 
 pub fn save_daemon_config_to_path(config: &AetherConfig, path: &Path) -> Result<(), String> {
@@ -935,7 +941,7 @@ pub fn save_daemon_config(config: &AetherConfig) -> bool {
     if result {
         set_cached_config(CachedConfig {
             mtime: config_file_mtime(&path),
-            config: config.clone(),
+            config: Arc::new(config.clone()),
         });
     }
     result
@@ -952,7 +958,7 @@ pub fn save_daemon_config_raw_to_path(content: &str, path: &Path) -> Result<(), 
         let mtime = config_file_mtime(path);
         set_cached_config(CachedConfig {
             mtime,
-            config: parsed,
+            config: Arc::new(parsed),
         });
     }
     Ok(())
@@ -964,8 +970,8 @@ pub fn save_daemon_config_raw(content: &str) -> Result<(), String> {
 }
 
 pub fn get_instances_path() -> PathBuf {
-    let config = load_daemon_config();
-    let instances_path = PathBuf::from(config.instances_path);
+    let config = load_daemon_config_arc();
+    let instances_path = PathBuf::from(&config.instances_path);
     if instances_path.exists() {
         return instances_path;
     }

@@ -1,11 +1,44 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use aether_common::system::ingress::IngressSecurityHeaders;
 
-/// Maximum distinct keys tracked in the admission hit counter before halving decay runs.
+/// Maximum distinct keys tracked per shard in the admission hit counter before halving decay runs.
 pub const MAX_HIT_TRACKER_KEYS: usize = 8_192;
+
+/// Number of independent lock shards backing [`HotFileCache`].
+pub const CACHE_SHARDS: usize = 16;
+
+/// Maximum entries retained in the short-TTL static path resolution cache.
+pub const MAX_PATH_CACHE_ENTRIES: usize = 4_096;
+
+/// Time-to-live for cached `canonicalize`/`metadata` static path resolutions.
+pub const PATH_CACHE_TTL: Duration = Duration::from_secs(2);
+
+/// Key identifying a cached static path lookup.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct StaticPathCacheKey {
+    pub static_root: PathBuf,
+    pub path_only: String,
+    pub spa: bool,
+}
+
+/// Cached result of resolving a static URL path and checking its sidecars/metadata.
+#[derive(Debug, Clone)]
+pub struct CachedStaticPath {
+    pub canonical_root: PathBuf,
+    pub base_file: Option<PathBuf>,
+    pub is_spa_fallback: bool,
+    /// Sidecar entries ordered as `[.zst, .br, .gz]`: `(canonical_path, len, mtime_secs)`.
+    pub sidecars: [Option<(PathBuf, u64, u64)>; 3],
+    pub base_meta: Option<(u64, u64)>,
+    pub cached_at: Instant,
+}
 
 /// Cache lookup key uniquely identifying a file representation (canonical path + encoding).
 ///
@@ -82,38 +115,26 @@ struct CachedSlot {
     last_access: u64,
 }
 
-struct HotFileCacheInner {
-    cfg: HotFileCacheConfig,
+struct HotFileShard {
     entries: HashMap<HotFileCacheKey, CachedSlot>,
     lru_order: BTreeMap<u64, HotFileCacheKey>,
+    #[allow(dead_code)]
     access_seq: u64,
-    used_bytes: usize,
     hit_counts: HashMap<HotFileCacheKey, u32>,
-    hits: u64,
-    misses: u64,
-    admitted: u64,
-    evictions: u64,
 }
 
-impl HotFileCacheInner {
-    fn new(cfg: HotFileCacheConfig) -> Self {
+impl HotFileShard {
+    fn new() -> Self {
         Self {
-            cfg,
             entries: HashMap::new(),
             lru_order: BTreeMap::new(),
             access_seq: 0,
-            used_bytes: 0,
             hit_counts: HashMap::new(),
-            hits: 0,
-            misses: 0,
-            admitted: 0,
-            evictions: 0,
         }
     }
 
-    fn next_seq(&mut self) -> u64 {
-        self.access_seq = self.access_seq.wrapping_add(1);
-        self.access_seq
+    fn oldest_seq(&self) -> Option<u64> {
+        self.lru_order.first_key_value().map(|(&seq, _)| seq)
     }
 
     fn record_hit_count(&mut self, key: &HotFileCacheKey) -> u32 {
@@ -121,7 +142,8 @@ impl HotFileCacheInner {
             *count = count.saturating_add(1);
             return *count;
         }
-        while self.hit_counts.len() >= MAX_HIT_TRACKER_KEYS {
+        let per_shard_cap = (MAX_HIT_TRACKER_KEYS / CACHE_SHARDS).max(64);
+        while self.hit_counts.len() >= per_shard_cap {
             self.hit_counts.retain(|_, c| {
                 *c /= 2;
                 *c > 0
@@ -131,46 +153,52 @@ impl HotFileCacheInner {
         1
     }
 
-    fn remove_entry(&mut self, key: &HotFileCacheKey) -> Option<CachedSlot> {
+    fn remove_entry(&mut self, key: &HotFileCacheKey) -> Option<usize> {
         let slot = self.entries.remove(key)?;
         self.lru_order.remove(&slot.last_access);
-        self.used_bytes = self.used_bytes.saturating_sub(slot.entry.bytes.len());
-        Some(slot)
+        Some(slot.entry.bytes.len())
     }
 
-    fn evict_one_lru(&mut self) -> bool {
-        let Some((_, oldest_key)) = self.lru_order.pop_first() else {
-            return false;
-        };
-        if let Some(slot) = self.entries.remove(&oldest_key) {
-            self.used_bytes = self.used_bytes.saturating_sub(slot.entry.bytes.len());
-            self.evictions += 1;
-            true
-        } else {
-            false
-        }
+    fn evict_one_lru(&mut self) -> Option<usize> {
+        let (_, oldest_key) = self.lru_order.pop_first()?;
+        let slot = self.entries.remove(&oldest_key)?;
+        Some(slot.entry.bytes.len())
     }
 
-    fn clear_entries(&mut self) {
-        let removed = self.entries.len() as u64;
+    fn clear_entries(&mut self) -> (usize, usize) {
+        let count = self.entries.len();
+        let bytes: usize = self.entries.values().map(|s| s.entry.bytes.len()).sum();
         self.entries.clear();
         self.lru_order.clear();
-        self.used_bytes = 0;
-        self.evictions += removed;
-    }
-
-    fn is_size_eligible(&self, byte_len: usize) -> bool {
-        self.cfg.enabled
-            && self.cfg.max_total_bytes > 0
-            && byte_len <= self.cfg.max_file_bytes
-            && byte_len <= self.cfg.max_total_bytes
+        (count, bytes)
     }
 }
 
-/// Thread-safe, strictly bounded LRU RAM cache for hot static files with
-/// hit-count admission filtering and bounded hit-tracker decay.
+fn shard_index_for(key: &HotFileCacheKey) -> usize {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    (hasher.finish() as usize) % CACHE_SHARDS
+}
+
+fn is_size_eligible(cfg: &HotFileCacheConfig, byte_len: usize) -> bool {
+    cfg.enabled
+        && cfg.max_total_bytes > 0
+        && byte_len <= cfg.max_file_bytes
+        && byte_len <= cfg.max_total_bytes
+}
+
+/// Thread-safe, 16-way sharded, strictly bounded LRU RAM cache for hot static files with
+/// hit-count admission filtering, bounded hit-tracker decay, and a 2s static path cache.
 pub struct HotFileCache {
-    inner: Mutex<HotFileCacheInner>,
+    cfg: RwLock<HotFileCacheConfig>,
+    shards: [Mutex<HotFileShard>; CACHE_SHARDS],
+    global_seq: AtomicU64,
+    total_used_bytes: AtomicUsize,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    admitted: AtomicU64,
+    evictions: AtomicU64,
+    path_cache: RwLock<HashMap<StaticPathCacheKey, CachedStaticPath>>,
 }
 
 impl Default for HotFileCache {
@@ -181,29 +209,123 @@ impl Default for HotFileCache {
 
 impl HotFileCache {
     pub fn new(cfg: HotFileCacheConfig) -> Self {
+        let normalized = HotFileCacheConfig {
+            min_hits: cfg.min_hits.max(1),
+            ..cfg
+        };
         Self {
-            inner: Mutex::new(HotFileCacheInner::new(cfg)),
+            cfg: RwLock::new(normalized),
+            shards: std::array::from_fn(|_| Mutex::new(HotFileShard::new())),
+            global_seq: AtomicU64::new(1),
+            total_used_bytes: AtomicUsize::new(0),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            admitted: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+            path_cache: RwLock::new(HashMap::new()),
         }
+    }
+
+    fn next_global_seq(&self) -> u64 {
+        self.global_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Finds the shard holding the globally oldest LRU entry (never holding two locks at once)
+    /// and evicts it.
+    fn evict_globally_oldest(&self) -> Option<usize> {
+        let mut best: Option<(u64, usize)> = None;
+        for (idx, s) in self.shards.iter().enumerate() {
+            let seq_opt = s.lock().unwrap_or_else(|p| p.into_inner()).oldest_seq();
+            if let Some(seq) = seq_opt
+                && best.is_none_or(|(b_seq, _)| seq < b_seq)
+            {
+                best = Some((seq, idx));
+            }
+        }
+        let (_, victim_idx) = best?;
+        let mut shard = self.shards[victim_idx]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        shard.evict_one_lru()
     }
 
     pub fn from_security(sec: &IngressSecurityHeaders) -> Self {
         Self::new(HotFileCacheConfig::from_security(sec))
     }
 
+    fn cfg_snap(&self) -> HotFileCacheConfig {
+        *self.cfg.read().unwrap_or_else(|p| p.into_inner())
+    }
+
     pub fn is_enabled(&self) -> bool {
-        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.cfg.enabled && inner.cfg.max_total_bytes > 0
+        let cfg = self.cfg_snap();
+        cfg.enabled && cfg.max_total_bytes > 0
+    }
+
+    /// Returns a fresh cached static path resolution if present and within [`PATH_CACHE_TTL`].
+    pub fn get_cached_path(
+        &self,
+        static_root: &std::path::Path,
+        path_only: &str,
+        spa: bool,
+    ) -> Option<CachedStaticPath> {
+        let key = StaticPathCacheKey {
+            static_root: static_root.to_path_buf(),
+            path_only: path_only.to_string(),
+            spa,
+        };
+        let guard = self.path_cache.read().unwrap_or_else(|p| p.into_inner());
+        let entry = guard.get(&key)?;
+        if entry.cached_at.elapsed() <= PATH_CACHE_TTL {
+            Some(entry.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Inserts a static path resolution into the bounded 2-second TTL cache.
+    pub fn put_cached_path(
+        &self,
+        static_root: &std::path::Path,
+        path_only: &str,
+        spa: bool,
+        value: CachedStaticPath,
+    ) {
+        let key = StaticPathCacheKey {
+            static_root: static_root.to_path_buf(),
+            path_only: path_only.to_string(),
+            spa,
+        };
+        let mut guard = self.path_cache.write().unwrap_or_else(|p| p.into_inner());
+        if guard.len() >= MAX_PATH_CACHE_ENTRIES && !guard.contains_key(&key) {
+            guard.retain(|_, v| v.cached_at.elapsed() <= PATH_CACHE_TTL);
+            if guard.len() >= MAX_PATH_CACHE_ENTRIES {
+                guard.clear();
+            }
+        }
+        guard.insert(key, value);
+    }
+
+    /// Clears the short-TTL static path resolution cache (called on route/config hot-reload).
+    pub fn clear_path_cache(&self) {
+        self.path_cache
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
     }
 
     /// Returns `true` if `key` has met the admission threshold and `byte_len` fits
     /// within the configured per-file and total cache budgets.
     pub fn should_admit(&self, key: &HotFileCacheKey, byte_len: usize) -> bool {
-        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if !inner.is_size_eligible(byte_len) {
+        let cfg = self.cfg_snap();
+        if !is_size_eligible(&cfg, byte_len) {
             return false;
         }
-        let hits = inner.hit_counts.get(key).copied().unwrap_or(0);
-        hits >= inner.cfg.min_hits
+        let shard = self.shards[shard_index_for(key)]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let hits = shard.hit_counts.get(key).copied().unwrap_or(0);
+        hits >= cfg.min_hits
     }
 
     /// Increments the hit counter for `key` (with bounded halving decay) and returns
@@ -216,36 +338,41 @@ impl HotFileCache {
         mtime_secs: u64,
         raw_len: u64,
     ) -> Option<HotFileEntry> {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if !inner.cfg.enabled || inner.cfg.max_total_bytes == 0 {
+        let cfg = self.cfg_snap();
+        if !cfg.enabled || cfg.max_total_bytes == 0 {
             return None;
         }
 
-        inner.record_hit_count(key);
+        let mut shard = self.shards[shard_index_for(key)]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        shard.record_hit_count(key);
 
-        let is_fresh = match inner.entries.get(key) {
+        let is_fresh = match shard.entries.get(key) {
             Some(slot) => slot.entry.mtime_secs == mtime_secs && slot.entry.raw_len == raw_len,
             None => {
-                inner.misses += 1;
+                self.misses.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
         };
 
         if !is_fresh {
-            inner.remove_entry(key);
-            inner.evictions += 1;
-            inner.misses += 1;
+            if let Some(freed) = shard.remove_entry(key) {
+                self.total_used_bytes.fetch_sub(freed, Ordering::AcqRel);
+            }
+            self.evictions.fetch_add(1, Ordering::Relaxed);
+            self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
 
-        let seq = inner.next_seq();
-        let slot = inner.entries.get_mut(key)?;
+        let seq = self.next_global_seq();
+        let slot = shard.entries.get_mut(key)?;
         let old_seq = slot.last_access;
         slot.last_access = seq;
         let cloned = slot.entry.clone();
-        inner.lru_order.remove(&old_seq);
-        inner.lru_order.insert(seq, key.clone());
-        inner.hits += 1;
+        shard.lru_order.remove(&old_seq);
+        shard.lru_order.insert(seq, key.clone());
+        self.hits.fetch_add(1, Ordering::Relaxed);
         Some(cloned)
     }
 
@@ -253,95 +380,148 @@ impl HotFileCache {
     /// within both `max_file_bytes` and `max_total_bytes`, and `key`'s hit count meets
     /// `min_hits`. Evicts least-recently-used entries until `entry` fits.
     pub fn maybe_admit(&self, key: HotFileCacheKey, entry: HotFileEntry) -> bool {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let cfg = self.cfg_snap();
         let size = entry.bytes.len();
-        if !inner.is_size_eligible(size) {
-            return false;
-        }
-        let hits = inner.hit_counts.get(&key).copied().unwrap_or(0);
-        if hits < inner.cfg.min_hits {
+        if !is_size_eligible(&cfg, size) {
             return false;
         }
 
-        // Replacing an existing entry frees its previous footprint first.
-        inner.remove_entry(&key);
-
-        while inner.used_bytes.saturating_add(size) > inner.cfg.max_total_bytes {
-            if !inner.evict_one_lru() {
+        let target_idx = shard_index_for(&key);
+        {
+            let mut shard = self.shards[target_idx]
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let hits = shard.hit_counts.get(&key).copied().unwrap_or(0);
+            if hits < cfg.min_hits {
                 return false;
+            }
+            // Replacing an existing entry frees its previous footprint first.
+            if let Some(freed) = shard.remove_entry(&key) {
+                self.total_used_bytes.fetch_sub(freed, Ordering::AcqRel);
             }
         }
 
-        let seq = inner.next_seq();
-        inner.lru_order.insert(seq, key.clone());
-        inner.entries.insert(
+        // Evict true globally-oldest LRU entries (one shard lock at a time) until `size` fits.
+        while self
+            .total_used_bytes
+            .load(Ordering::Acquire)
+            .saturating_add(size)
+            > cfg.max_total_bytes
+        {
+            let Some(freed) = self.evict_globally_oldest() else {
+                return false;
+            };
+            self.total_used_bytes.fetch_sub(freed, Ordering::AcqRel);
+            self.evictions.fetch_add(1, Ordering::Relaxed);
+        }
+
+        // Final check and insert into target shard.
+        let mut shard = self.shards[target_idx]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if self
+            .total_used_bytes
+            .load(Ordering::Acquire)
+            .saturating_add(size)
+            > cfg.max_total_bytes
+        {
+            return false;
+        }
+        if let Some(freed) = shard.remove_entry(&key) {
+            self.total_used_bytes.fetch_sub(freed, Ordering::AcqRel);
+        }
+        let seq = self.next_global_seq();
+        shard.lru_order.insert(seq, key.clone());
+        shard.entries.insert(
             key,
             CachedSlot {
                 entry,
                 last_access: seq,
             },
         );
-        inner.used_bytes = inner.used_bytes.saturating_add(size);
-        inner.admitted += 1;
+        self.total_used_bytes.fetch_add(size, Ordering::AcqRel);
+        self.admitted.fetch_add(1, Ordering::Relaxed);
         true
     }
 
     /// Returns a snapshot of current cache occupancy and hit/eviction counters.
     pub fn stats(&self) -> HotFileCacheStats {
-        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let cfg = self.cfg_snap();
+        let entries: usize = self
+            .shards
+            .iter()
+            .map(|s| s.lock().unwrap_or_else(|p| p.into_inner()).entries.len())
+            .sum();
         HotFileCacheStats {
-            entries: inner.entries.len(),
-            used_bytes: inner.used_bytes,
-            max_total_bytes: inner.cfg.max_total_bytes,
-            hits: inner.hits,
-            misses: inner.misses,
-            admitted: inner.admitted,
-            evictions: inner.evictions,
+            entries,
+            used_bytes: self.total_used_bytes.load(Ordering::Acquire),
+            max_total_bytes: cfg.max_total_bytes,
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            admitted: self.admitted.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
         }
     }
 
     /// Updates cache configuration on hot-reload, clearing entries if disabled or
     /// evicting oversized/LRU entries if the memory budget shrank.
     pub fn reconfigure(&self, cfg: HotFileCacheConfig) {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.cfg = HotFileCacheConfig {
+        let normalized = HotFileCacheConfig {
             min_hits: cfg.min_hits.max(1),
             ..cfg
         };
-        if !inner.cfg.enabled || inner.cfg.max_total_bytes == 0 {
-            inner.clear_entries();
-            inner.hit_counts.clear();
+        *self.cfg.write().unwrap_or_else(|p| p.into_inner()) = normalized;
+        self.clear_path_cache();
+
+        if !normalized.enabled || normalized.max_total_bytes == 0 {
+            let mut total_removed = 0usize;
+            for s in &self.shards {
+                let mut shard = s.lock().unwrap_or_else(|p| p.into_inner());
+                let (cnt, _) = shard.clear_entries();
+                shard.hit_counts.clear();
+                total_removed += cnt;
+            }
+            self.total_used_bytes.store(0, Ordering::Release);
+            if total_removed > 0 {
+                self.evictions
+                    .fetch_add(total_removed as u64, Ordering::Relaxed);
+            }
             return;
         }
 
         // Evict entries that exceed the new per-file limit first.
-        let oversized: Vec<HotFileCacheKey> = inner
-            .entries
-            .iter()
-            .filter(|(_, slot)| slot.entry.bytes.len() > inner.cfg.max_file_bytes)
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in oversized {
-            if inner.remove_entry(&key).is_some() {
-                inner.evictions += 1;
+        for s in &self.shards {
+            let mut shard = s.lock().unwrap_or_else(|p| p.into_inner());
+            let oversized: Vec<HotFileCacheKey> = shard
+                .entries
+                .iter()
+                .filter(|(_, slot)| slot.entry.bytes.len() > normalized.max_file_bytes)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in oversized {
+                if let Some(freed) = shard.remove_entry(&key) {
+                    self.total_used_bytes.fetch_sub(freed, Ordering::AcqRel);
+                    self.evictions.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
 
-        // Evict LRU entries until total usage fits within the new budget.
-        while inner.used_bytes > inner.cfg.max_total_bytes {
-            if !inner.evict_one_lru() {
+        // Evict true globally-oldest LRU entries until total usage fits within the new budget.
+        while self.total_used_bytes.load(Ordering::Acquire) > normalized.max_total_bytes {
+            let Some(freed) = self.evict_globally_oldest() else {
                 break;
-            }
+            };
+            self.total_used_bytes.fetch_sub(freed, Ordering::AcqRel);
+            self.evictions.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     #[cfg(test)]
     fn hit_tracker_len(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .hit_counts
-            .len()
+        self.shards
+            .iter()
+            .map(|s| s.lock().unwrap_or_else(|p| p.into_inner()).hit_counts.len())
+            .sum()
     }
 }
 
@@ -534,5 +714,31 @@ mod tests {
         assert_eq!(st2.evictions, 3);
         assert_eq!(cache.hit_tracker_len(), 0);
         assert!(!cache.is_enabled());
+    }
+
+    #[test]
+    fn static_path_cache_stores_and_clears_on_reconfigure() {
+        let cache = HotFileCache::default();
+        let root = PathBuf::from("/tmp/static-root-test");
+        assert!(cache.get_cached_path(&root, "/app.js", false).is_none());
+
+        cache.put_cached_path(
+            &root,
+            "/app.js",
+            false,
+            CachedStaticPath {
+                canonical_root: root.clone(),
+                base_file: Some(root.join("app.js")),
+                is_spa_fallback: false,
+                sidecars: [None, None, None],
+                base_meta: Some((123, 456)),
+                cached_at: Instant::now(),
+            },
+        );
+        let hit = cache.get_cached_path(&root, "/app.js", false).unwrap();
+        assert_eq!(hit.base_meta, Some((123, 456)));
+
+        cache.clear_path_cache();
+        assert!(cache.get_cached_path(&root, "/app.js", false).is_none());
     }
 }

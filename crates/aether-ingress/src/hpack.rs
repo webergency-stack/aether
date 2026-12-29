@@ -574,7 +574,7 @@ fn encode_string(s: &str, out: &mut Vec<u8>) {
 }
 
 /// HPACK dynamic table (RFC 7541 §2.3.2 & §4).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DynamicTable {
     entries: VecDeque<(String, String)>,
     size: usize,
@@ -799,14 +799,78 @@ impl HpackDecoder {
     }
 }
 
-/// Stateless RFC 7541 HPACK encoder using static-table exact/name matches and
-/// literal header fields without indexing, strictly lowercasing header names.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct HpackEncoder;
+/// Checks whether a response header is safe, static, and high-reuse enough to index
+/// in the HPACK dynamic table (never indexing cookies, auth, ETags, or lengths).
+pub fn should_index_response_header(name: &str, value: &str, max_table_size: usize) -> bool {
+    if max_table_size == 0 {
+        return false;
+    }
+    let entry_sz = name.len().saturating_add(value.len()).saturating_add(ENTRY_OVERHEAD);
+    if entry_sz > max_table_size / 2 {
+        return false;
+    }
+    matches!(
+        name,
+        "strict-transport-security"
+            | "content-security-policy"
+            | "permissions-policy"
+            | "referrer-policy"
+            | "x-content-type-options"
+            | "x-frame-options"
+            | "cross-origin-opener-policy"
+            | "cross-origin-resource-policy"
+            | "cache-control"
+            | "content-type"
+            | "vary"
+            | "accept-ranges"
+            | "content-encoding"
+            | "access-control-allow-origin"
+    )
+}
+
+/// RFC 7541 HPACK encoder supporting both stateless mode (`HpackEncoder::new()`) and
+/// stateful per-connection dynamic-table compression (`HpackEncoder::new_stateful(max)`).
+#[derive(Debug, Clone)]
+pub struct HpackEncoder {
+    dynamic: Option<DynamicTable>,
+    max_allowed_table_size: usize,
+    pending_size_update: Option<usize>,
+}
+
+impl Default for HpackEncoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl HpackEncoder {
+    /// Creates a stateless HPACK encoder using static-table matches only.
     pub fn new() -> Self {
-        Self
+        Self {
+            dynamic: None,
+            max_allowed_table_size: 0,
+            pending_size_update: None,
+        }
+    }
+
+    /// Creates a stateful per-connection HPACK encoder with a bounded dynamic table.
+    pub fn new_stateful(max_table_size: usize) -> Self {
+        let clamped = max_table_size.min(MAX_HEADER_TABLE_SIZE);
+        Self {
+            dynamic: Some(DynamicTable::new(clamped)),
+            max_allowed_table_size: clamped,
+            pending_size_update: None,
+        }
+    }
+
+    /// Adjusts the encoder's dynamic table limit in response to peer `SETTINGS_HEADER_TABLE_SIZE`.
+    pub fn set_max_table_size(&mut self, peer_max: usize) {
+        let Some(ref mut dyn_tbl) = self.dynamic else {
+            return;
+        };
+        let target = peer_max.min(self.max_allowed_table_size);
+        let _ = dyn_tbl.update_max_size(target);
+        self.pending_size_update = Some(target);
     }
 
     /// Encodes a list of `(name, value)` header fields.
@@ -815,23 +879,39 @@ impl HpackEncoder {
     pub fn encode(&self, headers: &[(&str, &str)]) -> Vec<u8> {
         let mut out = Vec::with_capacity(headers.len() * 24);
         for &(raw_name, value) in headers {
-            self.encode_one(raw_name, value, &mut out);
+            self.encode_one_stateless(raw_name, value, &mut out);
         }
         out
     }
 
-    /// Encodes an HTTP/2 response header block starting with `:status`.
+    /// Encodes an HTTP/2 response header block starting with `:status` using static-table matches only.
+    #[allow(dead_code)]
     pub fn encode_response(&self, status: u16, headers: &[(String, String)]) -> Vec<u8> {
         let mut out = Vec::with_capacity(headers.len() * 24 + 8);
         let status_str = status.to_string();
-        self.encode_one(":status", &status_str, &mut out);
+        self.encode_one_stateless(":status", &status_str, &mut out);
         for (k, v) in headers {
-            self.encode_one(k, v, &mut out);
+            self.encode_one_stateless(k, v, &mut out);
         }
         out
     }
 
-    fn encode_one(&self, raw_name: &str, value: &str, out: &mut Vec<u8>) {
+    /// Encodes an HTTP/2 response header block starting with `:status`, indexing safe
+    /// repeated headers into this encoder's dynamic table when created via `new_stateful`.
+    pub fn encode_response_stateful(&mut self, status: u16, headers: &[(String, String)]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(headers.len() * 16 + 8);
+        if let Some(new_sz) = self.pending_size_update.take() {
+            encode_int(new_sz as u64, 5, 0x20, &mut out);
+        }
+        let status_str = status.to_string();
+        self.encode_one_stateful(":status", &status_str, &mut out);
+        for (k, v) in headers {
+            self.encode_one_stateful(k, v, &mut out);
+        }
+        out
+    }
+
+    fn encode_one_stateless(&self, raw_name: &str, value: &str, out: &mut Vec<u8>) {
         let lower_buf: String;
         let name = if raw_name.bytes().any(|b| b.is_ascii_uppercase()) {
             lower_buf = raw_name.to_ascii_lowercase();
@@ -854,12 +934,88 @@ impl HpackEncoder {
             }
         }
 
-        // Literal Header Field without Indexing (0x00, 4-bit prefix)
+        let never_index = matches!(name, "set-cookie" | "authorization" | "proxy-authorization");
+        let prefix_flag = if never_index { 0x10 } else { 0x00 };
         if let Some(idx) = name_match {
-            encode_int(idx as u64, 4, 0x00, out);
+            encode_int(idx as u64, 4, prefix_flag, out);
             encode_string(value, out);
         } else {
-            out.push(0x00);
+            out.push(prefix_flag);
+            encode_string(name, out);
+            encode_string(value, out);
+        }
+    }
+
+    fn encode_one_stateful(&mut self, raw_name: &str, value: &str, out: &mut Vec<u8>) {
+        if self.dynamic.is_none() {
+            self.encode_one_stateless(raw_name, value, out);
+            return;
+        }
+        let lower_buf: String;
+        let name = if raw_name.bytes().any(|b| b.is_ascii_uppercase()) {
+            lower_buf = raw_name.to_ascii_lowercase();
+            lower_buf.as_str()
+        } else {
+            raw_name
+        };
+
+        // 1. Static table exact/name match
+        let mut name_match: Option<usize> = None;
+        for (i, &(sn, sv)) in STATIC_TABLE.iter().enumerate() {
+            if sn == name {
+                if sv == value {
+                    encode_int((i + 1) as u64, 7, 0x80, out);
+                    return;
+                }
+                if name_match.is_none() {
+                    name_match = Some(i + 1);
+                }
+            }
+        }
+
+        // 2. Dynamic table exact/name match
+        let max_tbl_sz = if let Some(ref dyn_tbl) = self.dynamic {
+            for (i, (dn, dv)) in dyn_tbl.entries.iter().enumerate() {
+                if dn == name {
+                    let idx = STATIC_TABLE.len() + 1 + i;
+                    if dv == value {
+                        encode_int(idx as u64, 7, 0x80, out);
+                        return;
+                    }
+                    if name_match.is_none() {
+                        name_match = Some(idx);
+                    }
+                }
+            }
+            dyn_tbl.max_size
+        } else {
+            0
+        };
+
+        // 3. Incrementally index safe high-reuse response headers
+        if should_index_response_header(name, value, max_tbl_sz) {
+            if let Some(idx) = name_match {
+                encode_int(idx as u64, 6, 0x40, out);
+                encode_string(value, out);
+            } else {
+                out.push(0x40);
+                encode_string(name, out);
+                encode_string(value, out);
+            }
+            if let Some(ref mut dyn_tbl) = self.dynamic {
+                dyn_tbl.insert(name.to_string(), value.to_string());
+            }
+            return;
+        }
+
+        // 4. Sensitive or ephemeral headers: never index or without indexing
+        let never_index = matches!(name, "set-cookie" | "authorization" | "proxy-authorization");
+        let prefix_flag = if never_index { 0x10 } else { 0x00 };
+        if let Some(idx) = name_match {
+            encode_int(idx as u64, 4, prefix_flag, out);
+            encode_string(value, out);
+        } else {
+            out.push(prefix_flag);
             encode_string(name, out);
             encode_string(value, out);
         }
@@ -1058,5 +1214,41 @@ mod tests {
         assert_eq!(decoded[4], ("cache-control".to_string(), "public, max-age=3600".to_string()));
         // Stateless encoder never populates decoder's dynamic table
         assert_eq!(dec.dynamic_table().len(), 0);
+    }
+
+    #[test]
+    fn stateful_encoder_shrinks_repeated_security_headers_and_skips_cookies() {
+        let mut enc = HpackEncoder::new_stateful(4096);
+        let mut dec = HpackDecoder::new(4096);
+
+        let headers = vec![
+            ("Strict-Transport-Security".to_string(), "max-age=31536000; includeSubDomains; preload".to_string()),
+            ("Content-Security-Policy".to_string(), "default-src 'self' *.ramp.global; img-src data: https:;".to_string()),
+            ("Permissions-Policy".to_string(), "geolocation=(), microphone=(), camera=()".to_string()),
+            ("Set-Cookie".to_string(), "sid=super-secret-value-12345; HttpOnly; Secure".to_string()),
+            ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
+        ];
+
+        let b1 = enc.encode_response_stateful(200, &headers);
+        let d1 = dec.decode(&b1).unwrap();
+        assert_eq!(d1[0], (":status".to_string(), "200".to_string()));
+        assert!(d1.iter().any(|(k, v)| k == "set-cookie" && v.contains("super-secret")));
+        assert!(dec.dynamic_table().len() >= 3);
+
+        // Second identical response should be dramatically smaller via dynamic table indexing.
+        let b2 = enc.encode_response_stateful(200, &headers);
+        let d2 = dec.decode(&b2).unwrap();
+        assert_eq!(d1, d2);
+        assert!(
+            b2.len() + 60 < b1.len(),
+            "expected stateful HPACK block2 ({}) to be much smaller than block1 ({})",
+            b2.len(),
+            b1.len()
+        );
+        // Set-Cookie must NEVER enter the dynamic table.
+        for i in 0..dec.dynamic_table().len() {
+            let (name, _) = dec.dynamic_table().get(STATIC_TABLE.len() + 1 + i).unwrap();
+            assert_ne!(name, "set-cookie", "set-cookie must never be dynamically indexed");
+        }
     }
 }

@@ -27,8 +27,9 @@ use crate::coordinator::IngressCoordinator;
 use crate::hpack::{DEFAULT_HEADER_TABLE_SIZE, HpackDecoder, HpackEncoder};
 use crate::proxy::{
     ConnRead, ConnStream, ConnWrite, DEFAULT_MAX_BODY_BYTES, IncomingRequest, MAX_HEADER_BYTES,
-    PoolReturn, ProcessOutcome, ProxyConfig, ResponseBody, STREAM_BUF_SIZE, UPSTREAM_TIMEOUT,
-    process_request,
+    PoolReturn, ProcessOutcome, ProxyConfig, REQUEST_BODY_REPLAY_BUFFER_BYTES, ResponseBody,
+    STREAM_BUF_SIZE, UPSTREAM_TIMEOUT, acquire_upstream_for_streaming,
+    build_upstream_request_head, process_request, read_and_build_upstream_response,
 };
 
 /// RFC 9113 §3.4 client connection preface.
@@ -75,7 +76,8 @@ pub const ERR_COMPRESSION_ERROR: u32 = 0x9;
 /// Protocol defaults and server-advertised settings.
 pub const DEFAULT_INITIAL_WINDOW_SIZE: u32 = 65_535;
 pub const SERVER_MAX_CONCURRENT_STREAMS: usize = 128;
-pub const SERVER_INITIAL_WINDOW_SIZE: u32 = 262_144; // 256 KiB
+pub const SERVER_INITIAL_WINDOW_SIZE: u32 = 262_144; // 256 KiB per-stream window
+pub const SERVER_CONN_INITIAL_WINDOW_SIZE: u32 = 2 * 1024 * 1024; // 2 MiB connection window
 pub const SERVER_MAX_FRAME_SIZE: u32 = 16_384;
 const MAX_FRAME_SIZE_LIMIT: u32 = 16_777_215;
 const MAX_ALLOWED_WINDOW: i64 = 0x7fff_ffff;
@@ -671,8 +673,43 @@ fn filter_h2_response_headers(headers: Vec<(String, String)>) -> Vec<(String, St
     out
 }
 
-async fn send_frame(tx: &mpsc::Sender<H2Frame>, frame: H2Frame) -> bool {
-    tx.send(frame).await.is_ok()
+/// Messages sent to the single HTTP/2 writer task so HPACK dynamic table updates
+/// stay strictly ordered on the wire with zero mutex contention.
+enum OutboundH2 {
+    Frame(H2Frame),
+    ResponseHeaders {
+        stream_id: u32,
+        status: u16,
+        headers: Vec<(String, String)>,
+        end_stream: bool,
+    },
+    SetEncoderTableSize(usize),
+}
+
+enum H2BodyChunk {
+    Data(Vec<u8>),
+    End,
+}
+
+async fn send_frame(tx: &mpsc::Sender<OutboundH2>, frame: H2Frame) -> bool {
+    tx.send(OutboundH2::Frame(frame)).await.is_ok()
+}
+
+async fn send_response_headers(
+    tx: &mpsc::Sender<OutboundH2>,
+    stream_id: u32,
+    status: u16,
+    headers: Vec<(String, String)>,
+    end_stream: bool,
+) -> bool {
+    tx.send(OutboundH2::ResponseHeaders {
+        stream_id,
+        status,
+        headers,
+        end_stream,
+    })
+    .await
+    .is_ok()
 }
 
 async fn send_data_slice(
@@ -680,7 +717,7 @@ async fn send_data_slice(
     bytes: &[u8],
     final_end_stream: bool,
     flow: &FlowControl,
-    tx: &mpsc::Sender<H2Frame>,
+    tx: &mpsc::Sender<OutboundH2>,
 ) -> bool {
     if bytes.is_empty() {
         if final_end_stream {
@@ -708,16 +745,24 @@ async fn send_data_slice(
 
 async fn stream_file_to_h2(
     stream_id: u32,
-    mut file: File,
+    file: File,
     offset: u64,
     length: u64,
     flow: &FlowControl,
-    tx: &mpsc::Sender<H2Frame>,
+    tx: &mpsc::Sender<OutboundH2>,
 ) {
-    if file.seek(SeekFrom::Start(offset)).is_err() {
-        let _ = send_frame(tx, H2Frame::rst_stream(stream_id, ERR_INTERNAL_ERROR)).await;
-        return;
-    }
+    let mut file = match rt::spawn_blocking(move || {
+        let mut f = file;
+        f.seek(SeekFrom::Start(offset)).map(|_| f)
+    })
+    .await
+    {
+        Ok(Ok(f)) => f,
+        _ => {
+            let _ = send_frame(tx, H2Frame::rst_stream(stream_id, ERR_INTERNAL_ERROR)).await;
+            return;
+        }
+    };
 
     if length == 0 {
         let _ = send_frame(tx, H2Frame::data(stream_id, Vec::new(), true)).await;
@@ -735,7 +780,21 @@ async fn stream_file_to_h2(
         if buf.len() < budget {
             buf.resize(budget, 0);
         }
-        let n = match file.read(&mut buf[..budget]) {
+        let (f_back, b_back, res) = match rt::spawn_blocking(move || {
+            let r = file.read(&mut buf[..budget]);
+            (file, buf, r)
+        })
+        .await
+        {
+            Ok(tup) => tup,
+            Err(_) => {
+                let _ = send_frame(tx, H2Frame::rst_stream(stream_id, ERR_INTERNAL_ERROR)).await;
+                return;
+            }
+        };
+        file = f_back;
+        buf = b_back;
+        let n = match res {
             Ok(n) => n,
             Err(_) => {
                 let _ = send_frame(tx, H2Frame::rst_stream(stream_id, ERR_INTERNAL_ERROR)).await;
@@ -760,7 +819,7 @@ async fn stream_upstream_chunked_to_h2(
     initial: Vec<u8>,
     pool_return: Option<PoolReturn>,
     flow: &FlowControl,
-    tx: &mpsc::Sender<H2Frame>,
+    tx: &mpsc::Sender<OutboundH2>,
 ) {
     enum State {
         SizeLine,
@@ -861,6 +920,152 @@ async fn stream_upstream_chunked_to_h2(
     }
 }
 
+async fn send_h2_response_body(
+    stream_id: u32,
+    is_head: bool,
+    resp: crate::proxy::IngressResponse,
+    flow: &Arc<FlowControl>,
+    tx: &mpsc::Sender<OutboundH2>,
+) {
+    let no_body = is_head
+        || resp.status == 204
+        || resp.status == 304
+        || (100..200).contains(&resp.status)
+        || matches!(resp.body, ResponseBody::Empty);
+
+    let h2_headers = filter_h2_response_headers(resp.headers);
+    if !send_response_headers(tx, stream_id, resp.status, h2_headers, no_body).await {
+        return;
+    }
+    if no_body {
+        return;
+    }
+
+    match resp.body {
+        ResponseBody::Empty => {}
+        ResponseBody::Bytes(bytes) => {
+            let _ = send_data_slice(stream_id, &bytes, true, flow, tx).await;
+        }
+        ResponseBody::Cached(bytes) => {
+            let _ = send_data_slice(stream_id, &bytes, true, flow, tx).await;
+        }
+        ResponseBody::FileStream {
+            file,
+            offset,
+            length,
+        } => {
+            stream_file_to_h2(stream_id, file, offset, length, flow, tx).await;
+        }
+        ResponseBody::UpstreamFixed {
+            mut upstream,
+            leftover,
+            mut remaining,
+            pool_return,
+        } => {
+            let excess_leftover = leftover.len() as u64 > remaining;
+            if remaining == 0 {
+                if !excess_leftover
+                    && let Some(pr) = pool_return
+                {
+                    pr.release(upstream);
+                }
+                let _ = send_frame(tx, H2Frame::data(stream_id, Vec::new(), true)).await;
+                return;
+            }
+            if !leftover.is_empty() {
+                let take = (remaining as usize).min(leftover.len());
+                remaining -= take as u64;
+                let end = remaining == 0;
+                if end && !excess_leftover
+                    && let Some(pr) = pool_return
+                {
+                    pr.release(upstream);
+                    let _ = send_data_slice(stream_id, &leftover[..take], true, flow, tx).await;
+                    return;
+                }
+                if !send_data_slice(stream_id, &leftover[..take], end, flow, tx).await {
+                    return;
+                }
+            }
+            let mut buf = vec![0u8; STREAM_BUF_SIZE];
+            while remaining > 0 {
+                if flow.is_cancelled_or_closed(stream_id) {
+                    return;
+                }
+                let to_read = (remaining as usize).min(buf.len());
+                match rt::timeout(UPSTREAM_TIMEOUT, upstream.read(&mut buf[..to_read])).await {
+                    Ok(Ok(0)) => {
+                        let _ = send_frame(tx, H2Frame::data(stream_id, Vec::new(), true)).await;
+                        return;
+                    }
+                    Ok(Ok(n)) => {
+                        remaining -= n as u64;
+                        let end = remaining == 0;
+                        if end && !excess_leftover
+                            && let Some(pr) = pool_return
+                        {
+                            pr.release(upstream);
+                            let _ = send_data_slice(stream_id, &buf[..n], true, flow, tx).await;
+                            return;
+                        }
+                        if !send_data_slice(stream_id, &buf[..n], end, flow, tx).await {
+                            return;
+                        }
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        let _ =
+                            send_frame(tx, H2Frame::rst_stream(stream_id, ERR_INTERNAL_ERROR))
+                                .await;
+                        return;
+                    }
+                }
+            }
+        }
+        ResponseBody::UpstreamChunked {
+            upstream,
+            leftover,
+            pool_return,
+        } => {
+            stream_upstream_chunked_to_h2(stream_id, upstream, leftover, pool_return, flow, tx)
+                .await;
+        }
+        ResponseBody::UpstreamCloseDelimited {
+            mut upstream,
+            leftover,
+        } => {
+            if !leftover.is_empty()
+                && !send_data_slice(stream_id, &leftover, false, flow, tx).await
+            {
+                return;
+            }
+            let mut buf = vec![0u8; STREAM_BUF_SIZE];
+            loop {
+                if flow.is_cancelled_or_closed(stream_id) {
+                    return;
+                }
+                match rt::timeout(UPSTREAM_TIMEOUT, upstream.read(&mut buf)).await {
+                    Ok(Ok(0)) => {
+                        let _ = send_frame(tx, H2Frame::data(stream_id, Vec::new(), true)).await;
+                        return;
+                    }
+                    Ok(Ok(n)) => {
+                        if !send_data_slice(stream_id, &buf[..n], false, flow, tx).await {
+                            return;
+                        }
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        let _ =
+                            send_frame(tx, H2Frame::rst_stream(stream_id, ERR_INTERNAL_ERROR))
+                                .await;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_stream_request(
     stream_id: u32,
     req: IncomingRequest,
@@ -870,7 +1075,7 @@ async fn run_stream_request(
     challenge_store: Http01ChallengeStore,
     proxy_cfg: ProxyConfig,
     flow: Arc<FlowControl>,
-    tx: mpsc::Sender<H2Frame>,
+    tx: mpsc::Sender<OutboundH2>,
     _guard: ActiveStreamGuard,
 ) {
     if flow.is_cancelled_or_closed(stream_id) {
@@ -898,150 +1103,162 @@ async fn run_stream_request(
     let resp = match outcome {
         ProcessOutcome::Response(r) => r,
         ProcessOutcome::WebSocketUpgrade { .. } => {
-            let enc = HpackEncoder::new();
-            let block = enc.encode_response(501, &[]);
-            let _ = send_frame(&tx, H2Frame::headers(stream_id, block, true)).await;
+            let _ = send_response_headers(&tx, stream_id, 501, Vec::new(), true).await;
             return;
         }
     };
 
-    let no_body = is_head
-        || resp.status == 204
-        || resp.status == 304
-        || (100..200).contains(&resp.status)
-        || matches!(resp.body, ResponseBody::Empty);
+    send_h2_response_body(stream_id, is_head, resp, &flow, &tx).await;
+}
 
-    let h2_headers = filter_h2_response_headers(resp.headers);
-    let enc = HpackEncoder::new();
-    let header_block = enc.encode_response(resp.status, &h2_headers);
-    if !send_frame(&tx, H2Frame::headers(stream_id, header_block, no_body)).await {
+/// Streams a large HTTP/2 upload (>256 KiB) directly to the upstream while withholding
+/// per-stream `WINDOW_UPDATE` frames until a service is up and actively draining chunks.
+#[allow(clippy::too_many_arguments)]
+async fn run_streaming_h2_request(
+    stream_id: u32,
+    req: IncomingRequest,
+    declared_cl: Option<usize>,
+    initial_body: Vec<u8>,
+    mut body_rx: mpsc::Receiver<H2BodyChunk>,
+    peer_ip: String,
+    is_https: bool,
+    coordinator: Arc<IngressCoordinator>,
+    proxy_cfg: ProxyConfig,
+    flow: Arc<FlowControl>,
+    tx: mpsc::Sender<OutboundH2>,
+    _guard: ActiveStreamGuard,
+) {
+    let is_head = req.method.eq_ignore_ascii_case("HEAD");
+    let cancel_check = || flow.is_cancelled_or_closed(stream_id);
+
+    // Hold BEFORE consuming body chunks or sending stream WINDOW_UPDATE!
+    let mut acq = match acquire_upstream_for_streaming(
+        &req.method,
+        &req.target,
+        &req.host,
+        &req.headers,
+        declared_cl,
+        &peer_ip,
+        is_https,
+        &coordinator,
+        &proxy_cfg,
+        Some(&cancel_check),
+    )
+    .await
+    {
+        Ok(a) => a,
+        Err(err_resp) => {
+            if !flow.is_cancelled_or_closed(stream_id) {
+                send_h2_response_body(stream_id, is_head, err_resp, &flow, &tx).await;
+            }
+            return;
+        }
+    };
+
+    let use_chunked = declared_cl.is_none();
+    let up_head = build_upstream_request_head(
+        &req.method,
+        &req.target,
+        &req.host,
+        &req.headers,
+        &peer_ip,
+        is_https,
+        &acq,
+        use_chunked,
+        declared_cl,
+    );
+    if rt::timeout(UPSTREAM_TIMEOUT, acq.upstream.write_all(&up_head))
+        .await
+        .is_err_and(|_| true)
+    {
+        let _ = send_response_headers(&tx, stream_id, 502, Vec::new(), true).await;
         return;
     }
-    if no_body {
-        return;
+
+    let max_bytes = acq.max_body_bytes.unwrap_or(DEFAULT_MAX_BODY_BYTES);
+    let mut sent_total: usize = 0;
+
+    async fn write_chunk(up: &mut ConnStream, chunk: &[u8], chunked: bool) -> Result<(), ()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        if chunked {
+            let hdr = format!("{:x}\r\n", chunk.len());
+            rt::timeout(UPSTREAM_TIMEOUT, up.write_all(hdr.as_bytes()))
+                .await
+                .map_err(|_| ())?
+                .map_err(|_| ())?;
+            rt::timeout(UPSTREAM_TIMEOUT, up.write_all(chunk))
+                .await
+                .map_err(|_| ())?
+                .map_err(|_| ())?;
+            rt::timeout(UPSTREAM_TIMEOUT, up.write_all(b"\r\n"))
+                .await
+                .map_err(|_| ())?
+                .map_err(|_| ())
+        } else {
+            rt::timeout(UPSTREAM_TIMEOUT, up.write_all(chunk))
+                .await
+                .map_err(|_| ())?
+                .map_err(|_| ())
+        }
     }
 
-    match resp.body {
-        ResponseBody::Empty => {}
-        ResponseBody::Bytes(bytes) => {
-            let _ = send_data_slice(stream_id, &bytes, true, &flow, &tx).await;
+    if !initial_body.is_empty() {
+        sent_total = sent_total.saturating_add(initial_body.len());
+        if sent_total > max_bytes {
+            let _ = send_response_headers(&tx, stream_id, 413, Vec::new(), true).await;
+            return;
         }
-        ResponseBody::Cached(bytes) => {
-            let _ = send_data_slice(stream_id, &bytes, true, &flow, &tx).await;
+        if write_chunk(&mut acq.upstream, &initial_body, use_chunked)
+            .await
+            .is_err()
+        {
+            let _ = send_response_headers(&tx, stream_id, 502, Vec::new(), true).await;
+            return;
         }
-        ResponseBody::FileStream {
-            file,
-            offset,
-            length,
-        } => {
-            stream_file_to_h2(stream_id, file, offset, length, &flow, &tx).await;
+        // Release the HTTP/2 stream + connection receive window for the drained initial buffer.
+        let _ = send_frame(&tx, H2Frame::window_update(stream_id, initial_body.len() as u32)).await;
+        let _ = send_frame(&tx, H2Frame::window_update(0, initial_body.len() as u32)).await;
+    }
+
+    while let Some(item) = body_rx.recv().await {
+        if flow.is_cancelled_or_closed(stream_id) {
+            return;
         }
-        ResponseBody::UpstreamFixed {
-            mut upstream,
-            leftover,
-            mut remaining,
-            pool_return,
-        } => {
-            let excess_leftover = leftover.len() as u64 > remaining;
-            if remaining == 0 {
-                if !excess_leftover
-                    && let Some(pr) = pool_return
+        match item {
+            H2BodyChunk::Data(chunk) => {
+                sent_total = sent_total.saturating_add(chunk.len());
+                if sent_total > max_bytes {
+                    let _ = send_response_headers(&tx, stream_id, 413, Vec::new(), true).await;
+                    let _ = send_frame(&tx, H2Frame::rst_stream(stream_id, ERR_CANCEL)).await;
+                    return;
+                }
+                if write_chunk(&mut acq.upstream, &chunk, use_chunked)
+                    .await
+                    .is_err()
                 {
-                    pr.release(upstream);
-                }
-                let _ = send_frame(&tx, H2Frame::data(stream_id, Vec::new(), true)).await;
-                return;
-            }
-            if !leftover.is_empty() {
-                let take = (remaining as usize).min(leftover.len());
-                remaining -= take as u64;
-                let end = remaining == 0;
-                if end && !excess_leftover
-                    && let Some(pr) = pool_return
-                {
-                    pr.release(upstream);
-                    let _ = send_data_slice(stream_id, &leftover[..take], true, &flow, &tx).await;
+                    let _ = send_response_headers(&tx, stream_id, 502, Vec::new(), true).await;
                     return;
                 }
-                if !send_data_slice(stream_id, &leftover[..take], end, &flow, &tx).await {
-                    return;
+                let len_u32 = chunk.len() as u32;
+                if len_u32 > 0 {
+                    let _ = send_frame(&tx, H2Frame::window_update(stream_id, len_u32)).await;
+                    let _ = send_frame(&tx, H2Frame::window_update(0, len_u32)).await;
                 }
             }
-            let mut buf = vec![0u8; STREAM_BUF_SIZE];
-            while remaining > 0 {
-                if flow.is_cancelled_or_closed(stream_id) {
-                    return;
-                }
-                let to_read = (remaining as usize).min(buf.len());
-                match rt::timeout(UPSTREAM_TIMEOUT, upstream.read(&mut buf[..to_read])).await {
-                    Ok(Ok(0)) => {
-                        let _ = send_frame(&tx, H2Frame::data(stream_id, Vec::new(), true)).await;
-                        return;
-                    }
-                    Ok(Ok(n)) => {
-                        remaining -= n as u64;
-                        let end = remaining == 0;
-                        if end && !excess_leftover
-                            && let Some(pr) = pool_return
-                        {
-                            pr.release(upstream);
-                            let _ = send_data_slice(stream_id, &buf[..n], true, &flow, &tx).await;
-                            return;
-                        }
-                        if !send_data_slice(stream_id, &buf[..n], end, &flow, &tx).await {
-                            return;
-                        }
-                    }
-                    Ok(Err(_)) | Err(_) => {
-                        let _ =
-                            send_frame(&tx, H2Frame::rst_stream(stream_id, ERR_INTERNAL_ERROR))
-                                .await;
-                        return;
-                    }
-                }
-            }
+            H2BodyChunk::End => break,
         }
-        ResponseBody::UpstreamChunked {
-            upstream,
-            leftover,
-            pool_return,
-        } => {
-            stream_upstream_chunked_to_h2(stream_id, upstream, leftover, pool_return, &flow, &tx)
-                .await;
-        }
-        ResponseBody::UpstreamCloseDelimited {
-            mut upstream,
-            leftover,
-        } => {
-            if !leftover.is_empty()
-                && !send_data_slice(stream_id, &leftover, false, &flow, &tx).await
-            {
-                return;
-            }
-            let mut buf = vec![0u8; STREAM_BUF_SIZE];
-            loop {
-                if flow.is_cancelled_or_closed(stream_id) {
-                    return;
-                }
-                match rt::timeout(UPSTREAM_TIMEOUT, upstream.read(&mut buf)).await {
-                    Ok(Ok(0)) => {
-                        let _ = send_frame(&tx, H2Frame::data(stream_id, Vec::new(), true)).await;
-                        return;
-                    }
-                    Ok(Ok(n)) => {
-                        if !send_data_slice(stream_id, &buf[..n], false, &flow, &tx).await {
-                            return;
-                        }
-                    }
-                    Ok(Err(_)) | Err(_) => {
-                        let _ =
-                            send_frame(&tx, H2Frame::rst_stream(stream_id, ERR_INTERNAL_ERROR))
-                                .await;
-                        return;
-                    }
-                }
-            }
-        }
+    }
+
+    if use_chunked {
+        let _ = rt::timeout(UPSTREAM_TIMEOUT, acq.upstream.write_all(b"0\r\n\r\n")).await;
+    }
+    let _ = acq.upstream.flush().await;
+
+    let resp = read_and_build_upstream_response(&req.method, &req.headers, acq, &coordinator).await;
+    if !flow.is_cancelled_or_closed(stream_id) {
+        send_h2_response_body(stream_id, is_head, resp, &flow, &tx).await;
     }
 }
 
@@ -1052,18 +1269,34 @@ struct PendingStream {
 
 async fn writer_loop(
     mut writer: ConnWrite,
-    mut rx: mpsc::Receiver<H2Frame>,
+    mut rx: mpsc::Receiver<OutboundH2>,
     flow: Arc<FlowControl>,
 ) {
+    let mut hpack_enc = HpackEncoder::new_stateful(DEFAULT_HEADER_TABLE_SIZE);
     let mut batch = Vec::with_capacity(WRITE_BATCH_TARGET);
-    while let Some(frame) = rx.recv().await {
+    let encode_msg = |msg: OutboundH2, enc: &mut HpackEncoder, out: &mut Vec<u8>| match msg {
+        OutboundH2::Frame(frame) => frame.encode_into(out),
+        OutboundH2::ResponseHeaders {
+            stream_id,
+            status,
+            headers,
+            end_stream,
+        } => {
+            let block = enc.encode_response_stateful(status, &headers);
+            H2Frame::headers(stream_id, block, end_stream).encode_into(out);
+        }
+        OutboundH2::SetEncoderTableSize(sz) => {
+            enc.set_max_table_size(sz);
+        }
+    };
+    while let Some(msg) = rx.recv().await {
         batch.clear();
-        frame.encode_into(&mut batch);
+        encode_msg(msg, &mut hpack_enc, &mut batch);
         while batch.len() < WRITE_BATCH_TARGET {
             let Some(next) = rx.try_recv() else {
                 break;
             };
-            next.encode_into(&mut batch);
+            encode_msg(next, &mut hpack_enc, &mut batch);
         }
         if writer.write_all(&batch).await.is_err() || writer.flush().await.is_err() {
             flow.mark_closed();
@@ -1096,10 +1329,11 @@ pub async fn handle_h2_connection(
     }
 
     let flow = Arc::new(FlowControl::new());
-    let (tx, rx) = mpsc::channel::<H2Frame>(OUTBOUND_QUEUE_CAPACITY);
+    let (tx, rx) = mpsc::channel::<OutboundH2>(OUTBOUND_QUEUE_CAPACITY);
     let writer_task = rt::spawn(writer_loop(writer, rx, Arc::clone(&flow)));
 
-    // 2. Advertise server SETTINGS immediately and expand connection receive window to 256 KiB.
+    // 2. Advertise server SETTINGS immediately and expand connection receive window to 2 MiB
+    //    so a paused large upload stream (256 KiB per-stream window) never starves sibling GETs.
     let server_settings = H2Frame::settings(&[
         (SETTINGS_HEADER_TABLE_SIZE, DEFAULT_HEADER_TABLE_SIZE as u32),
         (SETTINGS_MAX_CONCURRENT_STREAMS, SERVER_MAX_CONCURRENT_STREAMS as u32),
@@ -1112,7 +1346,8 @@ pub async fn handle_h2_connection(
         let _ = rt::timeout(Duration::from_secs(2), writer_task).await;
         return;
     }
-    let initial_conn_inc = SERVER_INITIAL_WINDOW_SIZE.saturating_sub(DEFAULT_INITIAL_WINDOW_SIZE);
+    let initial_conn_inc =
+        SERVER_CONN_INITIAL_WINDOW_SIZE.saturating_sub(DEFAULT_INITIAL_WINDOW_SIZE);
     if initial_conn_inc > 0
         && !send_frame(&tx, H2Frame::window_update(0, initial_conn_inc)).await
     {
@@ -1124,6 +1359,7 @@ pub async fn handle_h2_connection(
 
     let mut decoder = HpackDecoder::new(DEFAULT_HEADER_TABLE_SIZE);
     let mut open_streams: HashMap<u32, PendingStream> = HashMap::new();
+    let mut streaming_streams: HashMap<u32, mpsc::Sender<H2BodyChunk>> = HashMap::new();
     let mut expecting_continuation: Option<(u32, bool, Vec<u8>)> = None;
     let mut last_stream_id: u32 = 0;
     let mut goaway_err: Option<u32> = None;
@@ -1235,7 +1471,7 @@ pub async fn handle_h2_connection(
                     let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
                     match id {
                         SETTINGS_HEADER_TABLE_SIZE => {
-                            // Peer instructs our encoder table size (our encoder is stateless).
+                            let _ = tx.send(OutboundH2::SetEncoderTableSize(val as usize)).await;
                         }
                         SETTINGS_ENABLE_PUSH => {
                             if val > 1 {
@@ -1328,6 +1564,7 @@ pub async fn handle_h2_connection(
                     break;
                 }
                 open_streams.remove(&frame.stream_id);
+                streaming_streams.remove(&frame.stream_id);
                 flow.cancel_stream(frame.stream_id);
             }
 
@@ -1426,12 +1663,26 @@ pub async fn handle_h2_connection(
                 let data_len = data.len();
                 let end_stream = (frame.flags & FLAG_END_STREAM) != 0;
 
-                if data_len > 0 {
-                    let _ = send_frame(&tx, H2Frame::window_update(0, data_len as u32)).await;
+                if let Some(body_tx) = streaming_streams.get(&sid).cloned() {
+                    if data_len > 0 && body_tx.try_send(H2BodyChunk::Data(data.to_vec())).is_err() {
+                        streaming_streams.remove(&sid);
+                        flow.cancel_stream(sid);
+                        let _ = send_frame(&tx, H2Frame::rst_stream(sid, ERR_FLOW_CONTROL_ERROR)).await;
+                        continue;
+                    }
+                    if end_stream {
+                        let _ = body_tx.try_send(H2BodyChunk::End);
+                        streaming_streams.remove(&sid);
+                    }
+                    // Intentionally do NOT send stream or conn WINDOW_UPDATE here:
+                    // `run_streaming_h2_request` issues them ONLY after upstream accepts each chunk!
+                    continue;
                 }
 
                 let Some(entry) = open_streams.get_mut(&sid) else {
-                    // Stream may have been cancelled/closed already.
+                    if data_len > 0 {
+                        let _ = send_frame(&tx, H2Frame::window_update(0, data_len as u32)).await;
+                    }
                     let _ = send_frame(&tx, H2Frame::rst_stream(sid, ERR_STREAM_CLOSED)).await;
                     continue;
                 };
@@ -1439,8 +1690,53 @@ pub async fn handle_h2_connection(
                 if entry.req.body.len().saturating_add(data_len) > DEFAULT_MAX_BODY_BYTES {
                     open_streams.remove(&sid);
                     flow.cancel_stream(sid);
+                    if data_len > 0 {
+                        let _ = send_frame(&tx, H2Frame::window_update(0, data_len as u32)).await;
+                    }
                     let _ = send_frame(&tx, H2Frame::rst_stream(sid, ERR_CANCEL)).await;
                     continue;
+                }
+
+                let declared_cl = entry
+                    .req
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, v)| v.trim().parse::<usize>().ok());
+                let exceeds_replay_cap = !end_stream
+                    && (entry.req.body.len().saturating_add(data_len) > REQUEST_BODY_REPLAY_BUFFER_BYTES
+                        || declared_cl.is_some_and(|cl| cl > REQUEST_BODY_REPLAY_BUFFER_BYTES));
+
+                if exceeds_replay_cap {
+                    let mut pending = open_streams.remove(&sid).unwrap();
+                    pending.req.body.extend_from_slice(data);
+                    let initial_body = std::mem::take(&mut pending.req.body);
+                    let (body_tx, body_rx) = mpsc::channel::<H2BodyChunk>(32);
+                    streaming_streams.insert(sid, body_tx);
+                    let coord_c = Arc::clone(&coordinator);
+                    let pcfg_c = clone_proxy_cfg(&proxy_cfg);
+                    let flow_c = Arc::clone(&flow);
+                    let tx_c = tx.clone();
+                    let peer_c = peer_ip.clone();
+                    rt::spawn(run_streaming_h2_request(
+                        sid,
+                        pending.req,
+                        declared_cl,
+                        initial_body,
+                        body_rx,
+                        peer_c,
+                        is_https,
+                        coord_c,
+                        pcfg_c,
+                        flow_c,
+                        tx_c,
+                        pending.guard,
+                    ));
+                    continue;
+                }
+
+                if data_len > 0 {
+                    let _ = send_frame(&tx, H2Frame::window_update(0, data_len as u32)).await;
                 }
                 entry.req.body.extend_from_slice(data);
 
@@ -1470,13 +1766,14 @@ pub async fn handle_h2_connection(
     }
 
     if let Some(code) = goaway_err {
-        let _ = tx.try_send(H2Frame::goaway(last_stream_id, code));
+        let _ = tx.try_send(OutboundH2::Frame(H2Frame::goaway(last_stream_id, code)));
         flow.mark_closed();
     } else if !draining_sent_goaway {
-        let _ = tx.try_send(H2Frame::goaway(last_stream_id, ERR_NO_ERROR));
+        let _ = tx.try_send(OutboundH2::Frame(H2Frame::goaway(last_stream_id, ERR_NO_ERROR)));
     }
 
     open_streams.clear();
+    streaming_streams.clear();
     drop(tx);
     // Give writer time to flush GOAWAY, in-flight responses, and TLS close_notify.
     if rt::timeout(Duration::from_secs(5), writer_task).await.is_err() {
@@ -1498,7 +1795,7 @@ async fn dispatch_headers_block(
     decoder: &mut HpackDecoder,
     open_streams: &mut HashMap<u32, PendingStream>,
     flow: &Arc<FlowControl>,
-    tx: &mpsc::Sender<H2Frame>,
+    tx: &mpsc::Sender<OutboundH2>,
     peer_ip: &str,
     is_https: bool,
     coordinator: &Arc<IngressCoordinator>,
@@ -1552,7 +1849,7 @@ fn spawn_stream_task(
     challenge_store: Http01ChallengeStore,
     proxy_cfg: ProxyConfig,
     flow: Arc<FlowControl>,
-    tx: mpsc::Sender<H2Frame>,
+    tx: mpsc::Sender<OutboundH2>,
     guard: ActiveStreamGuard,
 ) {
     rt::spawn(run_stream_request(

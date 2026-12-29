@@ -2,14 +2,18 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Instant, UNIX_EPOCH};
 
 use aether_common::system::ingress::IngressSecurityHeaders;
 use webergency_stack_core::codec::compress::brotli::brotli_compress;
 use webergency_stack_core::codec::compress::deflate::gzip_compress;
 use webergency_stack_core::codec::compress::zstd::zstd_compress;
+use webergency_stack_core::rt;
 
-use crate::cache::{HotFileCache, HotFileCacheKey, HotFileEntry};
+use crate::cache::{CachedStaticPath, HotFileCache, HotFileCacheKey, HotFileEntry};
+
+/// Dynamic compression payloads at or above this size are offloaded to `spawn_blocking`.
+pub const COMPRESS_OFFLOAD_THRESHOLD: usize = 16 * 1024;
 
 /// Chunk size used when streaming static files directly from disk (64 KiB).
 pub const STATIC_STREAM_CHUNK_SIZE: usize = 64 * 1024;
@@ -679,26 +683,84 @@ pub fn serve_static_request_with_cache(
         None => return StaticResponse::empty_status(400, "Bad Request"),
     };
 
-    let Ok(canonical_root) = fs::canonicalize(static_root) else {
-        return StaticResponse::empty_status(404, "Not Found");
-    };
+    let active_cache = hot_cache.filter(|c| c.is_enabled());
+    let cached_path = hot_cache.and_then(|c| c.get_cached_path(static_root, path_only, opts.spa));
 
-    let mut used_spa_fallback = false;
-    let mut resolved = resolve_safe_static_path(&canonical_root, path_only);
-    if resolved.is_none() && opts.spa {
-        let index = canonical_root.join("index.html");
-        if let Ok(canonical_index) = fs::canonicalize(&index)
-            && canonical_index.starts_with(&canonical_root)
-            && canonical_index.is_file()
-        {
-            resolved = Some(canonical_index);
-            used_spa_fallback = true;
-        }
-    }
-
-    let Some(base_file_path) = resolved else {
-        return StaticResponse::empty_status(404, "Not Found");
-    };
+    let (canonical_root, base_file_path, used_spa_fallback, sidecar_entries, base_meta) =
+        if let Some(cp) = cached_path {
+            let Some(bf) = cp.base_file else {
+                return StaticResponse::empty_status(404, "Not Found");
+            };
+            (cp.canonical_root, bf, cp.is_spa_fallback, cp.sidecars, cp.base_meta)
+        } else {
+            let Ok(canon_root) = fs::canonicalize(static_root) else {
+                return StaticResponse::empty_status(404, "Not Found");
+            };
+            let mut spa_fb = false;
+            let mut resolved = resolve_safe_static_path(&canon_root, path_only);
+            if resolved.is_none() && opts.spa {
+                let index = canon_root.join("index.html");
+                if let Ok(canonical_index) = fs::canonicalize(&index)
+                    && canonical_index.starts_with(&canon_root)
+                    && canonical_index.is_file()
+                {
+                    resolved = Some(canonical_index);
+                    spa_fb = true;
+                }
+            }
+            let Some(bf) = resolved else {
+                if let Some(c) = hot_cache {
+                    c.put_cached_path(
+                        static_root,
+                        path_only,
+                        opts.spa,
+                        CachedStaticPath {
+                            canonical_root: canon_root,
+                            base_file: None,
+                            is_spa_fallback: false,
+                            sidecars: [None, None, None],
+                            base_meta: None,
+                            cached_at: Instant::now(),
+                        },
+                    );
+                }
+                return StaticResponse::empty_status(404, "Not Found");
+            };
+            let base_ext = bf
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let already_comp = matches!(base_ext.as_str(), "gz" | "br" | "zst");
+            let mut sc_arr: [Option<(PathBuf, u64, u64)>; 3] = [None, None, None];
+            if !already_comp {
+                for (i, cand) in SIDECAR_ORDER.iter().enumerate() {
+                    if let Some(sc_path) = safe_sidecar_path(&canon_root, &bf, cand.file_ext)
+                        && let Some((sc_len, sc_mtime)) = metadata_len_mtime(&sc_path)
+                    {
+                        sc_arr[i] = Some((sc_path, sc_len, sc_mtime));
+                    }
+                }
+            }
+            let b_meta = metadata_len_mtime(&bf);
+            if let Some(c) = hot_cache {
+                c.put_cached_path(
+                    static_root,
+                    path_only,
+                    opts.spa,
+                    CachedStaticPath {
+                        canonical_root: canon_root.clone(),
+                        base_file: Some(bf.clone()),
+                        is_spa_fallback: spa_fb,
+                        sidecars: sc_arr.clone(),
+                        base_meta: b_meta,
+                        cached_at: Instant::now(),
+                    },
+                );
+            }
+            (canon_root, bf, spa_fb, sc_arr, b_meta)
+        };
+    let _ = &canonical_root;
 
     let mime = mime_type_for_path(&base_file_path);
     let is_html = used_spa_fallback || mime.starts_with("text/html");
@@ -714,26 +776,32 @@ pub fn serve_static_request_with_cache(
     let accept_enc_opt = header_value(headers, "Accept-Encoding");
     let accept_enc = accept_enc_opt.unwrap_or("");
     let mut any_sidecar_exists = false;
-    let mut chosen_sidecar: Option<(PathBuf, &'static str, &'static str, f32)> = None;
+    let mut chosen_sidecar: Option<(PathBuf, u64, u64, &'static str, &'static str, f32)> = None;
     if !already_compressed {
-        for cand in SIDECAR_ORDER {
-            if let Some(sc_path) = safe_sidecar_path(&canonical_root, &base_file_path, cand.file_ext)
-            {
+        for (i, cand) in SIDECAR_ORDER.iter().enumerate() {
+            if let Some((ref sc_path, sc_len, sc_mtime)) = sidecar_entries[i] {
                 any_sidecar_exists = true;
                 if !has_range {
                     let q = accept_encoding_quality(accept_enc, cand.encoding);
                     if q > 0.0
                         && chosen_sidecar
                             .as_ref()
-                            .is_none_or(|(_, _, _, best_q)| q > *best_q)
+                            .is_none_or(|(_, _, _, _, _, best_q)| q > *best_q)
                     {
-                        chosen_sidecar = Some((sc_path, cand.encoding, cand.etag_suffix, q));
+                        chosen_sidecar = Some((
+                            sc_path.clone(),
+                            sc_len,
+                            sc_mtime,
+                            cand.encoding,
+                            cand.etag_suffix,
+                            q,
+                        ));
                     }
                 }
             }
         }
     }
-    let chosen_sidecar = chosen_sidecar.map(|(p, e, s, _)| (p, e, s));
+    let chosen_sidecar = chosen_sidecar.map(|(p, l, m, e, s, _)| (p, l, m, e, s));
 
     let sec = &opts.security;
     let cache_control: Option<String> = if is_html {
@@ -748,13 +816,9 @@ pub fn serve_static_request_with_cache(
 
     let compressible_mime = is_compressible_mime(mime);
     let emit_vary_raw = any_sidecar_exists || compressible_mime;
-    let active_cache = hot_cache.filter(|c| c.is_enabled());
 
     // Priority 2 candidate metadata (pre-compressed sidecar, non-Range only).
-    if let Some((sc_path, enc, suf)) = chosen_sidecar {
-        let Some((sc_len, sc_mtime)) = metadata_len_mtime(&sc_path) else {
-            return StaticResponse::empty_status(404, "Not Found");
-        };
+    if let Some((sc_path, sc_len, sc_mtime, enc, suf)) = chosen_sidecar {
         let sc_key = HotFileCacheKey::new(sc_path.clone(), enc);
         // Priority 1: HotFileCache lookup for the selected sidecar.
         if let Some(cache) = active_cache
@@ -817,8 +881,8 @@ pub fn serve_static_request_with_cache(
         };
     }
 
-    // Read base file metadata once for dynamic compression and raw serving.
-    let Some((total_len, mtime_secs)) = metadata_len_mtime(&base_file_path) else {
+    // Reuse cached base file metadata (zero syscalls on cache hit).
+    let Some((total_len, mtime_secs)) = base_meta else {
         return StaticResponse::empty_status(404, "Not Found");
     };
 
@@ -1022,6 +1086,104 @@ pub fn serve_static_request_with_cache(
         headers: base_headers,
         body,
     }
+}
+
+/// Async wrapper around [`serve_static_request_with_cache`] that offloads filesystem
+/// resolution, reads, and dynamic compression onto the blocking pool so async workers
+/// never stall on cold static hits or large Brotli/gzip compression.
+pub async fn serve_static_request_with_cache_async(
+    static_root: PathBuf,
+    req_path: String,
+    method: String,
+    headers: Vec<(String, String)>,
+    opts: StaticServeOptions,
+    hot_cache: Option<Arc<HotFileCache>>,
+) -> StaticResponse {
+    // Fast RAM-only path: if path cache + HotFileCache both hit, avoid spawn_blocking completely.
+    let path_only = req_path.split('?').next().unwrap_or(&req_path);
+    let has_range = header_value(&headers, "Range").is_some();
+    if !has_range
+        && (method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD"))
+        && let Some(ref cache) = hot_cache
+        && cache.is_enabled()
+        && let Some(cp) = cache.get_cached_path(&static_root, path_only, opts.spa)
+        && let Some(ref bf) = cp.base_file
+        && let Ok(decoded_path) = percent_decode_path(path_only).ok_or(())
+        && !decoded_path.split('/').any(|seg| seg == "..")
+    {
+        let is_head = method.eq_ignore_ascii_case("HEAD");
+        let mime = mime_type_for_path(bf);
+        let is_html = cp.is_spa_fallback || mime.starts_with("text/html");
+        let sec = &opts.security;
+        let cache_control: Option<String> = if is_html {
+            sec.cache_control_html.clone()
+        } else if opts.immutable || is_hashed_immutable_asset(&decoded_path, bf) {
+            sec.cache_control_immutable.clone()
+        } else if let Some(age) = opts.max_age_secs {
+            Some(format!("public, max-age={}", age))
+        } else {
+            sec.cache_control_default.clone()
+        };
+        let accept_enc_opt = header_value(&headers, "Accept-Encoding");
+        let accept_enc = accept_enc_opt.unwrap_or("");
+        let base_ext = bf
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let already_comp = matches!(base_ext.as_str(), "gz" | "br" | "zst");
+        if !already_comp {
+            let mut best_sc: Option<(&PathBuf, u64, u64, &'static str, f32)> = None;
+            for (i, cand) in SIDECAR_ORDER.iter().enumerate() {
+                if let Some((ref sc_p, sc_l, sc_m)) = cp.sidecars[i] {
+                    let q = accept_encoding_quality(accept_enc, cand.encoding);
+                    if q > 0.0 && best_sc.is_none_or(|(_, _, _, _, bq)| q > bq) {
+                        best_sc = Some((sc_p, sc_l, sc_m, cand.encoding, q));
+                    }
+                }
+            }
+            if let Some((sc_p, sc_l, sc_m, enc, _)) = best_sc {
+                let sc_key = HotFileCacheKey::new(sc_p.clone(), enc);
+                if let Some(entry) = cache.record_hit_and_get(&sc_key, sc_m, sc_l) {
+                    return build_cached_response(&headers, is_head, entry, &cache_control);
+                }
+            } else if let Some((total_len, mtime_secs)) = cp.base_meta {
+                if sec.compression_enabled
+                    && total_len >= sec.compression_min_bytes as u64
+                    && total_len <= sec.compression_max_bytes as u64
+                    && is_compressible_mime(mime)
+                    && let Some(dyn_enc) = negotiate_dynamic_encoding(accept_enc_opt)
+                {
+                    let dyn_key = HotFileCacheKey::new(bf.clone(), dyn_enc);
+                    if let Some(entry) = cache.record_hit_and_get(&dyn_key, mtime_secs, total_len) {
+                        return build_cached_response(&headers, is_head, entry, &cache_control);
+                    }
+                }
+                let raw_key = HotFileCacheKey::new(bf.clone(), "");
+                if let Some(entry) = cache.record_hit_and_get(&raw_key, mtime_secs, total_len) {
+                    return build_cached_response(&headers, is_head, entry, &cache_control);
+                }
+            }
+        } else if let Some((total_len, mtime_secs)) = cp.base_meta {
+            let raw_key = HotFileCacheKey::new(bf.clone(), "");
+            if let Some(entry) = cache.record_hit_and_get(&raw_key, mtime_secs, total_len) {
+                return build_cached_response(&headers, is_head, entry, &cache_control);
+            }
+        }
+    }
+
+    rt::spawn_blocking(move || {
+        serve_static_request_with_cache(
+            &static_root,
+            &req_path,
+            &method,
+            &headers,
+            &opts,
+            hot_cache.as_deref(),
+        )
+    })
+    .await
+    .unwrap_or_else(|_| StaticResponse::empty_status(500, "Internal Server Error"))
 }
 
 /// Streams a [`StaticBody::FileStream`] synchronously into `cb` in 64 KiB chunks.

@@ -3,7 +3,7 @@ use crate::system::config::get_instances_path;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 use webergency_stack_core::codec::{ConfigValue, FromJson, ToJson};
 
@@ -310,7 +310,7 @@ impl FromJson for InstanceEntry {
 
 type RegistryCacheEntry = (
     Option<SystemTime>,
-    std::collections::HashMap<String, InstanceEntry>,
+    Arc<std::collections::HashMap<String, InstanceEntry>>,
 );
 
 // In-process cache storing (disk mtime, cached registry)
@@ -409,7 +409,9 @@ pub fn save_instance_registry_to_path(
     true
 }
 
-pub fn load_instance_registry() -> std::collections::HashMap<String, InstanceEntry> {
+/// Loads the instance registry as a shared `Arc` map, reusing the cached snapshot
+/// without deep-cloning when `instances.json`'s modification time is unchanged.
+pub fn load_instance_registry_arc() -> Arc<std::collections::HashMap<String, InstanceEntry>> {
     let registry_path = get_registry_file_path();
     let current_mtime = fs::metadata(&registry_path)
         .ok()
@@ -420,12 +422,16 @@ pub fn load_instance_registry() -> std::collections::HashMap<String, InstanceEnt
         && cached_mtime.is_some()
         && cached_mtime == current_mtime
     {
-        return cached_data.clone();
+        return Arc::clone(cached_data);
     }
 
-    let registry = load_instance_registry_from_path(&registry_path);
-    *cache = Some((current_mtime, registry.clone()));
+    let registry = Arc::new(load_instance_registry_from_path(&registry_path));
+    *cache = Some((current_mtime, Arc::clone(&registry)));
     registry
+}
+
+pub fn load_instance_registry() -> std::collections::HashMap<String, InstanceEntry> {
+    (*load_instance_registry_arc()).clone()
 }
 
 pub fn save_instance_registry(reg: &std::collections::HashMap<String, InstanceEntry>) -> bool {
@@ -436,7 +442,7 @@ pub fn save_instance_registry(reg: &std::collections::HashMap<String, InstanceEn
             .ok()
             .and_then(|m| m.modified().ok());
         let mut cache = REGISTRY_CACHE.lock().unwrap_or_else(|p| p.into_inner());
-        *cache = Some((new_mtime, reg.clone()));
+        *cache = Some((new_mtime, Arc::new(reg.clone())));
     }
     saved
 }

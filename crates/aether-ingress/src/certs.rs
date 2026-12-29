@@ -323,92 +323,6 @@ impl CertStoreState {
         Ok(pair)
     }
 
-    fn mint_self_ca_locked(&mut self, domain: &str) -> Result<ResolvedServerCert, String> {
-        let normalized = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-        let key_name = if normalized.is_empty() {
-            "localhost".to_string()
-        } else {
-            normalized
-        };
-
-        let now = now_unix_secs();
-        let (cert_path, key_path) = self.self_ca_leaf_paths(&key_name);
-
-        // Reuse cached leaf on disk if still valid with > 1 day remaining.
-        if cert_path.exists()
-            && key_path.exists()
-            && let (Ok(cert_pem), Ok(key_pem)) =
-                (fs::read_to_string(&cert_path), fs::read_to_string(&key_path))
-            && let (Ok(chain), Ok(id_key)) =
-                (parse_cert_chain_pem(&cert_pem), parse_private_key_pem(&key_pem))
-            && let Ok(parsed) = X509Certificate::from_der(&chain[0])
-            && parsed.not_after > now.saturating_add(SECS_PER_DAY)
-        {
-            let arc_key = Arc::new(id_key);
-            let entry = LoadedCertEntry {
-                domain: key_name.clone(),
-                mode: "self_ca".to_string(),
-                chain_der: chain.clone(),
-                key: Arc::clone(&arc_key),
-                not_after_unix: parsed.not_after,
-                issuer: extract_issuer_cn(&parsed),
-                path: Some(cert_path.display().to_string()),
-                cert_path: Some(cert_path),
-                key_path: Some(key_path),
-                cert_mtime: None,
-                key_mtime: None,
-            };
-            self.entries.insert(key_name, entry);
-            return Ok((chain, arc_key));
-        }
-
-        let (ca_der, ca_kp) = self.ensure_ca_locked()?;
-        let ca_cn = if self.own_ca_common_name.trim().is_empty() {
-            "Aether Internal Root CA".to_string()
-        } else {
-            self.own_ca_common_name.trim().to_string()
-        };
-
-        let leaf_kp = P256Keypair::generate()
-            .map_err(|e| format!("Failed generating leaf P-256 keypair: {}", e))?;
-        let (leaf_der, leaf_pem) =
-            generate_ca_signed_p256_cert(&key_name, &[&key_name], false, &ca_cn, &leaf_kp, &ca_kp);
-
-        let (_, ca_pem) = {
-            let ca_pem_disk = fs::read_to_string(self.ca_paths().0).unwrap_or_default();
-            ((), ca_pem_disk)
-        };
-        let fullchain_pem = if ca_pem.is_empty() {
-            leaf_pem
-        } else {
-            format!("{}{}", leaf_pem, ca_pem)
-        };
-        let leaf_key_pem = p256_keypair_to_pkcs8_pem(&leaf_kp);
-
-        write_atomic_with_mode(&cert_path, fullchain_pem.as_bytes(), 0o644)?;
-        write_atomic_with_mode(&key_path, leaf_key_pem.as_bytes(), 0o600)?;
-
-        let parsed = X509Certificate::from_der(&leaf_der)
-            .map_err(|e| format!("Generated leaf cert failed X.509 validation: {}", e))?;
-        let chain = vec![leaf_der, ca_der];
-        let arc_key = Arc::new(TlsIdentityKey::from(leaf_kp));
-        let entry = LoadedCertEntry {
-            domain: key_name.clone(),
-            mode: "self_ca".to_string(),
-            chain_der: chain.clone(),
-            key: Arc::clone(&arc_key),
-            not_after_unix: parsed.not_after,
-            issuer: extract_issuer_cn(&parsed),
-            path: Some(cert_path.display().to_string()),
-            cert_path: Some(cert_path),
-            key_path: Some(key_path),
-            cert_mtime: None,
-            key_mtime: None,
-        };
-        self.entries.insert(key_name, entry);
-        Ok((chain, arc_key))
-    }
-
     fn find_matching_entry(&self, server_name: Option<&str>) -> Option<ResolvedServerCert> {
         let host = server_name
             .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
@@ -441,6 +355,7 @@ impl CertStoreState {
 /// Thread-safe, hot-swappable SNI certificate resolver supporting ACME, custom PEMs, and own Root CA.
 pub struct IngressCertResolver {
     inner: RwLock<CertStoreState>,
+    allow_mint_fn: RwLock<Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>>,
 }
 
 impl IngressCertResolver {
@@ -454,6 +369,7 @@ impl IngressCertResolver {
                 entries: HashMap::new(),
                 custom_configs: config.custom_certs.clone(),
             }),
+            allow_mint_fn: RwLock::new(None),
         };
 
         let _ = resolver.load_stored_acme_certs();
@@ -464,6 +380,20 @@ impl IngressCertResolver {
             let _ = resolver.ensure_ca();
         }
         Ok(resolver)
+    }
+
+    /// Configures a predicate restricting on-demand Self-CA leaf certificate minting
+    /// to known configured hosts (preventing random-SNI DoS keygen/disk exhaustion).
+    pub fn set_allow_mint_predicate(&self, pred: Arc<dyn Fn(&str) -> bool + Send + Sync>) {
+        *self.allow_mint_fn.write().unwrap_or_else(|p| p.into_inner()) = Some(pred);
+    }
+
+    fn is_mint_allowed(&self, host: &str) -> bool {
+        let guard = self.allow_mint_fn.read().unwrap_or_else(|p| p.into_inner());
+        match guard.as_ref() {
+            Some(pred) => pred(host),
+            None => true,
+        }
     }
 
     pub fn cert_mode(&self) -> IngressCertMode {
@@ -480,11 +410,113 @@ impl IngressCertResolver {
             .ensure_ca_locked()
     }
 
+    /// Returns a cached Self-CA leaf cert or mints one **without** holding the `RwLock`
+    /// write lock during P-256 key generation, X.509 signing, or `fsync`.
     pub fn mint_self_ca_cert(&self, domain: &str) -> Result<ResolvedServerCert, String> {
-        self.inner
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .mint_self_ca_locked(domain)
+        let normalized = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        let key_name = if normalized.is_empty() {
+            "localhost".to_string()
+        } else {
+            normalized
+        };
+
+        // 1. Fast-path read lock check against in-memory cache.
+        {
+            let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = guard.entries.get(&key_name) {
+                return Ok((entry.chain_der.clone(), Arc::clone(&entry.key)));
+            }
+        }
+
+        // 2. Snapshot CA identity & paths under a brief lock (only writes on first-ever CA init).
+        let (ca_der, ca_kp, ca_cn, ca_cert_path, cert_path, key_path) = {
+            let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = guard.entries.get(&key_name) {
+                return Ok((entry.chain_der.clone(), Arc::clone(&entry.key)));
+            }
+            let (ca_der, ca_kp) = guard.ensure_ca_locked()?;
+            let ca_cn = if guard.own_ca_common_name.trim().is_empty() {
+                "Aether Internal Root CA".to_string()
+            } else {
+                guard.own_ca_common_name.trim().to_string()
+            };
+            let (ca_cert_path, _) = guard.ca_paths();
+            let (cert_path, key_path) = guard.self_ca_leaf_paths(&key_name);
+            (ca_der, ca_kp, ca_cn, ca_cert_path, cert_path, key_path)
+        };
+
+        // 3. Lock-free disk cache check OR keygen + X.509 sign + atomic fsync.
+        let now = now_unix_secs();
+        let entry = if cert_path.exists()
+            && key_path.exists()
+            && let (Ok(cert_pem), Ok(key_pem)) =
+                (fs::read_to_string(&cert_path), fs::read_to_string(&key_path))
+            && let (Ok(chain), Ok(id_key)) =
+                (parse_cert_chain_pem(&cert_pem), parse_private_key_pem(&key_pem))
+            && let Ok(parsed) = X509Certificate::from_der(&chain[0])
+            && parsed.not_after > now.saturating_add(SECS_PER_DAY)
+        {
+            let arc_key = Arc::new(id_key);
+            LoadedCertEntry {
+                domain: key_name.clone(),
+                mode: "self_ca".to_string(),
+                chain_der: chain,
+                key: arc_key,
+                not_after_unix: parsed.not_after,
+                issuer: extract_issuer_cn(&parsed),
+                path: Some(cert_path.display().to_string()),
+                cert_path: Some(cert_path),
+                key_path: Some(key_path),
+                cert_mtime: None,
+                key_mtime: None,
+            }
+        } else {
+            let leaf_kp = P256Keypair::generate()
+                .map_err(|e| format!("Failed generating leaf P-256 keypair: {}", e))?;
+            let (leaf_der, leaf_pem) = generate_ca_signed_p256_cert(
+                &key_name,
+                &[&key_name],
+                false,
+                &ca_cn,
+                &leaf_kp,
+                &ca_kp,
+            );
+            let ca_pem_disk = fs::read_to_string(&ca_cert_path).unwrap_or_default();
+            let fullchain_pem = if ca_pem_disk.is_empty() {
+                leaf_pem
+            } else {
+                format!("{}{}", leaf_pem, ca_pem_disk)
+            };
+            let leaf_key_pem = p256_keypair_to_pkcs8_pem(&leaf_kp);
+
+            write_atomic_with_mode(&cert_path, fullchain_pem.as_bytes(), 0o644)?;
+            write_atomic_with_mode(&key_path, leaf_key_pem.as_bytes(), 0o600)?;
+
+            let parsed = X509Certificate::from_der(&leaf_der)
+                .map_err(|e| format!("Generated leaf cert failed X.509 validation: {}", e))?;
+            LoadedCertEntry {
+                domain: key_name.clone(),
+                mode: "self_ca".to_string(),
+                chain_der: vec![leaf_der, ca_der],
+                key: Arc::new(TlsIdentityKey::from(leaf_kp)),
+                not_after_unix: parsed.not_after,
+                issuer: extract_issuer_cn(&parsed),
+                path: Some(cert_path.display().to_string()),
+                cert_path: Some(cert_path),
+                key_path: Some(key_path),
+                cert_mtime: None,
+                key_mtime: None,
+            }
+        };
+
+        // 4. Brief write lock to publish (returning existing entry if another thread won the race).
+        let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = guard.entries.get(&key_name) {
+            return Ok((existing.chain_der.clone(), Arc::clone(&existing.key)));
+        }
+        let resolved = (entry.chain_der.clone(), Arc::clone(&entry.key));
+        guard.entries.insert(key_name, entry);
+        Ok(resolved)
     }
 
     /// Loads custom PEM certificate/key pairs configured in `IngressConfig::custom_certs`.
@@ -797,23 +829,26 @@ impl ServerCertResolver for IngressCertResolver {
             return Some(found);
         }
 
-        // On-demand leaf cert minting via own Root CA for SelfCa or Auto fallback.
+        // On-demand leaf cert minting via own Root CA for SelfCa or Auto fallback,
+        // restricted to configured hosts when an allow_mint predicate is installed.
         if matches!(mode, IngressCertMode::SelfCa | IngressCertMode::Auto) {
             let target = server_name
                 .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "localhost".to_string());
-            if let Ok(minted) = self.mint_self_ca_cert(&target) {
+            if self.is_mint_allowed(&target)
+                && let Ok(minted) = self.mint_self_ca_cert(&target)
+            {
                 return Some(minted);
             }
         }
 
-        // Fallback: return first loaded certificate if any exist.
+        // Fallback: prefer cached "localhost" cert, otherwise first loaded certificate if any exist.
         let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
         guard
             .entries
-            .values()
-            .next()
+            .get("localhost")
+            .or_else(|| guard.entries.values().next())
             .map(|e| (e.chain_der.clone(), Arc::clone(&e.key)))
     }
 }
@@ -931,6 +966,37 @@ mod tests {
         assert_eq!(exact_sum.mode, "custom");
         assert!(exact_sum.days_remaining > 365);
         assert_eq!(exact_sum.issuer.as_deref(), Some("exact.example.com"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn allow_mint_predicate_blocks_random_sni_minting() {
+        let dir = std::env::temp_dir().join(format!(
+            "aether-ingress-sni-dos-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = IngressConfig::default();
+        cfg.cert_mode = IngressCertMode::SelfCa;
+        cfg.cert_storage_dir = dir.to_string_lossy().into_owned();
+        let resolver = IngressCertResolver::new(&cfg).unwrap();
+        let _ = resolver.mint_self_ca_cert("localhost").unwrap();
+        resolver.set_allow_mint_predicate(Arc::new(|h: &str| h == "localhost" || h == "allowed.test"));
+
+        // Unknown random SNI must NOT mint a cert on disk; falls back to localhost cert.
+        let (fallback_chain, _) = resolver.resolve(Some("random-scanner-xyz.evil")).unwrap();
+        let parsed = X509Certificate::from_der(&fallback_chain[0]).unwrap();
+        assert_eq!(parsed.common_name.as_deref(), Some("localhost"));
+        assert!(!dir.join("self_ca").join("random-scanner-xyz.evil").exists());
+
+        // Allowed host DOES mint and persist its cert.
+        let (ok_chain, _) = resolver.resolve(Some("allowed.test")).unwrap();
+        let ok_parsed = X509Certificate::from_der(&ok_chain[0]).unwrap();
+        assert_eq!(ok_parsed.common_name.as_deref(), Some("allowed.test"));
+        assert!(dir.join("self_ca").join("allowed.test").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

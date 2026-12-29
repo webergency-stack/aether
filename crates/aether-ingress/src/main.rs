@@ -277,7 +277,25 @@ fn main() {
 
     install_signal_handlers();
 
-    if let Err(e) = rt::block_on(run_server(args.config_path, cfg, initial_table)) {
+    let _ = webergency_stack_core::sys::raise_fd_limit(65_536);
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4);
+    let runtime = match rt::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(32)
+        .enable_all()
+        .thread_name("ingress-worker")
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("[aether-ingress] failed creating runtime: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    if let Err(e) = runtime.block_on(run_server(args.config_path, cfg, initial_table)) {
         eprintln!("[aether-ingress] fatal error: {}", e);
         std::process::exit(1);
     }
@@ -292,6 +310,13 @@ async fn run_server(
     let challenge_store = new_challenge_store();
     let hot_cache = Arc::new(HotFileCache::from_security(&initial_cfg.ingress.security));
     let coordinator = Arc::new(IngressCoordinator::new(initial_table, Arc::clone(&hot_cache)));
+    // Prevent random-SNI DoS keygen/disk exhaustion by minting Self-CA certs only for configured hosts.
+    {
+        let coord_for_cert = Arc::clone(&coordinator);
+        resolver.set_allow_mint_predicate(Arc::new(move |host: &str| {
+            host == "localhost" || coord_for_cert.routes_snapshot().match_route(host).is_some()
+        }));
+    }
     let live_cfg = Arc::new(RwLock::new(initial_cfg.clone()));
 
     let http_bind = initial_cfg.ingress.http_bind.clone();
@@ -372,6 +397,7 @@ async fn run_server(
                 coord_state.replace_routes_quiet(new_table);
                 0
             };
+            hot_cache_state.clear_path_cache();
             let reloaded_custom = resolver_state.reload_custom_certs_if_changed();
             if reloaded_custom > 0 {
                 eprintln!(
@@ -541,6 +567,7 @@ async fn run_server(
             while !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
                 match rt::timeout(Duration::from_millis(250), http_listener.accept()).await {
                     Ok(Ok((sock, peer))) => {
+                        let _ = sock.set_nodelay(true);
                         let coord = Arc::clone(&coord_state);
                         let chall = Arc::clone(&chall_state);
                         let pcfg = {
@@ -578,6 +605,7 @@ async fn run_server(
     while !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
         match rt::timeout(Duration::from_millis(250), https_listener.accept()).await {
             Ok(Ok((sock, peer))) => {
+                let _ = sock.set_nodelay(true);
                 let coord = Arc::clone(&coordinator);
                 let acceptor = Arc::clone(&tls_acceptor.read().unwrap_or_else(|p| p.into_inner()));
                 let chall = Arc::clone(&challenge_store);
@@ -587,17 +615,20 @@ async fn run_server(
                 };
                 rt::spawn(async move {
                     let _conn_guard = coord.track_connection();
-                    let sni = peek_client_hello_sni(&sock, Duration::from_secs(3)).await;
-                    if let Some(ref host) = sni
-                        && let Some(target) = coord.routes_snapshot().tls_passthrough_target(host)
-                    {
-                        if let Err(e) = relay_tcp_bidirectional(sock, &target).await {
-                            eprintln!(
-                                "[aether-ingress] L4 passthrough error for '{}' -> '{}': {}",
-                                host, target, e
-                            );
+                    let routes_snap = coord.routes_snapshot();
+                    if routes_snap.has_tls_passthrough() {
+                        let sni = peek_client_hello_sni(&sock, Duration::from_secs(3)).await;
+                        if let Some(ref host) = sni
+                            && let Some(target) = routes_snap.tls_passthrough_target(host)
+                        {
+                            if let Err(e) = relay_tcp_bidirectional(sock, &target).await {
+                                eprintln!(
+                                    "[aether-ingress] L4 passthrough error for '{}' -> '{}': {}",
+                                    host, target, e
+                                );
+                            }
+                            return;
                         }
-                        return;
                     }
 
                     match acceptor.accept(sock).await {

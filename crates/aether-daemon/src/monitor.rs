@@ -532,23 +532,43 @@ pub fn start_kmsg_egress_listener(
 
         let _ = file.seek(SeekFrom::End(0));
 
+        let mut egress_handles: HashMap<String, (std::fs::File, std::time::Instant)> = HashMap::new();
         let _ = poll_nonblocking_lines(&mut file, &cancel_token, 200, true, |line| {
             if let Some(ev) = system::parse_kernel_egress_log(line) {
                 if system::validate_safe_identifier(&ev.instance_id).is_err() {
                     return;
                 }
-                let inst_egress_log = instances_path.join(&ev.instance_id).join("egress.log");
                 let ts =
                     webergency_stack_core::rt::time::UtcDateTime::now().format("%Y-%m-%d %H:%M:%S");
                 let entry_line = ev.to_egress_log_line(&ts);
 
-                if let Ok(mut out_f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .append(true)
-                    .open(&inst_egress_log)
+                let needs_open = match egress_handles.get(&ev.instance_id) {
+                    Some((_, opened_at)) => opened_at.elapsed() >= Duration::from_secs(5),
+                    None => true,
+                };
+                if needs_open {
+                    if egress_handles.len() >= 64 && !egress_handles.contains_key(&ev.instance_id) {
+                        egress_handles.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(5));
+                        if egress_handles.len() >= 64 {
+                            egress_handles.clear();
+                        }
+                    }
+                    let inst_egress_log = instances_path.join(&ev.instance_id).join("egress.log");
+                    if let Ok(out_f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .append(true)
+                        .open(&inst_egress_log)
+                    {
+                        egress_handles.insert(ev.instance_id.clone(), (out_f, std::time::Instant::now()));
+                    } else {
+                        egress_handles.remove(&ev.instance_id);
+                    }
+                }
+                if let Some((out_f, _)) = egress_handles.get_mut(&ev.instance_id)
+                    && writeln!(out_f, "{}", entry_line).is_err()
                 {
-                    let _ = writeln!(out_f, "{}", entry_line);
+                    egress_handles.remove(&ev.instance_id);
                 }
             }
         });
@@ -563,6 +583,175 @@ pub fn start_kmsg_egress_listener(
     spawn(async {})
 }
 
+/// Dedicated background task running instance HTTP health checks concurrently
+/// so slow or hanging replicas never stall the 1s monitor/metrics/SSE loop.
+fn spawn_health_check_loop(
+    state_clone: Arc<RwLock<DaemonState>>,
+    cancel_token: CancellationToken,
+) -> JoinHandle<()> {
+    spawn(async move {
+        let sem = Arc::new(webergency_stack_core::rt::sync::Semaphore::new(16));
+        while !cancel_token.is_cancelled() {
+            let mut slept = 0u64;
+            while slept < 3000 && !cancel_token.is_cancelled() {
+                sleep(Duration::from_millis(200)).await;
+                slept += 200;
+            }
+            if cancel_token.is_cancelled() {
+                break;
+            }
+
+            let reg = system::load_instance_registry_arc();
+            let mut probe_tasks = Vec::new();
+            for (inst_id, entry) in reg.iter() {
+                if entry.enabled
+                    && entry.events.started.is_some()
+                    && entry.events.stopped.is_none()
+                    && let Some(ref sb) = entry.sandbox
+                    && let Some(ref hc) = sb.health_check
+                {
+                    let base_port = hc
+                        .port
+                        .or_else(|| sb.ports.keys().next().and_then(|k| k.parse::<u16>().ok()))
+                        .unwrap_or(80);
+                    let timeout = std::cmp::max(hc.timeout_seconds, 1) as u64;
+                    let expected_status = hc.expected_status;
+                    let (_, container_ip) = system::get_sandbox_ips(sb.id);
+
+                    let replica_targets: Vec<(usize, String)> = if let Some(ref rep) = sb.replicas {
+                        let count = std::cmp::max(rep.count, 1) as usize;
+                        let step = rep.port_step;
+                        if count > 1 && rep.mode == "pod" {
+                            (0..count)
+                                .map(|idx| {
+                                    let s_id = sb
+                                        .replica_sandboxes
+                                        .as_ref()
+                                        .and_then(|sbxs| sbxs.get(idx).copied())
+                                        .unwrap_or(sb.id + idx as u32);
+                                    let (_, pod_ip) = system::get_sandbox_ips(s_id);
+                                    let port = base_port + (idx as u16 * step);
+                                    (idx, format!("http://{}:{}{}", pod_ip, port, hc.path))
+                                })
+                                .collect()
+                        } else if count > 1 && rep.mode == "process" {
+                            (0..count)
+                                .map(|idx| {
+                                    let port = base_port + (idx as u16 * step);
+                                    (idx, format!("http://{}:{}{}", container_ip, port, hc.path))
+                                })
+                                .collect()
+                        } else {
+                            vec![(0, format!("http://{}:{}{}", container_ip, base_port, hc.path))]
+                        }
+                    } else {
+                        vec![(0, format!("http://{}:{}{}", container_ip, base_port, hc.path))]
+                    };
+
+                    let inst_id_owned = inst_id.clone();
+                    let mut rep_handles = Vec::with_capacity(replica_targets.len());
+                    for (idx, url) in replica_targets {
+                        let sem_c = Arc::clone(&sem);
+                        rep_handles.push(spawn(async move {
+                            let _permit = sem_c.acquire().await;
+                            let res = spawn_blocking(move || {
+                                let probe_client = webergency_stack_core::net::http::HttpClient::new()
+                                    .timeout(Duration::from_secs(timeout));
+                                let status =
+                                    probe_client.get(&url).map(|res| res.status()).unwrap_or(0);
+                                (idx, status == expected_status)
+                            })
+                            .await
+                            .unwrap_or((idx, false));
+                            res
+                        }));
+                    }
+                    probe_tasks.push((inst_id_owned, rep_handles));
+                }
+            }
+            drop(reg);
+
+            let mut probe_updates: Vec<(String, Vec<(usize, bool)>)> =
+                Vec::with_capacity(probe_tasks.len());
+            for (inst_id, handles) in probe_tasks {
+                let mut results = Vec::with_capacity(handles.len());
+                for h in handles {
+                    if let Ok(pair) = h.await {
+                        results.push(pair);
+                    }
+                }
+                probe_updates.push((inst_id, results));
+            }
+
+            let mut ingress_sync_ids: Vec<String> = Vec::new();
+            let mut health_events: Vec<DaemonEvent> = Vec::new();
+            if !probe_updates.is_empty() {
+                let reg_lock = read_state(&state_clone).registry_lock.clone();
+                let _g = reg_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut fresh_reg = system::load_instance_registry();
+                let mut reg_changed = false;
+
+                for (inst_id, probe_results) in probe_updates {
+                    let Some(entry) = fresh_reg.get_mut(&inst_id) else {
+                        continue;
+                    };
+                    let total_reps = probe_results.len();
+                    let healthy_reps = probe_results.iter().filter(|(_, ok)| *ok).count();
+
+                    let mut rep_map = entry.replica_health.clone().unwrap_or_default();
+                    let mut rep_health_changed = false;
+                    for (idx, ok) in &probe_results {
+                        let status_str = if *ok { "HEALTHY" } else { "UNHEALTHY" };
+                        let old = rep_map.insert(idx.to_string(), status_str.to_string());
+                        if old.as_deref() != Some(status_str) {
+                            rep_health_changed = true;
+                        }
+                    }
+                    entry.replica_health = Some(rep_map);
+
+                    let new_status = if total_reps == 0 {
+                        "UNHEALTHY".to_string()
+                    } else if healthy_reps == total_reps {
+                        "HEALTHY".to_string()
+                    } else if healthy_reps > 0 {
+                        format!("DEGRADED ({}/{})", healthy_reps, total_reps)
+                    } else {
+                        "UNHEALTHY".to_string()
+                    };
+
+                    if entry.health_status.as_deref() != Some(&new_status) || rep_health_changed {
+                        if entry.health_status.as_deref() != Some(&new_status) {
+                            entry.health_status = Some(new_status.clone());
+                            health_events.push(DaemonEvent::InstanceHealthChanged {
+                                id: inst_id.clone(),
+                                health_status: new_status,
+                                message: None,
+                            });
+                        }
+                        if rep_health_changed {
+                            ingress_sync_ids.push(inst_id);
+                        }
+                        reg_changed = true;
+                    }
+                }
+
+                if reg_changed {
+                    system::save_instance_registry(&fresh_reg);
+                }
+            }
+            for ev in health_events {
+                broadcast_event(&state_clone, ev);
+            }
+            for inst_id in ingress_sync_ids {
+                let _ = spawn_blocking(move || {
+                    system::sync_ingress_upstream_health(&inst_id);
+                })
+                .await;
+            }
+        }
+    })
+}
+
 pub fn start_background_monitor(
     state_clone: Arc<RwLock<DaemonState>>,
     hostname_for_loop: String,
@@ -572,6 +761,7 @@ pub fn start_background_monitor(
     has_docker: bool,
     cancel_token: CancellationToken,
 ) -> JoinHandle<()> {
+    let _health_handle = spawn_health_check_loop(state_clone.clone(), cancel_token.clone());
     spawn(async move {
         let mut sys = System::new();
         let mut iter_count: u32 = 0;
@@ -741,13 +931,22 @@ pub fn start_background_monitor(
             let mut all_instance_conns = HashMap::new();
             if conn_tick >= 3 {
                 conn_tick = 0;
+                let mut conn_handles = Vec::new();
                 for instance in &instances {
                     if let Some(instance_pid) = instance.pid
                         && instance.status == "RUNNING"
                     {
-                        let current_conns =
-                            system::get_pod_connections(instance_pid, &last_processes).await;
-                        all_instance_conns.insert(instance.id.clone(), current_conns);
+                        let inst_id = instance.id.clone();
+                        let procs_arc = Arc::clone(&last_processes);
+                        conn_handles.push(spawn(async move {
+                            let conns = system::get_pod_connections(instance_pid, &procs_arc).await;
+                            (inst_id, conns)
+                        }));
+                    }
+                }
+                for h in conn_handles {
+                    if let Ok((inst_id, current_conns)) = h.await {
+                        all_instance_conns.insert(inst_id, current_conns);
                     }
                 }
             }
@@ -765,10 +964,7 @@ pub fn start_background_monitor(
             if restart_tick >= 3 {
                 restart_tick = 0;
                 let reg_lock = read_state(&state_clone).registry_lock.clone();
-                let reg = {
-                    let _g = reg_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    system::load_instance_registry()
-                };
+                let reg = system::load_instance_registry_arc();
                 let mut cleared_failures: Vec<String> = Vec::new();
                 let mut crash_loop_ids: Vec<String> = Vec::new();
                 let mut exit_diags: Vec<(String, i32, String)> = Vec::new();
@@ -960,158 +1156,10 @@ pub fn start_background_monitor(
                 }
             }
 
-            // 2. Health Check Engine (every 3 seconds)
+            // 2. Expired/idle ephemeral agentic task reaping (health probes run in dedicated concurrent task)
             health_check_tick += 1;
             if health_check_tick >= 3 {
                 health_check_tick = 0;
-                let reg_lock = read_state(&state_clone).registry_lock.clone();
-                let reg = {
-                    let _g = reg_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    system::load_instance_registry()
-                };
-                let mut probe_updates: Vec<(String, Vec<(usize, bool)>)> = Vec::new();
-
-                for (inst_id, entry) in reg.iter() {
-                    if entry.enabled
-                        && entry.events.started.is_some()
-                        && entry.events.stopped.is_none()
-                        && let Some(ref sb) = entry.sandbox
-                        && let Some(ref hc) = sb.health_check
-                    {
-                        let base_port = hc
-                            .port
-                            .or_else(|| sb.ports.keys().next().and_then(|k| k.parse::<u16>().ok()))
-                            .unwrap_or(80);
-                        let timeout = std::cmp::max(hc.timeout_seconds, 1) as u64;
-                        let expected_status = hc.expected_status;
-                        let (_, container_ip) = system::get_sandbox_ips(sb.id);
-
-                        let replica_targets: Vec<(usize, String)> = if let Some(ref rep) =
-                            sb.replicas
-                        {
-                            let count = std::cmp::max(rep.count, 1) as usize;
-                            let step = rep.port_step;
-                            if count > 1 && rep.mode == "pod" {
-                                (0..count)
-                                    .map(|idx| {
-                                        let s_id = sb
-                                            .replica_sandboxes
-                                            .as_ref()
-                                            .and_then(|sbxs| sbxs.get(idx).copied())
-                                            .unwrap_or(sb.id + idx as u32);
-                                        let (_, pod_ip) = system::get_sandbox_ips(s_id);
-                                        let port = base_port + (idx as u16 * step);
-                                        (idx, format!("http://{}:{}{}", pod_ip, port, hc.path))
-                                    })
-                                    .collect()
-                            } else if count > 1 && rep.mode == "process" {
-                                (0..count)
-                                    .map(|idx| {
-                                        let port = base_port + (idx as u16 * step);
-                                        (
-                                            idx,
-                                            format!("http://{}:{}{}", container_ip, port, hc.path),
-                                        )
-                                    })
-                                    .collect()
-                            } else {
-                                vec![(
-                                    0,
-                                    format!("http://{}:{}{}", container_ip, base_port, hc.path),
-                                )]
-                            }
-                        } else {
-                            vec![(
-                                0,
-                                format!("http://{}:{}{}", container_ip, base_port, hc.path),
-                            )]
-                        };
-
-                        let probe_results: Vec<(usize, bool)> = spawn_blocking(move || {
-                            let probe_client = webergency_stack_core::net::http::HttpClient::new()
-                                .timeout(Duration::from_secs(timeout));
-                            replica_targets
-                                .into_iter()
-                                .map(|(idx, url)| {
-                                    let status =
-                                        probe_client.get(&url).map(|res| res.status()).unwrap_or(0);
-                                    (idx, status == expected_status)
-                                })
-                                .collect()
-                        })
-                        .await
-                        .unwrap_or_default();
-
-                        probe_updates.push((inst_id.clone(), probe_results));
-                    }
-                }
-
-                let mut ingress_sync_ids: Vec<String> = Vec::new();
-                let mut health_events: Vec<DaemonEvent> = Vec::new();
-                if !probe_updates.is_empty() {
-                    let _g = reg_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut fresh_reg = system::load_instance_registry();
-                    let mut reg_changed = false;
-
-                    for (inst_id, probe_results) in probe_updates {
-                        let Some(entry) = fresh_reg.get_mut(&inst_id) else {
-                            continue;
-                        };
-                        let total_reps = probe_results.len();
-                        let healthy_reps = probe_results.iter().filter(|(_, ok)| *ok).count();
-
-                        let mut rep_map = entry.replica_health.clone().unwrap_or_default();
-                        let mut rep_health_changed = false;
-                        for (idx, ok) in &probe_results {
-                            let status_str = if *ok { "HEALTHY" } else { "UNHEALTHY" };
-                            let old = rep_map.insert(idx.to_string(), status_str.to_string());
-                            if old.as_deref() != Some(status_str) {
-                                rep_health_changed = true;
-                            }
-                        }
-                        entry.replica_health = Some(rep_map);
-
-                        let new_status = if total_reps == 0 {
-                            "UNHEALTHY".to_string()
-                        } else if healthy_reps == total_reps {
-                            "HEALTHY".to_string()
-                        } else if healthy_reps > 0 {
-                            format!("DEGRADED ({}/{})", healthy_reps, total_reps)
-                        } else {
-                            "UNHEALTHY".to_string()
-                        };
-
-                        if entry.health_status.as_deref() != Some(&new_status) || rep_health_changed
-                        {
-                            if entry.health_status.as_deref() != Some(&new_status) {
-                                entry.health_status = Some(new_status.clone());
-                                health_events.push(DaemonEvent::InstanceHealthChanged {
-                                    id: inst_id.clone(),
-                                    health_status: new_status,
-                                    message: None,
-                                });
-                            }
-                            if rep_health_changed {
-                                ingress_sync_ids.push(inst_id);
-                            }
-                            reg_changed = true;
-                        }
-                    }
-
-                    if reg_changed {
-                        system::save_instance_registry(&fresh_reg);
-                    }
-                }
-                for ev in health_events {
-                    broadcast_event(&state_clone, ev);
-                }
-                for inst_id in ingress_sync_ids {
-                    let _ = spawn_blocking(move || {
-                        system::sync_ingress_upstream_health(&inst_id);
-                    })
-                    .await;
-                }
-
                 // Reap expired or idle ephemeral agentic task sessions
                 let expired_tasks: Vec<Arc<system::TaskSessionHandle>> = {
                     let sessions_arc = {
@@ -1205,7 +1253,7 @@ pub fn start_background_monitor(
                 });
             }
 
-            let config_for_loop = system::load_daemon_config();
+            let config_for_loop = system::load_daemon_config_arc();
 
             {
                 let mut state_write = write_state(&state_clone);

@@ -383,6 +383,16 @@ pub fn reload_instance_allowlists_from_disk(
     Some((resolved_domains, found_ips.unwrap_or_default()))
 }
 
+/// Maximum positive DNS cache entries stored per `aether-sandbox` instance.
+pub const MAX_DNS_CACHE_ENTRIES: usize = 1024;
+
+#[derive(Debug, Clone)]
+pub struct CachedDnsEntry {
+    pub response_bytes: Vec<u8>,
+    pub expires_at: std::time::Instant,
+    pub nft_keys: Vec<String>,
+}
+
 pub struct DomainRules {
     pub raw_patterns: Vec<String>,
     pub parsed_rules: Vec<DomainAllowRule>,
@@ -393,6 +403,9 @@ pub struct DomainRules {
 pub struct DnsProxyContext {
     pub allowed_ips: Arc<Mutex<BoundedIpCache>>,
     pub domain_rules: Mutex<DomainRules>,
+    pub dns_cache: Mutex<HashMap<(String, u16), CachedDnsEntry>>,
+    pub nft_apply_lock: webergency_stack_core::rt::sync::AsyncMutex<()>,
+    pub egress_log_handle: Mutex<Option<(std::fs::File, std::time::Instant)>>,
     pub upstream_addr: std::net::SocketAddr,
     pub instance_id: String,
     pub effective_instance_id: String,
@@ -405,6 +418,75 @@ pub struct DnsProxyContext {
     pub block_private_dns_answers: bool,
     pub explicit_allowed_ips: Vec<String>,
     pub semaphore: webergency_stack_core::rt::sync::Semaphore,
+}
+
+fn write_egress_event_cached(
+    ctx: &DnsProxyContext,
+    event_type: &str,
+    status: &str,
+    target_key: &str,
+    target_val: &str,
+    extra_key: &str,
+    extra_val: &str,
+    client: &str,
+) {
+    use std::io::Write;
+    let ts = webergency_stack_core::rt::time::UtcDateTime::now().format("%Y-%m-%d %H:%M:%S");
+    let status_padded = if status == "ALLOWED" { "ALLOWED" } else { "BLOCKED" };
+    let line = if extra_key.is_empty() {
+        format!(
+            "[{}] [{}] {:7} {}=\"{}\" client=\"{}\"\n",
+            ts, event_type, status_padded, target_key, target_val, client
+        )
+    } else {
+        format!(
+            "[{}] [{}] {:7} {}=\"{}\" {}=\"{}\" client=\"{}\"\n",
+            ts, event_type, status_padded, target_key, target_val, extra_key, extra_val, client
+        )
+    };
+    let mut guard = ctx.egress_log_handle.lock().unwrap_or_else(|p| p.into_inner());
+    let needs_open = match guard.as_ref() {
+        Some((_, opened_at)) => opened_at.elapsed() >= Duration::from_secs(5),
+        None => true,
+    };
+    if needs_open {
+        match fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&ctx.egress_log_path)
+        {
+            Ok(f) => *guard = Some((f, std::time::Instant::now())),
+            Err(_) => {
+                *guard = None;
+                drop(guard);
+                write_egress_event(
+                    &ctx.egress_log_path,
+                    event_type,
+                    status,
+                    target_key,
+                    target_val,
+                    extra_key,
+                    extra_val,
+                    client,
+                );
+                return;
+            }
+        }
+    }
+    if let Some((ref mut f, _)) = *guard
+        && f.write_all(line.as_bytes()).is_err()
+    {
+        *guard = None;
+    }
+}
+
+fn patch_dns_txid(template: &[u8], query: &[u8]) -> Vec<u8> {
+    let mut resp = template.to_vec();
+    if resp.len() >= 2 && query.len() >= 2 {
+        resp[0] = query[0];
+        resp[1] = query[1];
+    }
+    resp
 }
 
 pub fn filter_ssrf_dns_answers(
@@ -524,12 +606,14 @@ pub async fn process_dns_query(
     src: std::net::SocketAddr,
     force_tcp: bool,
 ) -> Option<Vec<u8>> {
-    let (domain, _qtype, _qclass) = parse_dns_question(&msg)?;
+    let (domain, qtype, _qclass) = parse_dns_question(&msg)?;
     println!(
         "[DNS Intercepted] Request for domain: \"{}\" from {}",
         domain, src
     );
 
+    let mut allowlist_reloaded = false;
+    let mut reload_nft_updates: Option<(Vec<String>, Vec<(String, Vec<system::PortRange>)>, Vec<String>)> = None;
     let (matched, allow_all_ports, matched_ports) = {
         let mut rules = ctx.domain_rules.lock().unwrap();
         let check_match = |rule_list: &[DomainAllowRule]| -> (bool, bool, Vec<system::PortRange>) {
@@ -627,13 +711,8 @@ pub async fn process_dns_query(
                         }
                     }
                 }
-                apply_nft_set_updates(
-                    &ctx.effective_instance_id,
-                    &added_ips,
-                    &added_ports,
-                    &evicted_keys,
-                    ctx.is_dry_run,
-                );
+                allowlist_reloaded = true;
+                reload_nft_updates = Some((added_ips, added_ports, evicted_keys));
 
                 let res = check_match(&rules.parsed_rules);
                 m = res.0;
@@ -644,10 +723,23 @@ pub async fn process_dns_query(
         (m, all_p, ports)
     };
 
+    if let Some((added_ips, added_ports, evicted_keys)) = reload_nft_updates {
+        let eff_id = ctx.effective_instance_id.clone();
+        let dry_run = ctx.is_dry_run;
+        let _nft_guard = ctx.nft_apply_lock.lock().await;
+        let _ = webergency_stack_core::rt::spawn_blocking(move || {
+            apply_nft_set_updates(&eff_id, &added_ips, &added_ports, &evicted_keys, dry_run);
+        })
+        .await;
+    }
+    if allowlist_reloaded {
+        ctx.dns_cache.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
+
     if !matched {
         println!("[DNS Rejected] Domain \"{}\" is not whitelisted.", domain);
-        write_egress_event(
-            &ctx.egress_log_path,
+        write_egress_event_cached(
+            &ctx,
             "DNS",
             "BLOCKED",
             "domain",
@@ -659,11 +751,40 @@ pub async fn process_dns_query(
         return Some(make_dns_refused(&msg));
     }
 
+    // Fast path: positive TTL-aware DNS cache hit (only if all nftables keys remain active).
+    let cache_key = (domain.to_ascii_lowercase(), qtype);
+    {
+        let cached_opt = {
+            let mut dc = ctx.dns_cache.lock().unwrap_or_else(|p| p.into_inner());
+            match dc.get(&cache_key) {
+                Some(entry) if std::time::Instant::now() < entry.expires_at => Some(entry.clone()),
+                Some(_) => {
+                    dc.remove(&cache_key);
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(entry) = cached_opt {
+            let keys_still_active = {
+                let locked_ips = ctx.allowed_ips.lock().unwrap_or_else(|p| p.into_inner());
+                locked_ips.contains_all_keys(&entry.nft_keys)
+            };
+            if keys_still_active {
+                return Some(patch_dns_txid(&entry.response_bytes, &msg));
+            }
+            ctx.dns_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&cache_key);
+        }
+    }
+
     println!("[DNS Whitelist Match] \"{}\" matches whitelist.", domain);
     let Some(resp_bytes) = query_upstream_udp_or_tcp(ctx.upstream_addr, &msg, force_tcp).await
     else {
-        write_egress_event(
-            &ctx.egress_log_path,
+        write_egress_event_cached(
+            &ctx,
             "DNS",
             "BLOCKED",
             "domain",
@@ -714,12 +835,14 @@ pub async fn process_dns_query(
     let mut added_ips = Vec::new();
     let mut added_ports = Vec::new();
     let mut evicted_keys = Vec::new();
+    let mut nft_keys_for_cache = Vec::new();
 
     {
         let mut locked_ips = ctx.allowed_ips.lock().unwrap();
         evicted_keys.extend(locked_ips.purge_expired());
         if allow_all_ports || matched_ports.is_empty() {
             for ip_str in &response_ips {
+                nft_keys_for_cache.push(ip_str.clone());
                 let ttl = safe_ttl_map.get(ip_str).copied();
                 let (inserted, evicted) =
                     locked_ips.insert_for_domain(ip_str.clone(), &domain, ttl);
@@ -741,6 +864,7 @@ pub async fn process_dns_query(
                 let mut new_ports = Vec::new();
                 for pr in &matched_ports {
                     let cache_key = system::format_ip_port_cache_key(ip_str, pr);
+                    nft_keys_for_cache.push(cache_key.clone());
                     let (inserted, evicted) =
                         locked_ips.insert_for_domain(cache_key, &domain, ttl);
                     evicted_keys.extend(evicted);
@@ -761,16 +885,39 @@ pub async fn process_dns_query(
         }
     }
 
-    apply_nft_set_updates(
-        &ctx.effective_instance_id,
-        &added_ips,
-        &added_ports,
-        &evicted_keys,
-        ctx.is_dry_run,
-    );
+    if !added_ips.is_empty() || !added_ports.is_empty() || !evicted_keys.is_empty() {
+        let eff_id = ctx.effective_instance_id.clone();
+        let dry_run = ctx.is_dry_run;
+        let _nft_guard = ctx.nft_apply_lock.lock().await;
+        let _ = webergency_stack_core::rt::spawn_blocking(move || {
+            apply_nft_set_updates(&eff_id, &added_ips, &added_ports, &evicted_keys, dry_run);
+        })
+        .await;
+    }
 
-    write_egress_event(
-        &ctx.egress_log_path,
+    if !response_ips.is_empty()
+        && let Some(min_ttl) = safe_ttl_map.values().copied().min()
+    {
+        let mut dc = ctx.dns_cache.lock().unwrap_or_else(|p| p.into_inner());
+        if dc.len() >= MAX_DNS_CACHE_ENTRIES && !dc.contains_key(&cache_key) {
+            let now = std::time::Instant::now();
+            dc.retain(|_, v| now < v.expires_at);
+            if dc.len() >= MAX_DNS_CACHE_ENTRIES {
+                dc.clear();
+            }
+        }
+        dc.insert(
+            cache_key,
+            CachedDnsEntry {
+                response_bytes: resp_bytes.clone(),
+                expires_at: std::time::Instant::now() + min_ttl,
+                nft_keys: nft_keys_for_cache,
+            },
+        );
+    }
+
+    write_egress_event_cached(
+        &ctx,
         "DNS",
         "ALLOWED",
         "domain",
