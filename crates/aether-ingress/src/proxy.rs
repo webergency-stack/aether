@@ -644,31 +644,13 @@ impl RouteTable {
                 };
                 let target_port = active_bg_port.unwrap_or(base_port);
 
-                let upstreams = if let Some(ref rep_ids) = sb.replica_sandboxes
-                    && !rep_ids.is_empty()
-                {
-                    let step = sb.replicas.as_ref().map(|r| r.port_step).unwrap_or(0);
-                    let mode = sb
-                        .replicas
-                        .as_ref()
-                        .map(|r| r.mode.as_str())
-                        .unwrap_or("isolated");
-                    rep_ids
-                        .iter()
-                        .enumerate()
-                        .map(|(i, sbx_id)| {
-                            let (_, ip) = get_sandbox_ips(*sbx_id);
-                            let p = if mode == "shared" {
-                                target_port.saturating_add(step.saturating_mul(i as u16))
-                            } else {
-                                target_port
-                            };
-                            format!("http://{}:{}", ip, p)
-                        })
-                        .collect()
-                } else {
-                    let (_, ip) = get_sandbox_ips(sb.id);
-                    vec![format!("http://{}:{}", ip, target_port)]
+                let upstreams = {
+                    let mut resolved_entry = entry.clone();
+                    resolved_entry.sandbox = Some(sb.clone());
+                    aether_common::system::resolve_healthy_replica_upstreams(
+                        &resolved_entry,
+                        target_port,
+                    )
                 };
 
                 routes.push(ActiveRoute {
@@ -6593,5 +6575,119 @@ mod tests {
         up_thread.join().unwrap();
         srv_thread.join().unwrap();
         assert_eq!(received_len.load(Ordering::Acquire), body_len);
+    }
+
+    #[test]
+    fn test_build_routes_process_pod_and_health_gating() {
+        use aether_common::system::manifest::ReplicasConfig;
+        use aether_common::system::registry::{
+            InstanceEntry, InstanceEvents, SandboxRegistryConfig,
+        };
+        use std::collections::HashMap;
+
+        let make_reg = |mode: &str, reps: Option<Vec<u32>>, health: Option<HashMap<String, String>>| {
+            let mut ports = HashMap::new();
+            ports.insert("3003".to_string(), "https://app3.test.local".to_string());
+            let mut reg = HashMap::new();
+            reg.insert(
+                "app3".to_string(),
+                InstanceEntry {
+                    name: "app3".to_string(),
+                    package: "app3".to_string(),
+                    version: "1.5.0".to_string(),
+                    enabled: true,
+                    events: InstanceEvents {
+                        created: "2026-01-01T00:00:00Z".to_string(),
+                        updated: "2026-01-01T00:00:00Z".to_string(),
+                        started: None,
+                        stopped: None,
+                    },
+                    sandbox: Some(SandboxRegistryConfig {
+                        id: 20,
+                        image: Some("img".to_string()),
+                        command: vec![],
+                        allowed_ips: vec![],
+                        allowed_domains: vec![],
+                        ports,
+                        mounts: vec![],
+                        workdir: None,
+                        vpn: None,
+                        limits: None,
+                        health_check: None,
+                        ingress: None,
+                        replicas: Some(ReplicasConfig {
+                            count: 3,
+                            mode: mode.to_string(),
+                            port_step: 1,
+                            hash: None,
+                        }),
+                        replica_sandboxes: reps,
+                        static_config: None,
+                        isolation: None,
+                    }),
+                    restart_count: None,
+                    last_restart_secs: None,
+                    restart_policy: None,
+                    consecutive_failures: None,
+                    backoff_until: None,
+                    health_status: None,
+                    replica_health: health,
+                    last_exit_code: None,
+                    crash_diagnosis: None,
+                },
+            );
+            reg
+        };
+
+        let (_, ip20) = get_sandbox_ips(20);
+        let (_, ip21) = get_sandbox_ips(21);
+        let (_, ip22) = get_sandbox_ips(22);
+
+        let cfg = AetherConfig::default();
+        let tmp = std::env::temp_dir().join(format!("aether-route-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let reg_path = tmp.join("instances.json");
+        let write_reg = |reg: &HashMap<String, InstanceEntry>| {
+            use webergency_stack_core::codec::ToJson;
+            let mut obj = std::collections::BTreeMap::new();
+            for (k, v) in reg {
+                obj.insert(k.clone(), v.to_json());
+            }
+            let s = webergency_stack_core::codec::json::to_string_pretty(
+                &webergency_stack_core::codec::ConfigValue::Object(obj),
+            );
+            std::fs::write(&reg_path, s).unwrap();
+        };
+
+        // process mode -> 3 stepped ports on 1 IP
+        write_reg(&make_reg("process", None, None));
+        let proc_routes = RouteTable::build(&cfg, &tmp, &reg_path);
+        let (idx, r) = proc_routes.match_route("app3.test.local").expect("route");
+        assert_eq!(idx, 0);
+        assert_eq!(
+            r.upstreams,
+            vec![
+                format!("http://{}:3003", ip20),
+                format!("http://{}:3004", ip20),
+                format!("http://{}:3005", ip20),
+            ]
+        );
+
+        // pod mode -> 3 distinct IPs on port 3003, excluding UNHEALTHY replica 1
+        let mut h = HashMap::new();
+        h.insert("0".to_string(), "HEALTHY".to_string());
+        h.insert("1".to_string(), "UNHEALTHY".to_string());
+        h.insert("2".to_string(), "HEALTHY".to_string());
+        write_reg(&make_reg("pod", Some(vec![20, 21, 22]), Some(h)));
+        let pod_routes = RouteTable::build(&cfg, &tmp, &reg_path);
+        let (_, pr) = pod_routes.match_route("app3.test.local").expect("route");
+        assert_eq!(
+            pr.upstreams,
+            vec![
+                format!("http://{}:3003", ip20),
+                format!("http://{}:3003", ip22),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

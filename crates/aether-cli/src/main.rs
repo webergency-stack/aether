@@ -222,8 +222,15 @@ fn build_cli_app() -> CliApp {
             "mode",
             "Scaling mode: 'process' (multi-worker in 1 container) or 'pod' (multi-container)",
         ))
+        .with_flag(FlagSpec::value(
+            None,
+            "port-step",
+            "step",
+            "Port increment per worker in 'process' mode (1 - 100, default: 1)",
+        ))
         .with_example("aether scale sbkfkv 4")
-        .with_example("aether scale my-service 2 --mode pod"),
+        .with_example("aether scale my-service 3 --mode process --port-step 1")
+        .with_example("aether scale my-service 3 --mode pod"),
     )
     .with_command(
         CommandSpec::new(
@@ -4105,7 +4112,7 @@ fn handle_subcommands(args: &[String]) -> bool {
             }
             if args.len() < 4 {
                 eprintln!(
-                    "Usage: aether scale <id_or_name> <count> [--mode process|pod] [--token <token>]\nRun 'aether help scale' for more details."
+                    "Usage: aether scale <id_or_name> <count> [--mode process|pod] [--port-step <N>] [--token <token>]\nRun 'aether help scale' for more details."
                 );
                 std::process::exit(1);
             }
@@ -4119,19 +4126,38 @@ fn handle_subcommands(args: &[String]) -> bool {
             };
             let parsed = CliArgs::parse_from_index(args, 4, &[]);
             let mode = parsed.flag_or("mode", "m").map(|s| s.to_string());
+            let port_step: Option<u16> = match parsed.flag("port-step") {
+                Some(raw) => match raw.parse::<u16>() {
+                    Ok(n) if (1..=100).contains(&n) => Some(n),
+                    _ => {
+                        eprintln!("Error: --port-step must be an integer between 1 and 100.");
+                        std::process::exit(1);
+                    }
+                },
+                None => None,
+            };
             let custom_token = parsed.flag_or("token", "t").map(|s| s.to_string());
             let client = client::DaemonClient::with_token(custom_token);
             let mode_str = mode
                 .as_deref()
                 .map(|m| format!(" (mode: {})", m))
                 .unwrap_or_default();
+            let step_str = port_step
+                .map(|s| format!(" (port step: {})", s))
+                .unwrap_or_default();
             println!(
-                "Scaling instance '{}' to {} replicas{}...",
-                inst_id, count, mode_str
+                "Scaling instance '{}' to {} replicas{}{}...",
+                inst_id, count, mode_str, step_str
             );
-            match client.scale_instance_with_progress(inst_id, count, mode.as_deref(), |msg| {
-                println!("  \x1b[36m-->\x1b[0m {}", msg);
-            }) {
+            match client.scale_instance_with_progress(
+                inst_id,
+                count,
+                mode.as_deref(),
+                port_step,
+                |msg| {
+                    println!("  \x1b[36m-->\x1b[0m {}", msg);
+                },
+            ) {
                 Ok(()) => {
                     println!(
                         "\x1b[32m✔ Instance '{}' scaled to {} replicas successfully.\x1b[0m",

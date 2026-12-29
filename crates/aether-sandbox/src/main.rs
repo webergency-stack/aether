@@ -138,6 +138,119 @@ fn main() {
     }
 }
 
+/// Builds a pure POSIX `/bin/sh` multi-worker supervisor command for `mode: "process"`.
+/// Spawns `replica_count` workers inside a single container, assigning stepped `PORT` values
+/// and `WORKER_ID`/`REPLICA_INDEX` env vars. Individual crashed workers self-restart after 1s
+/// without disturbing healthy siblings; rapid crash-loops (3 exits <=2s) stop restarting and
+/// fail the container fast once all workers fail (so Blue-Green aborts cleanly).
+/// User `command_parts` are passed strictly as positional `"$@"` arguments (zero interpolation).
+pub(crate) fn build_process_mode_supervisor_command(
+    replica_count: u32,
+    base_port: u16,
+    port_step: u16,
+    command_parts: &[String],
+) -> Vec<String> {
+    let eff_step = if port_step == 0 { 1 } else { port_step };
+    let script = format!(
+        r#"set -u
+COUNT={count}
+BASE_PORT={base_port}
+STEP={step}
+DIR="/tmp/.aether_workers_$$"
+mkdir -p "$DIR"
+: > "$DIR/failed"
+
+cleanup() {{
+    : > "$DIR/stop"
+    for f in "$DIR"/*.pid; do
+        [ -f "$f" ] || continue
+        p="$(cat "$f" 2>/dev/null || true)"
+        [ -n "$p" ] && kill -TERM "$p" 2>/dev/null || true
+    done
+    for f in "$DIR"/*.sup; do
+        [ -f "$f" ] || continue
+        p="$(cat "$f" 2>/dev/null || true)"
+        [ -n "$p" ] && kill -TERM "$p" 2>/dev/null || true
+    done
+    wait 2>/dev/null || true
+    rm -rf "$DIR"
+    exit 0
+}}
+
+trap 'cleanup' TERM INT
+
+w=0
+while [ "$w" -lt "$COUNT" ]; do
+    wport=$((BASE_PORT + w * STEP))
+    (
+        trap 'if [ -f "$DIR/$w.pid" ]; then p="$(cat "$DIR/$w.pid" 2>/dev/null || true)"; [ -n "$p" ] && kill -TERM "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; fi; exit 0' TERM INT
+        rapid=0
+        while [ ! -f "$DIR/stop" ]; do
+            start="$(date +%s)"
+            (
+                export PORT="$wport"
+                export WORKER_ID="$w"
+                export REPLICA_INDEX="$w"
+                export AETHER_REPLICA_COUNT="$COUNT"
+                export AETHER_REPLICA_MODE="process"
+                export AETHER_PORT_STEP="$STEP"
+                exec "$@"
+            ) &
+            cpid=$!
+            echo "$cpid" > "$DIR/$w.pid"
+            wait "$cpid"
+            rc=$?
+            [ -f "$DIR/stop" ] && exit 0
+            now="$(date +%s)"
+            elapsed=$((now - start))
+            if [ "$elapsed" -le 2 ]; then
+                rapid=$((rapid + 1))
+                if [ "$rapid" -ge 3 ]; then
+                    echo "[aether-supervisor] worker $w crash-looped ($rapid rapid exits, last code $rc), stopping worker" >&2
+                    echo "$w" >> "$DIR/failed"
+                    exit 1
+                fi
+            else
+                rapid=0
+            fi
+            echo "[aether-supervisor] worker $w exited (code $rc), restarting in 1s..." >&2
+            sleep 1 &
+            spid=$!
+            wait "$spid" 2>/dev/null || true
+        done
+    ) &
+    echo "$!" > "$DIR/$w.sup"
+    w=$((w + 1))
+done
+
+while [ ! -f "$DIR/stop" ]; do
+    failed_count="$(wc -l < "$DIR/failed" 2>/dev/null | tr -d ' ')"
+    if [ "${{failed_count:-0}}" -ge "$COUNT" ]; then
+        echo "[aether-supervisor] all $COUNT workers failed rapidly, exiting" >&2
+        rm -rf "$DIR"
+        exit 1
+    fi
+    sleep 1 &
+    spid=$!
+    wait "$spid" 2>/dev/null || true
+done
+cleanup
+"#,
+        count = replica_count,
+        base_port = base_port,
+        step = eff_step,
+    );
+
+    let mut args = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        script,
+        "aether-supervisor".to_string(),
+    ];
+    args.extend(command_parts.iter().cloned());
+    args
+}
+
 async fn async_main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
 
@@ -1018,16 +1131,19 @@ async fn async_main() -> Result<(), String> {
     write_log_marker(&log_path, "Instance started");
 
     if is_process_mode {
-        for w in 0..replica_count {
-            let worker_port = base_port + (w as u16 * port_step);
-            let worker_name = format!("{}-{}", effective_instance_id, w);
-            let worker_extra_envs = [
-                ("PORT", worker_port.to_string()),
-                ("WORKER_ID", w.to_string()),
-                ("REPLICA_INDEX", w.to_string()),
-            ];
+        if is_dry_run {
+            let eff_step = if port_step == 0 { 1 } else { port_step };
+            for w in 0..replica_count {
+                let worker_port = base_port.saturating_add(w as u16 * eff_step);
+                let worker_extra_envs = [
+                    ("PORT", worker_port.to_string()),
+                    ("WORKER_ID", w.to_string()),
+                    ("REPLICA_INDEX", w.to_string()),
+                    ("AETHER_REPLICA_COUNT", replica_count.to_string()),
+                    ("AETHER_REPLICA_MODE", "process".to_string()),
+                    ("AETHER_PORT_STEP", eff_step.to_string()),
+                ];
 
-            if is_dry_run {
                 let mut sim_dir = pod_dir.clone();
                 if let Some(path_str) = pod_dir.to_str()
                     && path_str.contains("sandbox/instances")
@@ -1062,9 +1178,9 @@ async fn async_main() -> Result<(), String> {
                 for (k, v) in &env_vars {
                     cmd.env(k, v);
                 }
-                cmd.env("PORT", worker_port.to_string());
-                cmd.env("WORKER_ID", w.to_string());
-                cmd.env("REPLICA_INDEX", w.to_string());
+                for (k, v) in &worker_extra_envs {
+                    cmd.env(k, v);
+                }
 
                 let mut child_proc = cmd
                     .spawn()
@@ -1078,65 +1194,72 @@ async fn async_main() -> Result<(), String> {
                     Some(format!("Worker {}", w)),
                 );
                 resource_guard.children.push(child_proc);
-            } else {
-                let container_name = format!("aether-{}", worker_name);
-
-                run_cmd_args(&container_tool, &["rm", "-f", &container_name], is_dry_run);
-
-                let podman_args = get_podman_args(
-                    sandbox_id,
-                    &image_str,
-                    &command_parts,
-                    &volume_flags,
-                    &effective_instance_id,
-                    &config_package,
-                    &config_version,
-                    config_limits.as_ref(),
-                    tmpfs_env_path.as_deref(),
-                    Some(&worker_extra_envs),
-                    Some(&container_name),
-                    validated_workdir.as_deref(),
-                    instance_isolation,
-                );
-
-                println!(
-                    "Launching {} worker [{}] sandbox: {} {}",
-                    container_tool,
-                    w,
-                    container_tool,
-                    podman_args.join(" ")
-                );
-
-                let mut child_proc = Command::new(&container_tool)
-                    .args(&podman_args)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .map_err(|e| format!("Failed to spawn worker container sandbox: {}", e))?;
-
-                resource_guard.spawned_containers.push(container_name);
-                let stdout = child_proc.stdout.take();
-                let stderr = child_proc.stderr.take();
-                spawn_log_forwarders(
-                    stdout,
-                    stderr,
-                    log_path.clone(),
-                    Some(format!("Worker {}", w)),
-                );
-                resource_guard.children.push(child_proc);
             }
+        } else {
+            // Single container running `replica_count` supervised worker processes.
+            let container_name = format!("aether-{}", effective_instance_id);
+            let eff_step = if port_step == 0 { 1 } else { port_step };
+            let supervisor_cmd = build_process_mode_supervisor_command(
+                replica_count,
+                base_port,
+                eff_step,
+                &command_parts,
+            );
+            let supervisor_envs = [
+                ("AETHER_REPLICA_MODE", "process".to_string()),
+                ("AETHER_REPLICA_COUNT", replica_count.to_string()),
+                ("AETHER_PORT_STEP", eff_step.to_string()),
+            ];
+
+            run_cmd_args(&container_tool, &["rm", "-f", &container_name], is_dry_run);
+
+            let podman_args = get_podman_args(
+                sandbox_id,
+                &image_str,
+                &supervisor_cmd,
+                &volume_flags,
+                &effective_instance_id,
+                &config_package,
+                &config_version,
+                config_limits.as_ref(),
+                tmpfs_env_path.as_deref(),
+                Some(&supervisor_envs),
+                Some(&container_name),
+                validated_workdir.as_deref(),
+                instance_isolation,
+            );
+
+            println!(
+                "Launching {} supervised multi-process ({}x) container sandbox: {}",
+                container_tool, replica_count, container_name
+            );
+
+            let mut child_proc = Command::new(&container_tool)
+                .args(&podman_args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("Failed to spawn multi-process container sandbox: {}", e))?;
+
+            resource_guard.spawned_containers.push(container_name);
+            let stdout = child_proc.stdout.take();
+            let stderr = child_proc.stderr.take();
+            spawn_log_forwarders(stdout, stderr, log_path.clone(), None);
+            resource_guard.children.push(child_proc);
         }
     } else {
         let (_worker_port, log_prefix, extra_envs) = if let Some(idx) = replica_index_arg {
-            let p = base_port + (idx as u16 * port_step);
+            // Pod mode: each replica has its own isolated netns/IP and binds `base_port`.
             (
-                p,
+                base_port,
                 Some(format!("Replica {}", idx)),
                 vec![
-                    ("PORT", p.to_string()),
+                    ("PORT", base_port.to_string()),
                     ("WORKER_ID", idx.to_string()),
                     ("REPLICA_INDEX", idx.to_string()),
+                    ("AETHER_REPLICA_COUNT", replica_count.to_string()),
+                    ("AETHER_REPLICA_MODE", "pod".to_string()),
                 ],
             )
         } else {
@@ -1238,15 +1361,7 @@ async fn async_main() -> Result<(), String> {
 
     // Unlink decrypted tmpfs file from RAM once container tool has initialized
     if !is_dry_run && staged_env.is_some() {
-        let check_container = if is_process_mode {
-            format!(
-                "aether-{}-{}",
-                effective_instance_id,
-                replica_count.saturating_sub(1)
-            )
-        } else {
-            format!("aether-{}", effective_instance_id)
-        };
+        let check_container = format!("aether-{}", effective_instance_id);
         for _ in 0..15 {
             let status = Command::new(&container_tool)
                 .args([
@@ -1286,17 +1401,9 @@ async fn async_main() -> Result<(), String> {
             "podman"
         };
 
-        if is_process_mode {
-            for w in 0..replica_count {
-                let worker_container = format!("aether-{}-{}", instance_id_for_cleanup, w);
-                run_cmd_args(tool, &["stop", "-t", "1", &worker_container], is_dry_run);
-                run_cmd_args(tool, &["rm", "-f", &worker_container], is_dry_run);
-            }
-        } else {
-            let container_name = format!("aether-{}", instance_id_for_cleanup);
-            run_cmd_args(tool, &["stop", "-t", "1", &container_name], is_dry_run);
-            run_cmd_args(tool, &["rm", "-f", &container_name], is_dry_run);
-        }
+        let container_name = format!("aether-{}", instance_id_for_cleanup);
+        run_cmd_args(tool, &["stop", "-t", "1", &container_name], is_dry_run);
+        run_cmd_args(tool, &["rm", "-f", &container_name], is_dry_run);
 
         if !is_dry_run {
             let _ = system::teardown_nftables_pod(&instance_id_for_cleanup);
@@ -1361,44 +1468,21 @@ async fn async_main() -> Result<(), String> {
             "podman"
         };
 
-        if is_process_mode {
-            for w in 0..replica_count {
-                let worker_container = format!("aether-{}-{}", effective_instance_id, w);
-                run_cmd_args(
-                    container_tool,
-                    &["kill", "--signal", "TERM", &worker_container],
-                    is_dry_run,
-                );
-            }
-        } else {
-            let container_name = format!("aether-{}", effective_instance_id);
-            run_cmd_args(
-                container_tool,
-                &["kill", "--signal", "TERM", &container_name],
-                is_dry_run,
-            );
-        }
+        let container_name = format!("aether-{}", effective_instance_id);
+        run_cmd_args(
+            container_tool,
+            &["kill", "--signal", "TERM", &container_name],
+            is_dry_run,
+        );
 
         println!("Waiting for containers to stop...");
         std::thread::sleep(Duration::from_millis(500));
 
-        if is_process_mode {
-            for w in 0..replica_count {
-                let worker_container = format!("aether-{}-{}", effective_instance_id, w);
-                run_cmd_args(
-                    container_tool,
-                    &["stop", "-t", "1", &worker_container],
-                    is_dry_run,
-                );
-            }
-        } else {
-            let container_name = format!("aether-{}", effective_instance_id);
-            run_cmd_args(
-                container_tool,
-                &["stop", "-t", "1", &container_name],
-                is_dry_run,
-            );
-        }
+        run_cmd_args(
+            container_tool,
+            &["stop", "-t", "1", &container_name],
+            is_dry_run,
+        );
     }
 
     cleanup(&mut resource_guard);
@@ -1985,5 +2069,35 @@ mod tests {
             extract_flat_allowlists(&legacy),
             (vec!["b.io".to_string()], vec!["9.9.9.9".to_string()])
         );
+    }
+
+    #[test]
+    fn test_process_mode_supervisor_command_syntax_and_safety() {
+        let user_cmd = vec![
+            "node".to_string(),
+            "dist/index.js".to_string(),
+            "$(echo injected)".to_string(),
+        ];
+        let cmd = build_process_mode_supervisor_command(3, 3003, 2, &user_cmd);
+        assert_eq!(cmd[0], "/bin/sh");
+        assert_eq!(cmd[1], "-c");
+        assert!(cmd[2].contains("COUNT=3"));
+        assert!(cmd[2].contains("BASE_PORT=3003"));
+        assert!(cmd[2].contains("STEP=2"));
+        assert!(cmd[2].contains("exec \"$@\""));
+        assert!(!cmd[2].contains("echo injected"));
+        assert_eq!(cmd[3], "aether-supervisor");
+        assert_eq!(&cmd[4..], user_cmd.as_slice());
+
+        #[cfg(unix)]
+        {
+            let status = std::process::Command::new("/bin/sh")
+                .arg("-n")
+                .arg("-c")
+                .arg(&cmd[2])
+                .status()
+                .expect("run sh -n");
+            assert!(status.success(), "supervisor script must pass /bin/sh -n");
+        }
     }
 }

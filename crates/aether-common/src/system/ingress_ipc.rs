@@ -8,7 +8,7 @@ use webergency_stack_core::error::CodecError;
 
 use crate::system::config::load_daemon_config;
 use crate::system::ingress::send_sighup_to_ingress;
-use crate::system::registry::InstanceEntry;
+use crate::system::registry::{InstanceEntry, SandboxRegistryConfig};
 use crate::system::utils::get_sandbox_ips;
 
 /// Protocol version for the length-prefixed JSON daemon <-> ingress Unix socket protocol.
@@ -365,6 +365,83 @@ pub fn resolve_control_socket_path() -> PathBuf {
 
 /// Extracts normalized `(host, upstreams)` pairs for an instance entry, keeping
 /// each port's upstreams strictly isolated to that port's host(s).
+/// Resolves `(replica_index, ip, port)` tuples for an instance's replicas.
+///
+/// - `mode == "process"` (or legacy alias `"shared"`) with `count > 1`: single sandbox IP,
+///   ports stepped as `base_port + i * step` (default `step = 1` when `0`).
+/// - `mode == "pod"` (or any other multi-container mode) with `count > 1`: distinct sandbox IP
+///   per replica from `replica_sandboxes` (falling back to `sb.id + i`), all on `base_port`.
+/// - Otherwise (`count <= 1` or `None`): single `(0, ip, base_port)`.
+pub fn resolve_replica_endpoints(
+    sb: &SandboxRegistryConfig,
+    base_port: u16,
+) -> Vec<(usize, String, u16)> {
+    if let Some(ref rep) = sb.replicas {
+        let count = std::cmp::max(rep.count, 1) as usize;
+        if count > 1 {
+            if rep.mode == "process" || rep.mode == "shared" {
+                let step = if rep.port_step == 0 { 1 } else { rep.port_step };
+                let (_, ip) = get_sandbox_ips(sb.id);
+                return (0..count)
+                    .map(|i| {
+                        let port = base_port.saturating_add(step.saturating_mul(i as u16));
+                        (i, ip.clone(), port)
+                    })
+                    .collect();
+            }
+            return (0..count)
+                .map(|i| {
+                    let sbx_id = sb
+                        .replica_sandboxes
+                        .as_ref()
+                        .and_then(|ids| ids.get(i).copied())
+                        .unwrap_or_else(|| sb.id.saturating_add(i as u32));
+                    let (_, ip) = get_sandbox_ips(sbx_id);
+                    (i, ip, base_port)
+                })
+                .collect();
+        }
+    }
+
+    let (_, ip) = get_sandbox_ips(sb.id);
+    vec![(0, ip, base_port)]
+}
+
+/// Resolves deduplicated upstream `http://<ip>:<port>` URLs for an instance entry,
+/// filtering to replicas marked `"HEALTHY"` in `replica_health` whenever at least one
+/// replica is healthy. Falls back to all resolved endpoints during initial boot or when
+/// no replica is currently marked `"HEALTHY"`.
+pub fn resolve_healthy_replica_upstreams(entry: &InstanceEntry, base_port: u16) -> Vec<String> {
+    let Some(ref sb) = entry.sandbox else {
+        return Vec::new();
+    };
+    let endpoints = resolve_replica_endpoints(sb, base_port);
+    let has_healthy = entry.replica_health.as_ref().is_some_and(|map| {
+        endpoints.iter().any(|(idx, _, _)| {
+            map.get(&idx.to_string())
+                .is_some_and(|s| s.eq_ignore_ascii_case("HEALTHY"))
+        })
+    });
+
+    let mut out = Vec::with_capacity(endpoints.len());
+    for (idx, ip, port) in endpoints {
+        if has_healthy
+            && !entry
+                .replica_health
+                .as_ref()
+                .and_then(|m| m.get(&idx.to_string()))
+                .is_some_and(|s| s.eq_ignore_ascii_case("HEALTHY"))
+        {
+            continue;
+        }
+        let u = format!("http://{}:{}", ip, port);
+        if !out.contains(&u) {
+            out.push(u);
+        }
+    }
+    out
+}
+
 pub fn resolve_instance_host_upstreams(entry: &InstanceEntry) -> Vec<(String, Vec<String>)> {
     let Some(ref sb) = entry.sandbox else {
         return Vec::new();
@@ -408,31 +485,7 @@ pub fn resolve_instance_host_upstreams(entry: &InstanceEntry) -> Vec<(String, Ve
         };
         let mut ups = Vec::new();
         if let Ok(base_port) = k.parse::<u16>() {
-            if let Some(ref rep_ids) = sb.replica_sandboxes
-                && !rep_ids.is_empty()
-            {
-                let step = sb.replicas.as_ref().map(|r| r.port_step).unwrap_or(0);
-                let mode = sb
-                    .replicas
-                    .as_ref()
-                    .map(|r| r.mode.as_str())
-                    .unwrap_or("isolated");
-                for (i, sbx_id) in rep_ids.iter().enumerate() {
-                    let (_, ip) = get_sandbox_ips(*sbx_id);
-                    let port = if mode == "shared" {
-                        base_port.saturating_add(step.saturating_mul(i as u16))
-                    } else {
-                        base_port
-                    };
-                    let u = format!("http://{}:{}", ip, port);
-                    if !ups.contains(&u) {
-                        ups.push(u);
-                    }
-                }
-            } else {
-                let (_, ip) = get_sandbox_ips(sb.id);
-                ups.push(format!("http://{}:{}", ip, base_port));
-            }
+            ups = resolve_healthy_replica_upstreams(entry, base_port);
         }
         push_host(&mut groups, url, ups);
     }
@@ -816,5 +869,126 @@ mod tests {
         let admin_ups = &groups.iter().find(|(h, _)| h == "admin.local").unwrap().1;
         assert_eq!(api_ups, &vec![format!("http://{}:3000", ip)]);
         assert_eq!(admin_ups, &vec![format!("http://{}:8080", ip)]);
+    }
+
+    #[test]
+    fn resolve_replica_endpoints_and_health_gating_cover_process_and_pod_modes() {
+        use crate::system::manifest::ReplicasConfig;
+        use crate::system::registry::{InstanceEvents, SandboxRegistryConfig};
+        use std::collections::HashMap;
+
+        let make_entry = |mode: &str, replica_sandboxes: Option<Vec<u32>>| {
+            let mut ports = HashMap::new();
+            ports.insert("3003".to_string(), "https://app3.local".to_string());
+            InstanceEntry {
+                name: "app3".to_string(),
+                package: "app3".to_string(),
+                version: "1.5.0".to_string(),
+                enabled: true,
+                events: InstanceEvents {
+                    created: "2026-01-01T00:00:00Z".to_string(),
+                    updated: "2026-01-01T00:00:00Z".to_string(),
+                    started: None,
+                    stopped: None,
+                },
+                sandbox: Some(SandboxRegistryConfig {
+                    id: 10,
+                    image: Some("img".to_string()),
+                    command: vec![],
+                    allowed_ips: vec![],
+                    allowed_domains: vec![],
+                    ports,
+                    mounts: vec![],
+                    workdir: None,
+                    vpn: None,
+                    limits: None,
+                    health_check: None,
+                    ingress: None,
+                    replicas: Some(ReplicasConfig {
+                        count: 3,
+                        mode: mode.to_string(),
+                        port_step: 1,
+                        hash: None,
+                    }),
+                    replica_sandboxes,
+                    static_config: None,
+                    isolation: None,
+                }),
+                restart_count: None,
+                last_restart_secs: None,
+                restart_policy: None,
+                consecutive_failures: None,
+                backoff_until: None,
+                health_status: None,
+                replica_health: None,
+                last_exit_code: None,
+                crash_diagnosis: None,
+            }
+        };
+
+        let (_, ip10) = get_sandbox_ips(10);
+        let (_, ip11) = get_sandbox_ips(11);
+        let (_, ip12) = get_sandbox_ips(12);
+
+        // process mode: single IP, stepped ports
+        let mut proc_entry = make_entry("process", None);
+        let proc_eps = resolve_replica_endpoints(proc_entry.sandbox.as_ref().unwrap(), 3003);
+        assert_eq!(
+            proc_eps,
+            vec![
+                (0, ip10.clone(), 3003),
+                (1, ip10.clone(), 3004),
+                (2, ip10.clone(), 3005),
+            ]
+        );
+        assert_eq!(
+            resolve_healthy_replica_upstreams(&proc_entry, 3003),
+            vec![
+                format!("http://{}:3003", ip10),
+                format!("http://{}:3004", ip10),
+                format!("http://{}:3005", ip10),
+            ]
+        );
+
+        // health gating drops unhealthy replica 1 when siblings are healthy
+        let mut health = HashMap::new();
+        health.insert("0".to_string(), "HEALTHY".to_string());
+        health.insert("1".to_string(), "UNHEALTHY".to_string());
+        health.insert("2".to_string(), "HEALTHY".to_string());
+        proc_entry.replica_health = Some(health);
+        assert_eq!(
+            resolve_healthy_replica_upstreams(&proc_entry, 3003),
+            vec![
+                format!("http://{}:3003", ip10),
+                format!("http://{}:3005", ip10),
+            ]
+        );
+
+        // pod mode: 3 distinct IPs, ALL base port 3003
+        let mut pod_entry = make_entry("pod", Some(vec![10, 11, 12]));
+        let pod_eps = resolve_replica_endpoints(pod_entry.sandbox.as_ref().unwrap(), 3003);
+        assert_eq!(
+            pod_eps,
+            vec![
+                (0, ip10.clone(), 3003),
+                (1, ip11.clone(), 3003),
+                (2, ip12.clone(), 3003),
+            ]
+        );
+
+        // when none are marked HEALTHY, fall back to all 3 endpoints
+        let mut all_bad = HashMap::new();
+        all_bad.insert("0".to_string(), "UNHEALTHY".to_string());
+        all_bad.insert("1".to_string(), "UNHEALTHY".to_string());
+        all_bad.insert("2".to_string(), "UNHEALTHY".to_string());
+        pod_entry.replica_health = Some(all_bad);
+        assert_eq!(
+            resolve_healthy_replica_upstreams(&pod_entry, 3003),
+            vec![
+                format!("http://{}:3003", ip10),
+                format!("http://{}:3003", ip11),
+                format!("http://{}:3003", ip12),
+            ]
+        );
     }
 }

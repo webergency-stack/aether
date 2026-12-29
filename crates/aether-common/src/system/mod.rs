@@ -93,7 +93,8 @@ pub use ingress_ipc::{
     IngressServiceState, MAX_IPC_FRAME_BYTES, encode_ipc_frame, notify_ingress_certs_changed,
     notify_ingress_reload_with_reason, notify_ingress_service_state,
     notify_instance_service_state, query_ingress_runtime_stats, read_ipc_frame_sync,
-    resolve_control_socket_path, resolve_instance_host_upstreams,
-    resolve_instance_hosts_and_upstreams, send_ingress_control_msg, send_ingress_control_msg_at,
+    resolve_control_socket_path, resolve_healthy_replica_upstreams,
+    resolve_instance_host_upstreams, resolve_instance_hosts_and_upstreams,
+    resolve_replica_endpoints, send_ingress_control_msg, send_ingress_control_msg_at,
     write_ipc_frame_sync,
 };

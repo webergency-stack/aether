@@ -1,5 +1,5 @@
 use crate::terminal::forms::{
-    ActiveForm, CreateInstanceForm, EnvEditorForm, OrganizationForm, PortEditorForm,
+    ActiveForm, CreateInstanceForm, EnvEditorForm, OrganizationForm, PortEditorForm, ScaleForm,
     PortVariableField, PortVariablesForm, RegistryForm, SettingsForm,
 };
 use crate::terminal::{Activity, ActivityStep, TaskResult, TerminalManager};
@@ -334,6 +334,47 @@ impl TerminalManager {
                     duration_ms: 4000,
                     refresh: false,
                 });
+            }
+        });
+    }
+
+    pub(crate) fn execute_scale_instance(&mut self, form: &ScaleForm) {
+        let inst_id = form.instance_id.clone();
+        let count = form.selected_count();
+        let mode = form.selected_mode().to_string();
+        let port_step = form.selected_port_step();
+        self.show_status(
+            &format!("SCALING '{}' TO {}x {}...", inst_id, count, mode),
+            4000,
+        );
+        let client = self.client.clone();
+        let tx = self.task_tx.clone();
+        std::thread::spawn(move || {
+            let res = client.scale_instance_with_progress(
+                &inst_id,
+                count,
+                Some(&mode),
+                Some(port_step),
+                |_| {},
+            );
+            match res {
+                Ok(()) => {
+                    let _ = tx.send(TaskResult::QuickActionComplete {
+                        status_msg: format!(
+                            "SCALED '{}' TO {}x {} (ZERO DOWNTIME)",
+                            inst_id, count, mode
+                        ),
+                        duration_ms: 4000,
+                        refresh: true,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(TaskResult::QuickActionComplete {
+                        status_msg: format!("Scale failed: {}", err),
+                        duration_ms: 5000,
+                        refresh: true,
+                    });
+                }
             }
         });
     }

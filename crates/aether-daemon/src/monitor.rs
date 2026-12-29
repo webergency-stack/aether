@@ -13,12 +13,34 @@ use webergency_stack_core::rt::sync::CancellationToken;
 use webergency_stack_core::rt::task::{JoinHandle, spawn, spawn_blocking};
 use webergency_stack_core::rt::time::sleep;
 
-pub async fn handle_fast_crash_event(inst_id: &str, state: &Arc<RwLock<DaemonState>>) {
+/// Parses a pod-mode replica container suffix.
+/// - `"1"` -> `Some((false, 1))`
+/// - `"next_1"` -> `Some((true, 1))`
+/// - anything else -> `None`
+pub(crate) fn parse_pod_replica_suffix(suffix: &str) -> Option<(bool, usize)> {
+    if let Some(rest) = suffix.strip_prefix("next_") {
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            return rest.parse::<usize>().ok().map(|idx| (true, idx));
+        }
+        return None;
+    }
+    if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
+        return suffix.parse::<usize>().ok().map(|idx| (false, idx));
+    }
+    None
+}
+
+pub async fn handle_fast_crash_event(
+    inst_id: &str,
+    suffix: Option<&str>,
+    state: &Arc<RwLock<DaemonState>>,
+) {
     // If this specific instance is updating, ignore crash restart (rollout manages container lifecycle)
     if is_instance_updating(state, inst_id) {
         return;
     }
 
+    let debounce_key = format!("{}:{}", inst_id, suffix.unwrap_or("main"));
     {
         let mut s = write_state(state);
         if s.restarting_instances.contains(inst_id) {
@@ -29,12 +51,12 @@ pub async fn handle_fast_crash_event(inst_id: &str, state: &Arc<RwLock<DaemonSta
             return;
         }
         let now = std::time::Instant::now();
-        if let Some(last) = s.last_crash_restart.get(inst_id)
+        if let Some(last) = s.last_crash_restart.get(&debounce_key)
             && (*last > now || now.duration_since(*last) < Duration::from_millis(2000))
         {
             return;
         }
-        s.last_crash_restart.insert(inst_id.to_string(), now);
+        s.last_crash_restart.insert(debounce_key, now);
     }
 
     let reg_lock = read_state(state).registry_lock.clone();
@@ -53,6 +75,144 @@ pub async fn handle_fast_crash_event(inst_id: &str, state: &Arc<RwLock<DaemonSta
 
     let policy = entry.restart_policy.as_deref().unwrap_or("on-failure");
     if policy == "no" || policy == "never" {
+        return;
+    }
+
+    // Individual pod-replica self-healing: when `mode: "pod"` with `count > 1` and a single
+    // replica container dies, respawn ONLY that replica while healthy siblings keep serving traffic.
+    if let Some(sfx) = suffix
+        && let Some((dead_is_next, idx)) = parse_pod_replica_suffix(sfx)
+        && let Some(ref sb) = entry.sandbox
+        && let Some(ref rep) = sb.replicas
+        && rep.mode == "pod"
+        && rep.count > 1
+        && idx < rep.count as usize
+    {
+        let procs = spawn_blocking(system::metrics::find_instance_processes_fast)
+            .await
+            .unwrap_or_default();
+
+        // Check if this dead container belongs to a drained old Blue generation.
+        let opposite_alive = procs.iter().any(|p| {
+            if !system::container::matches_instance_process(&p.command, inst_id, None) {
+                return false;
+            }
+            if let Some(live_sfx) =
+                system::container::extract_instance_suffix(&p.command, inst_id)
+                && let Some((live_is_next, _)) = parse_pod_replica_suffix(&live_sfx)
+            {
+                return live_is_next != dead_is_next;
+            }
+            false
+        });
+        if opposite_alive {
+            println!(
+                "[CRASH MONITOR] Ignoring exit of stale generation pod '{}_{}' (opposite generation is live).",
+                inst_id, sfx
+            );
+            return;
+        }
+
+        // Wait briefly to confirm this specific replica actually stopped.
+        let mut rep_still_alive = false;
+        for _ in 0..6 {
+            let cur = spawn_blocking(system::metrics::find_instance_processes_fast)
+                .await
+                .unwrap_or_default();
+            rep_still_alive = cur
+                .iter()
+                .any(|p| system::container::matches_instance_process(&p.command, inst_id, Some(sfx)));
+            if !rep_still_alive {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        if rep_still_alive {
+            return;
+        }
+
+        let sid = sb
+            .replica_sandboxes
+            .as_ref()
+            .and_then(|v| v.get(idx).copied())
+            .unwrap_or_else(|| sb.id.saturating_add(idx as u32));
+        let image = entry.resolved_image();
+        let cmd_parts: Vec<String> = if sb.command.is_empty() {
+            vec!["bash".to_string()]
+        } else {
+            sb.command.clone()
+        };
+
+        // Immediately mark this replica UNHEALTHY and reload ingress so traffic shifts to healthy siblings.
+        {
+            let _g = reg_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut fresh_reg = system::load_instance_registry();
+            if let Some(e) = fresh_reg.get_mut(inst_id) {
+                let mut hmap = e.replica_health.clone().unwrap_or_default();
+                hmap.insert(idx.to_string(), "UNHEALTHY".to_string());
+                let healthy_n = hmap
+                    .values()
+                    .filter(|v| v.eq_ignore_ascii_case("HEALTHY"))
+                    .count();
+                e.health_status = Some(if healthy_n > 0 {
+                    format!("DEGRADED ({}/{})", healthy_n, rep.count)
+                } else {
+                    "UNHEALTHY".to_string()
+                });
+                e.replica_health = Some(hmap);
+                let cloned = e.clone();
+                system::save_instance_registry(&fresh_reg);
+                system::notify_instance_service_state(
+                    inst_id,
+                    &cloned,
+                    system::IngressServiceState::Ready,
+                );
+            }
+        }
+
+        let eff_id = format!("{}_{}", inst_id, sfx);
+        let inst_id_owned = inst_id.to_string();
+        let sfx_owned = sfx.to_string();
+        println!(
+            "[CRASH RESTART] Pod replica '{}[{}]' (slot {}) died — respawning individual replica while siblings serve traffic.",
+            inst_id, idx, sid
+        );
+        system::container::log_aether_event(
+            inst_id,
+            &format!(
+                "[CRASH RESTART] Pod replica '{}[{}]' (slot {}) died — respawning individual replica while siblings serve traffic.",
+                inst_id, idx, sid
+            ),
+        );
+
+        let spawned = spawn_blocking(move || {
+            let cfg = system::load_daemon_config();
+            let tool = if cfg.runtime == "docker" {
+                "docker"
+            } else {
+                "podman"
+            };
+            let _ = std::process::Command::new(tool)
+                .args(["rm", "-f", &format!("aether-{}", eff_id)])
+                .status();
+            let _ = system::nftables::teardown_nftables_pod(&eff_id);
+            let _ = system::netlink::teardown_sandbox_network(&eff_id, sid);
+            system::spawn_pod_custom(
+                &inst_id_owned,
+                &image,
+                &cmd_parts,
+                Some(sid),
+                Some(&sfx_owned),
+                true,
+                Some(idx),
+            )
+        })
+        .await
+        .unwrap_or(false);
+
+        if spawned {
+            sync_instance_state(state).await;
+        }
         return;
     }
 
@@ -361,7 +521,7 @@ pub(crate) fn dispatch_container_event_line(line: &str, state: &Arc<RwLock<Daemo
         });
 
         if let Some(raw_name) = name
-            && let Some((inst_id, _suffix)) =
+            && let Some((inst_id, suffix)) =
                 system::container::extract_instance_id_from_container_name(raw_name)
         {
             let status = val
@@ -373,7 +533,7 @@ pub(crate) fn dispatch_container_event_line(line: &str, state: &Arc<RwLock<Daemo
             if status == "died" || status == "die" {
                 let state_clone = state.clone();
                 spawn(async move {
-                    handle_fast_crash_event(&inst_id, &state_clone).await;
+                    handle_fast_crash_event(&inst_id, suffix.as_deref(), &state_clone).await;
                 });
             }
         }
@@ -613,37 +773,14 @@ fn spawn_health_check_loop(
                     let base_port = system::select_primary_port(&sb.ports, hc.port);
                     let timeout = std::cmp::max(hc.timeout_seconds, 1) as u64;
                     let expected_status = hc.expected_status;
-                    let (_, container_ip) = system::get_sandbox_ips(sb.id);
 
-                    let replica_targets: Vec<(usize, String)> = if let Some(ref rep) = sb.replicas {
-                        let count = std::cmp::max(rep.count, 1) as usize;
-                        let step = rep.port_step;
-                        if count > 1 && rep.mode == "pod" {
-                            (0..count)
-                                .map(|idx| {
-                                    let s_id = sb
-                                        .replica_sandboxes
-                                        .as_ref()
-                                        .and_then(|sbxs| sbxs.get(idx).copied())
-                                        .unwrap_or(sb.id + idx as u32);
-                                    let (_, pod_ip) = system::get_sandbox_ips(s_id);
-                                    let port = base_port + (idx as u16 * step);
-                                    (idx, format!("http://{}:{}{}", pod_ip, port, hc.path))
-                                })
-                                .collect()
-                        } else if count > 1 && rep.mode == "process" {
-                            (0..count)
-                                .map(|idx| {
-                                    let port = base_port + (idx as u16 * step);
-                                    (idx, format!("http://{}:{}{}", container_ip, port, hc.path))
-                                })
-                                .collect()
-                        } else {
-                            vec![(0, format!("http://{}:{}{}", container_ip, base_port, hc.path))]
-                        }
-                    } else {
-                        vec![(0, format!("http://{}:{}{}", container_ip, base_port, hc.path))]
-                    };
+                    let replica_targets: Vec<(usize, String)> =
+                        system::resolve_replica_endpoints(sb, base_port)
+                            .into_iter()
+                            .map(|(idx, ip, port)| {
+                                (idx, format!("http://{}:{}{}", ip, port, hc.path))
+                            })
+                            .collect();
 
                     let inst_id_owned = inst_id.clone();
                     let mut rep_handles = Vec::with_capacity(replica_targets.len());
@@ -1576,5 +1713,17 @@ mod tests {
             vec!["alpha-line".to_string(), "beta-line".to_string()]
         );
         writer_handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_parse_pod_replica_suffix() {
+        assert_eq!(parse_pod_replica_suffix("0"), Some((false, 0)));
+        assert_eq!(parse_pod_replica_suffix("2"), Some((false, 2)));
+        assert_eq!(parse_pod_replica_suffix("next_1"), Some((true, 1)));
+        assert_eq!(parse_pod_replica_suffix("next_12"), Some((true, 12)));
+        assert_eq!(parse_pod_replica_suffix("next"), None);
+        assert_eq!(parse_pod_replica_suffix("main"), None);
+        assert_eq!(parse_pod_replica_suffix(""), None);
+        assert_eq!(parse_pod_replica_suffix("next_"), None);
     }
 }

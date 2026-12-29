@@ -635,9 +635,25 @@ pub fn start_pod(instance_id: &str, image: &str, command: &[String]) -> bool {
 
             all_ok
         } else {
+            let mut reg_update = load_instance_registry();
+            if let Some(e) = reg_update.get_mut(instance_id)
+                && let Some(ref mut s) = e.sandbox
+                && s.replica_sandboxes.is_some()
+            {
+                s.replica_sandboxes = None;
+                save_instance_registry(&reg_update);
+            }
             spawn_pod_custom(instance_id, image, command, None, None, true, None)
         }
     } else {
+        let mut reg_update = load_instance_registry();
+        if let Some(e) = reg_update.get_mut(instance_id)
+            && let Some(ref mut s) = e.sandbox
+            && s.replica_sandboxes.is_some()
+        {
+            s.replica_sandboxes = None;
+            save_instance_registry(&reg_update);
+        }
         spawn_pod_custom(instance_id, image, command, None, None, true, None)
     };
 

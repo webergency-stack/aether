@@ -401,33 +401,30 @@ pub async fn list_instances(processes: &[ProcessInfo]) -> Vec<InstanceInfo> {
             .as_ref()
             .and_then(|s| s.replica_sandboxes.clone());
         let replica_details = if let Some(ref rep) = replicas {
-            let count = rep.count;
-            let step = rep.port_step;
-            let base_port = entry
+            let is_process = rep.mode == "process" || rep.mode == "shared";
+            let endpoints = entry
                 .sandbox
                 .as_ref()
                 .map(|s| {
-                    crate::system::select_primary_port(
+                    let base_port = crate::system::select_primary_port(
                         &s.ports,
                         s.health_check.as_ref().and_then(|hc| hc.port),
-                    )
+                    );
+                    crate::system::resolve_replica_endpoints(s, base_port)
                 })
-                .unwrap_or(80);
+                .unwrap_or_default();
 
             let mut details = Vec::new();
-            for idx in 0..count as usize {
-                let port = base_port + (idx as u16 * step);
-                let (slot, ip) = if rep.mode == "pod" {
-                    let s_id = replica_sandboxes
-                        .as_ref()
-                        .and_then(|arr| arr.get(idx).copied())
-                        .unwrap_or(sandbox_id.unwrap_or(1) + idx as u32);
-                    let (_, pod_ip) = crate::system::utils::get_sandbox_ips(s_id);
-                    (Some(s_id), pod_ip)
+            for (idx, ip, port) in endpoints {
+                let slot = if is_process {
+                    Some(sandbox_id.unwrap_or(1))
                 } else {
-                    let s_id = sandbox_id.unwrap_or(1);
-                    let (_, pod_ip) = crate::system::utils::get_sandbox_ips(s_id);
-                    (Some(s_id), pod_ip)
+                    Some(
+                        replica_sandboxes
+                            .as_ref()
+                            .and_then(|arr| arr.get(idx).copied())
+                            .unwrap_or_else(|| sandbox_id.unwrap_or(1).saturating_add(idx as u32)),
+                    )
                 };
 
                 let mut rep_pid = None;
@@ -437,16 +434,17 @@ pub async fn list_instances(processes: &[ProcessInfo]) -> Vec<InstanceInfo> {
                 let mut found_cname = None;
 
                 let target_proc = matching_procs.iter().find(|p| {
-                    if rep.mode == "process" {
-                        let token_match = p.command.contains(&format!("aether-{}-{}", id, idx))
-                            || p.command.contains(&format!("aether-{}_next-{}", id, idx))
-                            || p.command.contains(&format!("WORKER_ID={}", idx))
-                            || p.command.contains(&format!("PORT={}", port));
+                    if is_process {
+                        let token_match = p.command.contains(&format!("aether-{}_next", id))
+                            || p.command.contains(&format!("aether-{}", id))
+                            || p.command.contains("aether-sandbox");
                         if token_match {
-                            if p.command.contains(&format!("aether-{}_next-{}", id, idx)) {
-                                found_cname = Some(format!("aether-{}_next-{}", id, idx));
+                            if p.command.contains(&format!("aether-{}_next", id))
+                                || p.command.contains("--suffix next")
+                            {
+                                found_cname = Some(format!("aether-{}_next", id));
                             } else {
-                                found_cname = Some(format!("aether-{}-{}", id, idx));
+                                found_cname = Some(format!("aether-{}", id));
                             }
                             return true;
                         }
@@ -467,13 +465,12 @@ pub async fn list_instances(processes: &[ProcessInfo]) -> Vec<InstanceInfo> {
                     false
                 });
 
-                let cname = found_cname.unwrap_or_else(|| {
-                    if rep.mode == "process" {
-                        format!("aether-{}-{}", id, idx)
-                    } else {
-                        format!("aether-{}_{}", id, idx)
-                    }
-                });
+                let cname = if is_process {
+                    let base = found_cname.unwrap_or_else(|| format!("aether-{}", id));
+                    format!("{} (worker #{})", base, idx)
+                } else {
+                    found_cname.unwrap_or_else(|| format!("aether-{}_{}", id, idx))
+                };
 
                 if let Some(tp) = target_proc {
                     rep_running = true;
@@ -481,7 +478,7 @@ pub async fn list_instances(processes: &[ProcessInfo]) -> Vec<InstanceInfo> {
                     let usage = get_pod_resource_usage(tp.pid, proc_slice);
                     rep_cpu = usage.0;
                     rep_rss = usage.2;
-                } else if status == "RUNNING" && rep.mode == "process" {
+                } else if status == "RUNNING" && is_process {
                     rep_running = true;
                 }
 

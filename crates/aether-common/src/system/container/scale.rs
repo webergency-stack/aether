@@ -22,33 +22,10 @@ pub(crate) fn probe_endpoints(
         &sb.ports,
         sb.health_check.as_ref().and_then(|hc| hc.port),
     );
-
-    if let Some(ref rep) = sb.replicas {
-        let count = std::cmp::max(rep.count, 1);
-        let step = rep.port_step;
-        if count > 1 && rep.mode == "pod" {
-            return (0..count)
-                .map(|idx| {
-                    let sid = sb
-                        .replica_sandboxes
-                        .as_ref()
-                        .and_then(|ids| ids.get(idx as usize).copied())
-                        .unwrap_or(sb.id + idx);
-                    let (_, ip) = get_sandbox_ips(sid);
-                    (ip, base_port + (idx as u16 * step))
-                })
-                .collect();
-        }
-        if count > 1 && rep.mode == "process" {
-            let (_, ip) = get_sandbox_ips(sb.id);
-            return (0..count)
-                .map(|idx| (ip.clone(), base_port + (idx as u16 * step)))
-                .collect();
-        }
-    }
-
-    let (_, ip) = get_sandbox_ips(sb.id);
-    vec![(ip, base_port)]
+    crate::system::resolve_replica_endpoints(sb, base_port)
+        .into_iter()
+        .map(|(_, ip, port)| (ip, port))
+        .collect()
 }
 
 pub fn sync_ingress_upstream_health(instance_id: &str) {
@@ -247,17 +224,17 @@ pub fn rollout_pod_blue_green(
             }
             let endpoints = sids
                 .iter()
-                .enumerate()
-                .map(|(idx, &sid)| {
+                .map(|&sid| {
                     let (_, ip) = get_sandbox_ips(sid);
-                    (ip, base_port + (idx as u16 * step))
+                    (ip, base_port)
                 })
                 .collect();
             (sids, endpoints)
-        } else if count > 1 && rep.mode == "process" {
+        } else if count > 1 && (rep.mode == "process" || rep.mode == "shared") {
+            let eff_step = if step == 0 { 1 } else { step };
             let (_, ip) = get_sandbox_ips(candidate_sandbox_id);
             let endpoints = (0..count)
-                .map(|idx| (ip.clone(), base_port + (idx as u16 * step)))
+                .map(|idx| (ip.clone(), base_port.saturating_add(idx as u16 * eff_step)))
                 .collect();
             (vec![candidate_sandbox_id], endpoints)
         } else {
@@ -440,7 +417,11 @@ pub fn rollout_pod_blue_green(
 
             if let Some(ref mut s) = e.sandbox {
                 s.id = candidate_sandbox_id;
-                s.replica_sandboxes = Some(cand_sandbox_ids.clone());
+                s.replica_sandboxes = if cand_sandbox_ids.len() > 1 {
+                    Some(cand_sandbox_ids.clone())
+                } else {
+                    None
+                };
             }
             e.enabled = true;
             e.events.started = Some(now_iso.clone());

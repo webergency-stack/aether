@@ -1,7 +1,8 @@
 use crate::terminal::confirm::{self, ConfirmKind, ConfirmResult};
 use crate::terminal::forms::{
     ActiveForm, CreateInstanceForm, CreateInstanceFormField, FormField, FormKeyResult, FormModel,
-    OrganizationForm, RegistryForm, SettingsForm, UpdateInstanceForm, handle_click_field_generic,
+    OrganizationForm, RegistryForm, ScaleForm, SettingsForm, UpdateInstanceForm,
+    handle_click_field_generic,
 };
 use crate::terminal::{
     ClickAction, ContextMenu, ContextMenuOption, InstanceAction, InstanceTab, MenuColor,
@@ -267,6 +268,9 @@ impl TerminalManager {
                         ActiveForm::PortVariables(f) => {
                             handle_click_field_generic(f, idx, click_x, start_x)
                         }
+                        ActiveForm::Scale(f) => {
+                            handle_click_field_generic(f, idx, click_x, start_x)
+                        }
                     }
                 }
                 if should_fetch_versions {
@@ -378,6 +382,9 @@ impl TerminalManager {
                             self.execute_save_port_editor(&pe);
                         }
                         ActiveForm::PortVariables(vars) => self.submit_port_variables(vars),
+                        ActiveForm::Scale(sf) => {
+                            self.execute_scale_instance(&sf);
+                        }
                     }
                 }
             }
@@ -1195,6 +1202,9 @@ impl TerminalManager {
                             self.execute_save_port_editor(&pe);
                         }
                         ActiveForm::PortVariables(vars) => self.submit_port_variables(vars),
+                        ActiveForm::Scale(sf) => {
+                            self.execute_scale_instance(&sf);
+                        }
                     }
                     return false;
                 }
@@ -1359,6 +1369,22 @@ impl TerminalManager {
                 {
                     self.is_filter_mode = true;
                     self.filter_query.clear();
+                }
+            }
+            KeyCode::Char('S') => {
+                if self.view_mode == ViewMode::Instances
+                    && let Some(instance) = self.instances.get(self.selected_instance_index)
+                {
+                    let rep = instance.replicas.as_ref();
+                    let count = rep.map(|r| r.count).unwrap_or(1);
+                    let mode = rep.map(|r| r.mode.as_str()).unwrap_or("process");
+                    let step = rep.map(|r| r.port_step).unwrap_or(1);
+                    self.active_form = Some(ActiveForm::Scale(ScaleForm::new(
+                        &instance.id,
+                        count,
+                        mode,
+                        step,
+                    )));
                 }
             }
             KeyCode::Char('s') => {

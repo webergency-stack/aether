@@ -2650,14 +2650,19 @@ pub struct ScaleInstancePayload {
     pub id: String,
     pub count: u32,
     pub mode: Option<String>,
+    pub port_step: Option<u16>,
 }
 
 impl FromJson for ScaleInstancePayload {
     fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
+        let port_step = val
+            .get_as_opt::<u16>("portStep")?
+            .or(val.get_as_opt::<u16>("port_step")?);
         Ok(ScaleInstancePayload {
             id: val.get_as("id")?,
             count: val.get_or_default("count"),
             mode: val.get_as_opt("mode")?,
+            port_step,
         })
     }
 }
@@ -2669,10 +2674,39 @@ pub struct ScaleQuery {
 
 impl FromJson for ScaleQuery {
     fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
-        Ok(ScaleQuery {
-            stream: val.get_as_opt("stream")?,
-        })
+        let stream = match val.get("stream") {
+            Some(ConfigValue::Bool(b)) => Some(*b),
+            Some(ConfigValue::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" => Some(true),
+                "false" | "0" | "no" => Some(false),
+                _ => None,
+            },
+            Some(ConfigValue::Null) | None => None,
+            _ => None,
+        };
+        Ok(ScaleQuery { stream })
     }
+}
+
+fn restore_scale_snapshot(
+    reg_lock: &Arc<std::sync::Mutex<()>>,
+    id: &str,
+    prev_replicas: Option<system::ReplicasConfig>,
+    prev_config_json: Option<String>,
+) {
+    let _g = reg_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut registry = system::load_instance_registry();
+    if let Some(entry) = registry.get_mut(id)
+        && let Some(ref mut sb) = entry.sandbox
+    {
+        sb.replicas = prev_replicas;
+        system::save_instance_registry(&registry);
+    }
+    let config_path = system::get_instances_path().join(id).join("config.json");
+    if let Some(prev_cfg) = prev_config_json {
+        let _ = std::fs::write(&config_path, prev_cfg);
+    }
+    system::notify_ingress_reload();
 }
 
 pub async fn handle_scale_instance(
@@ -2686,6 +2720,18 @@ pub async fn handle_scale_instance(
             Json(ActionResponse {
                 success: false,
                 error: Some("Replica count must be between 1 and 32".to_string()),
+            }),
+        )
+            .into_response();
+    }
+    if let Some(step) = payload.port_step
+        && !(1..=100).contains(&step)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ActionResponse {
+                success: false,
+                error: Some("Port step must be between 1 and 100".to_string()),
             }),
         )
             .into_response();
@@ -2705,12 +2751,28 @@ pub async fn handle_scale_instance(
         }
     };
 
+    if !try_mark_instance_updating(&state, &id) {
+        return (
+            StatusCode::CONFLICT,
+            Json(ActionResponse {
+                success: false,
+                error: Some(format!(
+                    "An update or scale operation is already in progress for '{}'",
+                    id
+                )),
+            }),
+        )
+            .into_response();
+    }
+
     let reg_lock = read_state(&state).registry_lock.clone();
+    let reg_lock_prep = reg_lock.clone();
     let id_for_scale = id.clone();
     let mode_req = payload.mode.clone();
     let count_for_scale = payload.count;
+    let step_req = payload.port_step;
     let scale_prep = spawn_blocking(move || {
-        let _g = reg_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = reg_lock_prep.lock().unwrap_or_else(|e| e.into_inner());
         let mut registry = system::load_instance_registry();
         let entry = match registry.get_mut(&id_for_scale) {
             Some(e) => e,
@@ -2750,7 +2812,11 @@ pub async fn handle_scale_instance(
                 .unwrap_or_else(|| "process".to_string()),
         };
 
-        let port_step = sb.replicas.as_ref().map(|r| r.port_step).unwrap_or(1);
+        let prev_replicas = sb.replicas.clone();
+        let port_step = step_req
+            .or_else(|| sb.replicas.as_ref().map(|r| r.port_step))
+            .filter(|&s| s > 0)
+            .unwrap_or(1);
         let hash = sb.replicas.as_ref().and_then(|r| r.hash.clone());
 
         sb.replicas = Some(system::ReplicasConfig {
@@ -2763,9 +2829,14 @@ pub async fn handle_scale_instance(
         let image = entry.resolved_image();
         let instances_path = system::get_instances_path();
         let config_path = instances_path.join(&id_for_scale).join("config.json");
+        let prev_config_json = if config_path.exists() {
+            std::fs::read_to_string(&config_path).ok()
+        } else {
+            None
+        };
         if config_path.exists()
-            && let Ok(content) = std::fs::read_to_string(&config_path)
-            && let Ok(mut config_val) = json_engine::from_str::<ConfigValue>(&content)
+            && let Some(ref content) = prev_config_json
+            && let Ok(mut config_val) = json_engine::from_str::<ConfigValue>(content)
             && let ConfigValue::Object(ref mut obj) = config_val
         {
             obj.remove("variables");
@@ -2780,13 +2851,14 @@ pub async fn handle_scale_instance(
             let _ = std::fs::write(&config_path, json_engine::to_string_pretty(&config_val));
         }
         system::save_instance_registry(&registry);
-        Ok((mode, image))
+        Ok((mode, image, prev_replicas, prev_config_json))
     })
     .await;
 
-    let (mode, image) = match scale_prep {
-        Ok(Ok(pair)) => pair,
+    let (mode, image, prev_replicas, prev_config_json) = match scale_prep {
+        Ok(Ok(quad)) => quad,
         Ok(Err((status, err))) => {
+            unmark_instance_updating(&state, &id);
             return (
                 status,
                 Json(ActionResponse {
@@ -2797,6 +2869,7 @@ pub async fn handle_scale_instance(
                 .into_response();
         }
         Err(e) => {
+            unmark_instance_updating(&state, &id);
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ActionResponse {
@@ -2814,6 +2887,7 @@ pub async fn handle_scale_instance(
         .any(|p| system::container::matches_instance_process(&p.command, &id, None));
 
     if !is_running {
+        unmark_instance_updating(&state, &id);
         system::notify_ingress_reload();
         system::log_audit(
             "INSTANCE_SCALE",
@@ -2915,6 +2989,7 @@ pub async fn handle_scale_instance(
                 let mut s = write_state(&state_task);
                 s.restarting_instances.remove(&id);
             }
+            unmark_instance_updating(&state_task, &id);
 
             match res {
                 Ok(Ok(())) => {
@@ -2974,6 +3049,7 @@ pub async fn handle_scale_instance(
                     let _ = tx.send(json!({ "success": true }).to_string());
                 }
                 Ok(Err(e)) => {
+                    restore_scale_snapshot(&reg_lock, &id, prev_replicas, prev_config_json);
                     broadcast_event(
                         &state_task,
                         DaemonEvent::InstanceStatusChanged {
@@ -3004,6 +3080,7 @@ pub async fn handle_scale_instance(
                     let _ = tx.send(json!({ "success": false, "error": e }).to_string());
                 }
                 Err(e) => {
+                    restore_scale_snapshot(&reg_lock, &id, prev_replicas, prev_config_json);
                     broadcast_event(
                         &state_task,
                         DaemonEvent::InstanceStatusChanged {
@@ -3043,6 +3120,7 @@ pub async fn handle_scale_instance(
             let mut s = write_state(&state);
             s.restarting_instances.remove(&id);
         }
+        unmark_instance_updating(&state, &id);
 
         match res {
             Ok(Ok(())) => {
@@ -3096,6 +3174,7 @@ pub async fn handle_scale_instance(
                 .into_response()
             }
             Ok(Err(e)) => {
+                restore_scale_snapshot(&reg_lock, &id, prev_replicas, prev_config_json);
                 broadcast_event(
                     &state,
                     DaemonEvent::InstanceStatusChanged {
@@ -3122,6 +3201,7 @@ pub async fn handle_scale_instance(
                 .into_response()
             }
             Err(e) => {
+                restore_scale_snapshot(&reg_lock, &id, prev_replicas, prev_config_json);
                 broadcast_event(
                     &state,
                     DaemonEvent::InstanceStatusChanged {
@@ -3904,5 +3984,35 @@ mod port_validation_tests {
         assert!(validate_port_bindings(&HashMap::from([("0".to_string(), "a.b".to_string())])).is_err());
         assert!(validate_port_bindings(&HashMap::from([("70000".to_string(), "a.b".to_string())])).is_err());
         assert!(validate_port_bindings(&HashMap::from([("abc".to_string(), "a.b".to_string())])).is_err());
+    }
+
+    #[test]
+    fn scale_query_and_payload_parse_string_bool_and_port_step() {
+        use super::{ScaleInstancePayload, ScaleQuery};
+        use webergency_stack_core::codec::FromJson;
+        use webergency_stack_core::json;
+
+        let q1 = ScaleQuery::from_json(&json!({ "stream": "true" })).unwrap();
+        assert_eq!(q1.stream, Some(true));
+        let q2 = ScaleQuery::from_json(&json!({ "stream": "false" })).unwrap();
+        assert_eq!(q2.stream, Some(false));
+        let q3 = ScaleQuery::from_json(&json!({ "stream": true })).unwrap();
+        assert_eq!(q3.stream, Some(true));
+
+        let p1 = ScaleInstancePayload::from_json(&json!({
+            "id": "app3",
+            "count": 3,
+            "mode": "process",
+            "portStep": 2
+        }))
+        .unwrap();
+        assert_eq!(p1.port_step, Some(2));
+        let p2 = ScaleInstancePayload::from_json(&json!({
+            "id": "app3",
+            "count": 3,
+            "port_step": 5
+        }))
+        .unwrap();
+        assert_eq!(p2.port_step, Some(5));
     }
 }

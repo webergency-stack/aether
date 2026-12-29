@@ -1854,6 +1854,165 @@ impl Form for PortEditorForm {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScaleForm {
+    pub instance_id: String,
+    pub count: InputField,
+    pub count_error: Option<String>,
+    pub mode: SelectField,
+    pub port_step: InputField,
+    pub port_step_error: Option<String>,
+    pub active_index: usize,
+}
+
+impl ScaleForm {
+    pub const MODE_OPTIONS: &'static [&'static str] = &[
+        "process (1 container, N workers)",
+        "pod (N containers, 1 worker each)",
+    ];
+
+    pub fn new(instance_id: &str, count: u32, mode: &str, port_step: u16) -> Self {
+        let default_mode = if mode.eq_ignore_ascii_case("pod") {
+            Self::MODE_OPTIONS[1]
+        } else {
+            Self::MODE_OPTIONS[0]
+        };
+        let options = Self::MODE_OPTIONS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect::<Vec<_>>();
+        Self {
+            instance_id: instance_id.to_string(),
+            count: InputField::new(std::cmp::max(count, 1).to_string()),
+            count_error: None,
+            mode: SelectField::new(options, default_mode),
+            port_step: InputField::new(std::cmp::max(port_step, 1).to_string()),
+            port_step_error: None,
+            active_index: 0,
+        }
+    }
+
+    pub fn selected_count(&self) -> u32 {
+        self.count.value.trim().parse::<u32>().unwrap_or(1)
+    }
+
+    pub fn selected_mode(&self) -> &'static str {
+        if self.mode.selected_idx == 1 {
+            "pod"
+        } else {
+            "process"
+        }
+    }
+
+    pub fn selected_port_step(&self) -> u16 {
+        self.port_step.value.trim().parse::<u16>().unwrap_or(1)
+    }
+
+    pub fn validate(&mut self) -> bool {
+        let mut ok = true;
+        match self.count.value.trim().parse::<u32>() {
+            Ok(n) if (1..=32).contains(&n) => self.count_error = None,
+            _ => {
+                self.count_error = Some("Must be an integer between 1 and 32".to_string());
+                ok = false;
+            }
+        }
+        match self.port_step.value.trim().parse::<u16>() {
+            Ok(n) if (1..=100).contains(&n) => self.port_step_error = None,
+            _ => {
+                self.port_step_error = Some("Must be an integer between 1 and 100".to_string());
+                ok = false;
+            }
+        }
+        ok
+    }
+
+    pub fn clear_error_at(&mut self, index: usize) {
+        match index {
+            0 => self.count_error = None,
+            2 => self.port_step_error = None,
+            _ => {}
+        }
+    }
+
+    pub fn to_modal_spec(&self, display_name: &str) -> FormModalSpec<ClickAction> {
+        let is_submit = self.active_index == 3;
+        let is_cancel = self.active_index == 4;
+        let mut items = vec![
+            FormModalItem::info(format!(
+                "  Instance: {}  (Zero-downtime Blue-Green cutover)",
+                display_name
+            )),
+            FormModalItem::input(0, "  Replica Count (1-32):    ", &self.count, 10, self.active_index == 0),
+        ];
+        if let Some(ref err) = self.count_error {
+            items.push(FormModalItem::info(format!("    ! {}", err)));
+        }
+        items.push(FormModalItem::select(
+            1,
+            "  Mode:                    ",
+            &self.mode,
+            38,
+            self.active_index == 1,
+            2,
+        ));
+        items.push(FormModalItem::input(
+            2,
+            "  Port Step (process):     ",
+            &self.port_step,
+            10,
+            self.active_index == 2,
+        ));
+        if let Some(ref err) = self.port_step_error {
+            items.push(FormModalItem::info(format!("    ! {}", err)));
+        }
+        items.push(FormModalItem::info(
+            "  [Enter/Tab] Next  [Space] Dropdown  [Esc] Cancel",
+        ));
+        build_modal_spec(74, " SCALE REPLICAS ", items, false, is_submit, is_cancel)
+    }
+}
+
+impl FormModel for ScaleForm {
+    fn field_count(&self) -> usize {
+        5
+    }
+
+    fn active_index(&self) -> usize {
+        self.active_index
+    }
+
+    fn set_active_index(&mut self, index: usize) {
+        self.active_index = index.min(4);
+    }
+
+    fn field_at_mut(&mut self, index: usize) -> FormField<'_> {
+        match index {
+            0 => FormField::Input(&mut self.count),
+            1 => FormField::Select(&mut self.mode),
+            _ => FormField::Input(&mut self.port_step),
+        }
+    }
+
+    fn open_dropdown(&mut self) -> Option<&mut SelectField> {
+        if self.mode.is_open {
+            Some(&mut self.mode)
+        } else {
+            None
+        }
+    }
+}
+
+impl Form for ScaleForm {
+    fn validate_form(&mut self) -> bool {
+        self.validate()
+    }
+
+    fn clear_error_at(&mut self, index: usize) {
+        ScaleForm::clear_error_at(self, index);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveForm {
     Settings(SettingsForm),
     Registry(RegistryForm),
@@ -1864,6 +2023,7 @@ pub enum ActiveForm {
     EnvEditor(EnvEditorForm),
     PortEditor(PortEditorForm),
     PortVariables(PortVariablesForm),
+    Scale(ScaleForm),
 }
 
 fn map_key_result<T, F: FnOnce(T) -> ActiveForm>(
@@ -1889,6 +2049,7 @@ impl ActiveForm {
             ActiveForm::EnvEditor(_) => true,
             ActiveForm::PortEditor(_) => true,
             ActiveForm::PortVariables(f) => f.validate(),
+            ActiveForm::Scale(f) => f.validate(),
         }
     }
 
@@ -1903,6 +2064,7 @@ impl ActiveForm {
             ActiveForm::EnvEditor(_) => {}
             ActiveForm::PortEditor(_) => {}
             ActiveForm::PortVariables(f) => f.clear_error_at(index),
+            ActiveForm::Scale(f) => f.clear_error_at(index),
         }
     }
 
@@ -1931,6 +2093,10 @@ impl ActiveForm {
                 Some(f.to_modal_spec(&display_name))
             }
             ActiveForm::PortVariables(f) => {
+                let display_name = mgr.format_instance_display_name(&f.instance_id);
+                Some(f.to_modal_spec(&display_name))
+            }
+            ActiveForm::Scale(f) => {
                 let display_name = mgr.format_instance_display_name(&f.instance_id);
                 Some(f.to_modal_spec(&display_name))
             }
@@ -2004,6 +2170,9 @@ impl ActiveForm {
             ActiveForm::PortVariables(f) => {
                 map_key_result(handle_key_form_generic(f, key), ActiveForm::PortVariables)
             }
+            ActiveForm::Scale(f) => {
+                map_key_result(handle_key_form_generic(f, key), ActiveForm::Scale)
+            }
         }
     }
 }
@@ -2020,6 +2189,7 @@ impl FormModel for ActiveForm {
             ActiveForm::EnvEditor(f) => f.field_count(),
             ActiveForm::PortEditor(f) => f.field_count(),
             ActiveForm::PortVariables(f) => f.field_count(),
+            ActiveForm::Scale(f) => f.field_count(),
         }
     }
 
@@ -2034,6 +2204,7 @@ impl FormModel for ActiveForm {
             ActiveForm::EnvEditor(f) => f.active_index(),
             ActiveForm::PortEditor(f) => f.active_index(),
             ActiveForm::PortVariables(f) => f.active_index(),
+            ActiveForm::Scale(f) => f.active_index(),
         }
     }
 
@@ -2048,6 +2219,7 @@ impl FormModel for ActiveForm {
             ActiveForm::EnvEditor(f) => f.set_active_index(index),
             ActiveForm::PortEditor(f) => f.set_active_index(index),
             ActiveForm::PortVariables(f) => f.set_active_index(index),
+            ActiveForm::Scale(f) => f.set_active_index(index),
         }
     }
 
@@ -2062,6 +2234,7 @@ impl FormModel for ActiveForm {
             ActiveForm::EnvEditor(f) => f.field_at_mut(index),
             ActiveForm::PortEditor(f) => f.field_at_mut(index),
             ActiveForm::PortVariables(f) => f.field_at_mut(index),
+            ActiveForm::Scale(f) => f.field_at_mut(index),
         }
     }
 
@@ -2076,6 +2249,7 @@ impl FormModel for ActiveForm {
             ActiveForm::EnvEditor(f) => f.open_dropdown(),
             ActiveForm::PortEditor(f) => f.open_dropdown(),
             ActiveForm::PortVariables(f) => f.open_dropdown(),
+            ActiveForm::Scale(f) => f.open_dropdown(),
         }
     }
 }
@@ -2453,5 +2627,29 @@ mod tests {
         assert_eq!(saved.get("3002").map(String::as_str), Some("app2.staging.ramp.global"));
         assert_eq!(saved.get("3012").map(String::as_str), Some(""));
         assert!(!saved.contains_key("3099"));
+    }
+
+    #[test]
+    fn test_scale_form_validation_and_payload() {
+        let mut form = ScaleForm::new("app3", 3, "pod", 2);
+        assert_eq!(form.selected_count(), 3);
+        assert_eq!(form.selected_mode(), "pod");
+        assert_eq!(form.selected_port_step(), 2);
+        assert!(form.validate());
+
+        form.count.value = "0".to_string();
+        assert!(!form.validate());
+        assert!(form.count_error.is_some());
+        form.clear_error_at(0);
+        assert!(form.count_error.is_none());
+
+        form.count.value = "4".to_string();
+        form.port_step.value = "101".to_string();
+        assert!(!form.validate());
+        assert!(form.port_step_error.is_some());
+        form.port_step.value = "1".to_string();
+        form.mode.selected_idx = 0;
+        assert!(form.validate());
+        assert_eq!(form.selected_mode(), "process");
     }
 }

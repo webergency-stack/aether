@@ -1602,6 +1602,7 @@ impl DaemonClient {
         id: &str,
         count: u32,
         mode: Option<&str>,
+        port_step: Option<u16>,
         on_progress: F,
     ) -> Result<(), String>
     where
@@ -1616,6 +1617,9 @@ impl DaemonClient {
         });
         if let Some(m) = mode {
             body["mode"] = m.to_json();
+        }
+        if let Some(step) = port_step {
+            body["portStep"] = step.to_json();
         }
         self.post_ndjson_progress(
             "/api/instance/scale?stream=true",
