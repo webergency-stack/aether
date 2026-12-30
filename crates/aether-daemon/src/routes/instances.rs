@@ -178,10 +178,15 @@ pub async fn handle_start(
     let id_for_task = id.clone();
     let img_for_task = image.clone();
     let cmd_for_task = command.clone();
+    system::log_aether_event(&id, "[START] Start requested via API.");
     let success =
         spawn_blocking(move || system::start_pod(&id_for_task, &img_for_task, &cmd_for_task))
             .await
             .unwrap_or(false);
+
+    if !success {
+        system::log_aether_event(&id, "[START] Start failed.");
+    }
 
     system::log_audit(
         "INSTANCE_START",
@@ -420,7 +425,7 @@ pub async fn handle_stop(
                             system::notify_ingress_reload();
                             system::log_aether_event(
                                 &inst_id_task,
-                                "Pure static site stopped (aether-ingress reload signaled).",
+                                "[STOP] Pure static site stopped (aether-ingress reload signaled).",
                             );
                         }
                         count
@@ -455,6 +460,7 @@ pub async fn handle_stop(
     };
 
     if !instance_id.is_empty() {
+        system::log_aether_event(&instance_id, "[STOP] Stop requested via API.");
         let inst_id_task = instance_id.clone();
         let reg_lock_task = reg_lock.clone();
         let _ = spawn_blocking(move || {
@@ -605,6 +611,14 @@ pub async fn handle_kill(
 
     match check_and_kill {
         Ok(Ok(success)) => {
+            if let Some(ref inst_id) = instance_id_audit
+                && !inst_id.is_empty()
+            {
+                system::log_aether_event(
+                    inst_id,
+                    &format!("[KILL] Force kill requested (pid={}, success={})", pid, success),
+                );
+            }
             system::log_audit(
                 "PROCESS_KILL",
                 "client",
@@ -873,13 +887,16 @@ pub async fn handle_post_instance_config_raw(
         let previous = std::fs::read_to_string(&path).ok();
         match system::write_file_atomic_with_mode(&path, &sanitized_content, 0o600) {
             Ok(_) => match system::resolve_instance_sandbox_config(&id) {
-                Ok(_) => (
-                    StatusCode::OK,
-                    ActionResponse {
-                        success: true,
-                        error: None,
-                    },
-                ),
+                Ok(_) => {
+                    system::log_aether_event(&id, "[CONFIG] Updated instance config.json");
+                    (
+                        StatusCode::OK,
+                        ActionResponse {
+                            success: true,
+                            error: None,
+                        },
+                    )
+                }
                 Err(e) => {
                     if let Some(prev) = previous {
                         let _ = system::write_file_atomic_with_mode(&path, &prev, 0o600);
@@ -994,6 +1011,11 @@ pub async fn handle_post_instance_env_raw(
         }
 
         let _ = system::resolve_instance_sandbox_config(&id);
+
+        system::log_aether_event(
+            &id,
+            &format!("[ENV] Updated environment variables ({} keys)", variables.len()),
+        );
 
         system::log_audit(
             "INSTANCE_ENV_UPDATE",
@@ -2063,6 +2085,14 @@ async fn set_instance_enabled(
             entry.enabled = enabled;
             let count = registry.len();
             system::save_instance_registry(&registry);
+            system::log_aether_event(
+                &id_for_task,
+                if enabled {
+                    "[ENABLE] Instance enabled."
+                } else {
+                    "[DISABLE] Instance disabled."
+                },
+            );
             Ok(count)
         } else {
             Err(format!("Instance {} not found", id_for_task))
@@ -2262,6 +2292,12 @@ pub async fn handle_restart_instance(
         let guard = read_state(&state);
         guard.event_tx.clone()
     };
+
+    let restart_strategy = if use_blue_green { "blue-green" } else { "hard" };
+    system::log_aether_event(
+        &id,
+        &format!("[RESTART] Restart requested (strategy={})", restart_strategy),
+    );
 
     if use_blue_green {
         println!(
@@ -2859,6 +2895,16 @@ pub async fn handle_scale_instance(
             .into_response();
     }
 
+    system::log_aether_event(
+        &id,
+        &format!(
+            "[SCALE] Scaling requested (count={}, mode={}, strategy={})",
+            payload.count,
+            payload.mode.as_deref().unwrap_or("keep"),
+            payload.strategy.as_deref().unwrap_or("keep")
+        ),
+    );
+
     let reg_lock = read_state(&state).registry_lock.clone();
     let reg_lock_prep = reg_lock.clone();
     let id_for_scale = id.clone();
@@ -3387,19 +3433,39 @@ pub async fn handle_scale_instance(
     }
 }
 
+fn resolve_log_filename(source: Option<&str>) -> Result<(&'static str, bool), String> {
+    match source.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("instance") | Some("process") => Ok(("instance.log", false)),
+        Some("aether") | Some("management") => Ok(("aether.log", true)),
+        Some(other) => Err(format!(
+            "Invalid log source '{}'; expected 'instance' or 'aether'",
+            other
+        )),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct InstanceLogsPayload {
     pub id: String,
     pub limit: Option<usize>,
     pub replica: Option<usize>,
+    pub source: Option<String>,
 }
 
 impl FromJson for InstanceLogsPayload {
     fn from_json(val: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
+        let source = val
+            .get_flexible("source")
+            .or_else(|| val.get_flexible("logType"))
+            .or_else(|| val.get_flexible("log_type"))
+            .or_else(|| val.get_flexible("type"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
         Ok(InstanceLogsPayload {
             id: val.get_as("id")?,
             limit: val.get_as_opt("limit")?,
             replica: val.get_as_opt("replica")?,
+            source,
         })
     }
 }
@@ -3441,13 +3507,28 @@ pub async fn handle_instance_logs(Json(payload): Json<InstanceLogsPayload>) -> R
         }
     };
 
+    let (filename, is_aether) = match resolve_log_filename(payload.source.as_deref()) {
+        Ok(pair) => pair,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ActionResponseWithLogs {
+                    success: false,
+                    error: Some(err),
+                    logs: None,
+                }),
+            )
+                .into_response();
+        }
+    };
+
     let limit = payload.limit.unwrap_or(20000);
-    let replica = payload.replica;
+    let replica = if is_aether { None } else { payload.replica };
 
     let res = spawn_blocking(move || {
         let config = system::load_daemon_config();
         let instances_path = std::path::Path::new(&config.instances_path);
-        let log_path = instances_path.join(&id).join("instance.log");
+        let log_path = instances_path.join(&id).join(filename);
 
         if !log_path.exists() {
             return Err("Log file does not exist".to_string());
@@ -3485,12 +3566,21 @@ pub async fn handle_instance_logs(Json(payload): Json<InstanceLogsPayload>) -> R
 
 pub struct LogsStreamQuery {
     pub replica: Option<usize>,
+    pub source: Option<String>,
 }
 
 impl FromJson for LogsStreamQuery {
     fn from_json(value: &ConfigValue) -> Result<Self, webergency_stack_core::error::CodecError> {
+        let source = value
+            .get_flexible("source")
+            .or_else(|| value.get_flexible("type"))
+            .or_else(|| value.get_flexible("log_type"))
+            .or_else(|| value.get_flexible("logType"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
         Ok(Self {
             replica: value.get_as_opt("replica")?,
+            source,
         })
     }
 }
@@ -3507,11 +3597,23 @@ pub async fn handle_instance_logs_stream(
         }
     };
 
+    let (filename, is_aether) = match resolve_log_filename(query.source.as_deref()) {
+        Ok(pair) => pair,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "success": false, "error": err })),
+            )
+                .into_response();
+        }
+    };
+
     let cancel_token = read_state(&state).cancel_token.clone();
     let config = system::load_daemon_config();
     let instances_path = std::path::Path::new(&config.instances_path);
-    let log_path = instances_path.join(&resolved_id).join("instance.log");
-    create_log_stream_filtered(log_path, query.replica, cancel_token)
+    let log_path = instances_path.join(&resolved_id).join(filename);
+    let replica = if is_aether { None } else { query.replica };
+    create_log_stream_filtered(log_path, replica, cancel_token)
         .await
         .into_response()
 }
@@ -4115,6 +4217,21 @@ pub async fn handle_update_instance_ports(
 
     match res {
         Ok(Ok(saved_ports)) => {
+            let mut port_summary: Vec<String> = saved_ports
+                .iter()
+                .map(|(k, v)| {
+                    if v.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{}={}", k, v)
+                    }
+                })
+                .collect();
+            port_summary.sort();
+            system::log_aether_event(
+                &id,
+                &format!("[PORTS] Updated port bindings: {}", port_summary.join(", ")),
+            );
             sync_instance_state(&state).await;
             Json(json!({
                 "success": true,
@@ -4213,5 +4330,17 @@ mod port_validation_tests {
         }))
         .unwrap();
         assert_eq!(p5.hash, Some(None));
+    }
+
+    #[test]
+    fn resolve_log_filename_accepts_instance_and_aether_and_rejects_invalid() {
+        use super::resolve_log_filename;
+        assert_eq!(resolve_log_filename(None).unwrap(), ("instance.log", false));
+        assert_eq!(resolve_log_filename(Some("")).unwrap(), ("instance.log", false));
+        assert_eq!(resolve_log_filename(Some("instance")).unwrap(), ("instance.log", false));
+        assert_eq!(resolve_log_filename(Some("process")).unwrap(), ("instance.log", false));
+        assert_eq!(resolve_log_filename(Some("aether")).unwrap(), ("aether.log", true));
+        assert_eq!(resolve_log_filename(Some("management")).unwrap(), ("aether.log", true));
+        assert!(resolve_log_filename(Some("bogus")).is_err());
     }
 }

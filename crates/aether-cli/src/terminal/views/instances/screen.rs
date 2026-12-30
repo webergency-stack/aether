@@ -243,12 +243,12 @@ pub fn build_right_pane(
             },
             SubTabItem {
                 key: "3".to_string(),
-                label: "INSTANCE LOG".to_string(),
+                label: "PROCESS LOG".to_string(),
                 active: mgr.selected_instance_tab == InstanceTab::InstanceLog,
                 on_click: ClickAction::SelectInstanceTab(InstanceTab::InstanceLog),
             },
             SubTabItem {
-                key: "a".to_string(),
+                key: "4".to_string(),
                 label: "AETHER LOG".to_string(),
                 active: mgr.selected_instance_tab == InstanceTab::AetherLog,
                 on_click: ClickAction::SelectInstanceTab(InstanceTab::AetherLog),
@@ -601,12 +601,15 @@ pub fn build_right_pane(
         InstanceTab::InstanceLog => {
             let (filtered_logs, match_count) =
                 filter_and_highlight_log_lines(&mgr.instance_log_lines, &mgr.filter_query);
-            if !mgr.filter_query.is_empty() {
-                body_lines.push(format!(
-                    "\x1b[1;33m[Regex: {} ({} matches)]\x1b[0m \x1b[90m(Press Esc to clear, / to edit)\x1b[0m",
+            let hdr = if !mgr.filter_query.is_empty() {
+                format!(
+                    "\x1b[1;34mPROCESS LOG (instance.log)\x1b[0m  \x1b[1;33m[Regex: {} ({} matches)]\x1b[0m \x1b[90m(Esc clear, / edit)\x1b[0m",
                     mgr.filter_query, match_count
-                ));
-            }
+                )
+            } else {
+                "\x1b[1;34mPROCESS LOG (instance.log)\x1b[0m  \x1b[90m[i] Fullscreen  [4/a] Aether Log  [/] Filter\x1b[0m".to_string()
+            };
+            body_lines.push(hdr);
             let avail = body_height.saturating_sub(body_lines.len());
             let visible_logs = if filtered_logs.len() >= avail {
                 &filtered_logs[filtered_logs.len() - avail..]
@@ -618,12 +621,15 @@ pub fn build_right_pane(
         InstanceTab::AetherLog => {
             let (filtered_logs, match_count) =
                 filter_and_highlight_log_lines(&mgr.aether_log_lines, &mgr.filter_query);
-            if !mgr.filter_query.is_empty() {
-                body_lines.push(format!(
-                    "\x1b[1;33m[Regex: {} ({} matches)]\x1b[0m \x1b[90m(Press Esc to clear, / to edit)\x1b[0m",
+            let hdr = if !mgr.filter_query.is_empty() {
+                format!(
+                    "\x1b[1;36mAETHER MANAGEMENT LOG (aether.log)\x1b[0m  \x1b[1;33m[Regex: {} ({} matches)]\x1b[0m \x1b[90m(Esc clear, / edit)\x1b[0m",
                     mgr.filter_query, match_count
-                ));
-            }
+                )
+            } else {
+                "\x1b[1;36mAETHER MANAGEMENT LOG (aether.log)\x1b[0m  \x1b[90m[i] Fullscreen  [3] Process Log  [/] Filter\x1b[0m".to_string()
+            };
+            body_lines.push(hdr);
             let avail = body_height.saturating_sub(body_lines.len());
             let visible_logs = if filtered_logs.len() >= avail {
                 &filtered_logs[filtered_logs.len() - avail..]

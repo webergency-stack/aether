@@ -5,8 +5,9 @@ use crate::terminal::forms::{
     handle_click_field_generic,
 };
 use crate::terminal::{
-    ClickAction, ContextMenu, ContextMenuOption, InstanceAction, InstanceTab, MenuColor,
-    ServiceFilter, ServiceSort, SettingsFocus, SortBy, TaskResult, TerminalManager, ViewMode,
+    ClickAction, ContextMenu, ContextMenuOption, InstanceAction, InstanceTab, LogInspectSource,
+    MenuColor, ServiceFilter, ServiceSort, SettingsFocus, SortBy, TaskResult, TerminalManager,
+    ViewMode,
 };
 use crate::types;
 use std::io::{Write, stdout};
@@ -1026,6 +1027,52 @@ impl TerminalManager {
         }
 
         if self.view_mode == ViewMode::LogInspect {
+            if key.code == KeyCode::Tab && !self.log_viewer.is_searching {
+                if let Some(instance_id) = self
+                    .instances
+                    .get(self.selected_instance_index)
+                    .map(|p| p.id.clone())
+                {
+                    let next_source = match self.log_inspect_source {
+                        LogInspectSource::Instance => LogInspectSource::Aether,
+                        LogInspectSource::Aether => LogInspectSource::Instance,
+                    };
+                    let (source_str, title) = match next_source {
+                        LogInspectSource::Instance => (
+                            "instance",
+                            format!(
+                                "{} — Process Log (instance.log)",
+                                self.format_instance_display_name(&instance_id)
+                            ),
+                        ),
+                        LogInspectSource::Aether => (
+                            "aether",
+                            format!(
+                                "{} — Aether Management Log (aether.log)",
+                                self.format_instance_display_name(&instance_id)
+                            ),
+                        ),
+                    };
+                    self.log_inspect_source = next_source;
+                    self.show_status(&format!("Switching to {} log...", source_str), 2000);
+                    let client = self.client.clone();
+                    let tx = self.task_tx.clone();
+                    std::thread::spawn(move || {
+                        let result = client.fetch_instance_logs_with_source(
+                            &instance_id,
+                            20000,
+                            None,
+                            source_str,
+                        );
+                        let _ = tx.send(TaskResult::InstanceLogsLoaded {
+                            title,
+                            source: next_source,
+                            result,
+                        });
+                    });
+                }
+                return false;
+            }
             let view_height = self.terminal_height.saturating_sub(2) as usize;
             if self.log_viewer.handle_key(key.code, view_height) {
                 let _ = execute!(std::io::stdout(), EnableMouseCapture);
@@ -1529,7 +1576,11 @@ impl TerminalManager {
                 self.refresh_platform_active_tab();
             }
             KeyCode::Char('4') => {
-                if self.view_mode == ViewMode::Platform {
+                if self.view_mode == ViewMode::Instances {
+                    self.selected_instance_tab = InstanceTab::AetherLog;
+                    self.right_pane_scroll = 0;
+                    self.request_state_snapshot_async();
+                } else if self.view_mode == ViewMode::Platform {
                     self.platform.active_tab =
                         crate::terminal::views::platform::PlatformTab::Schedules;
                     self.refresh_platform_active_tab();
@@ -1795,13 +1846,37 @@ impl TerminalManager {
                         .get(self.selected_instance_index)
                         .map(|p| p.id.clone());
                     if let Some(name) = instance_name {
-                        self.show_status("Loading instance logs...", 3000);
-                        let title = self.format_instance_display_name(&name);
+                        let (source, source_str, title) =
+                            if self.selected_instance_tab == InstanceTab::AetherLog {
+                                (
+                                    LogInspectSource::Aether,
+                                    "aether",
+                                    format!(
+                                        "{} — Aether Management Log (aether.log)",
+                                        self.format_instance_display_name(&name)
+                                    ),
+                                )
+                            } else {
+                                (
+                                    LogInspectSource::Instance,
+                                    "instance",
+                                    format!(
+                                        "{} — Process Log (instance.log)",
+                                        self.format_instance_display_name(&name)
+                                    ),
+                                )
+                            };
+                        self.show_status(&format!("Loading {} logs...", source_str), 3000);
                         let client = self.client.clone();
                         let tx = self.task_tx.clone();
                         std::thread::spawn(move || {
-                            let result = client.fetch_instance_logs(&name, 20000, None);
-                            let _ = tx.send(TaskResult::InstanceLogsLoaded { title, result });
+                            let result =
+                                client.fetch_instance_logs_with_source(&name, 20000, None, source_str);
+                            let _ = tx.send(TaskResult::InstanceLogsLoaded {
+                                title,
+                                source,
+                                result,
+                            });
                         });
                     }
                 }
@@ -1918,6 +1993,7 @@ impl TerminalManager {
                 if (self.view_mode == ViewMode::Instances) {
                     self.selected_instance_tab = InstanceTab::AetherLog;
                     self.right_pane_scroll = 0;
+                    self.request_state_snapshot_async();
                 } else if (self.view_mode == ViewMode::Settings && self.active_form.is_none()) {
                     if (self.settings_focus == SettingsFocus::RegistriesAdd
                         || self.settings_focus == SettingsFocus::RegistriesList)

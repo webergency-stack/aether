@@ -149,7 +149,7 @@ pub fn create_custom_instance(spec: CustomInstanceSpec) -> Result<String, String
     log_aether_event(
         &instance_id,
         &format!(
-            "Created custom container instance '{}' (image={}, mounts={})",
+            "[INSTALL] Created custom container instance '{}' (image={}, mounts={})",
             spec.name,
             image,
             validated_mounts.len()
@@ -268,7 +268,7 @@ pub fn create_instance(
     log_aether_event(
         &instance_id,
         &format!(
-            "Instance {} (package {} version {}) created",
+            "[INSTALL] Instance '{}' (package {} version {}) created",
             instance_name, package, resolved_version
         ),
     );
@@ -543,7 +543,7 @@ pub fn update_instance_reconciled_full_with_progress(
     report(
         "Starting",
         &format!(
-            "Updating instance to version {} with configuration reconciliation...",
+            "[UPDATE] Updating instance to version {} with configuration reconciliation...",
             new_version
         ),
         Some(10),
@@ -937,6 +937,13 @@ pub fn update_instance_reconciled_full_with_progress(
             if history_dir.join(".env.enc").exists() {
                 let _ = fs::copy(history_dir.join(".env.enc"), &old_env_path);
             }
+            log_aether_event(
+                instance_id,
+                &format!(
+                    "[ROLLBACK] Static update to v{} failed ({}); rolled back to v{}.",
+                    new_version, reason, old_version
+                ),
+            );
             return Err(format!(
                 "Static update aborted: {}. Previous version {} remains active.",
                 reason, old_version
@@ -948,7 +955,7 @@ pub fn update_instance_reconciled_full_with_progress(
                 report(
                     "Completed",
                     &format!(
-                        "Rollout completed successfully (Zero Downtime)! Version {} is now live.",
+                        "[UPDATE] Rollout completed successfully (Zero Downtime)! Version {} is now live.",
                         new_version
                     ),
                     Some(100),
@@ -957,7 +964,10 @@ pub fn update_instance_reconciled_full_with_progress(
             Err(e) => {
                 report(
                     "Failed",
-                    "[Blue-Green] Rollout aborted: Candidate failed health checks. Safely rolling back...",
+                    &format!(
+                        "[ROLLBACK] Update to v{} failed ({}); safely rolling back to v{}...",
+                        new_version, e, old_version
+                    ),
                     None,
                 );
 
@@ -1030,7 +1040,7 @@ pub fn update_instance_reconciled_full_with_progress(
         report(
             "Completed",
             &format!(
-                "Updated configuration and image for instance '{}' to version {}.",
+                "[UPDATE] Updated configuration and image for instance '{}' to version {}.",
                 instance_id, new_version
             ),
             Some(100),

@@ -138,6 +138,12 @@ pub enum InstanceTab {
     AetherLog,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LogInspectSource {
+    Instance,
+    Aether,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SortBy {
     Pid,
@@ -197,6 +203,7 @@ pub enum TaskResult {
     },
     InstanceLogsLoaded {
         title: String,
+        source: LogInspectSource,
         result: Result<Vec<String>, String>,
     },
     OpenTextEditor(crate::editor::TextEditor),
@@ -253,6 +260,7 @@ pub struct TerminalManager {
     pub(crate) instance_log_lines: Vec<String>,
     pub(crate) aether_log_lines: Vec<String>,
     pub(crate) selected_instance_tab: InstanceTab,
+    pub(crate) log_inspect_source: LogInspectSource,
     pub(crate) hostname: String,
     pub(crate) os_name: String,
     pub(crate) os_version: String,
@@ -349,6 +357,7 @@ impl TerminalManager {
             instance_log_lines: Vec::new(),
             aether_log_lines: Vec::new(),
             selected_instance_tab: InstanceTab::Details,
+            log_inspect_source: LogInspectSource::Instance,
             hostname: String::new(),
             os_name: String::new(),
             os_version: String::new(),
@@ -686,7 +695,11 @@ impl TerminalManager {
                 ));
                 self.show_status("VERSIONS LOADED", 2000);
             }
-            TaskResult::InstanceLogsLoaded { title, result } => match result {
+            TaskResult::InstanceLogsLoaded {
+                title,
+                source,
+                result,
+            } => match result {
                 Ok(lines) => {
                     let preserved_query = if !self.log_viewer.search_query.is_empty() {
                         self.log_viewer.search_query.clone()
@@ -701,6 +714,7 @@ impl TerminalManager {
                     } else {
                         true
                     };
+                    self.log_inspect_source = source;
                     self.log_viewer.open(title, lines);
                     self.log_viewer.filter_only = preserved_filter_only;
                     self.log_viewer.follow_tail = preserved_follow;
@@ -971,9 +985,14 @@ impl TerminalManager {
             {
                 self.selected_instance_index = self.instances.len() - 1;
             }
-            if self.view_mode == ViewMode::LogInspect && !self.instance_log_lines.is_empty() {
-                let incoming = self.instance_log_lines.clone();
-                self.sync_log_viewer_lines(&incoming);
+            if self.view_mode == ViewMode::LogInspect {
+                let incoming = match self.log_inspect_source {
+                    LogInspectSource::Instance => self.instance_log_lines.clone(),
+                    LogInspectSource::Aether => self.aether_log_lines.clone(),
+                };
+                if !incoming.is_empty() {
+                    self.sync_log_viewer_lines(&incoming);
+                }
             }
         }
     }
@@ -2007,10 +2026,12 @@ mod tests {
 
         // Transition into LogInspect via InstanceLogsLoaded and verify filter inheritance + streaming sync
         manager.handle_task_result(TaskResult::InstanceLogsLoaded {
-            title: "api-pod [inst-regex]".to_string(),
+            title: "api-pod [inst-regex] — Process Log (instance.log)".to_string(),
+            source: LogInspectSource::Instance,
             result: Ok(manager.instance_log_lines.clone()),
         });
         assert_eq!(manager.view_mode, ViewMode::LogInspect);
+        assert_eq!(manager.log_inspect_source, LogInspectSource::Instance);
         assert_eq!(manager.log_viewer.search_query, "ERROR|WARN");
         assert_eq!(manager.log_viewer.search_matches, vec![1, 2]);
 
@@ -2025,9 +2046,36 @@ mod tests {
         assert_eq!(manager.log_viewer.search_matches, vec![1, 2, 4]);
         assert!(manager.log_viewer.filter_only);
 
+        // Switch into Aether Management Log tab via '4', clear regex filter, and fullscreen LogInspectSource::Aether
+        manager.view_mode = ViewMode::Instances;
+        manager.filter_query.clear();
+        manager.aether_log_lines = vec![
+            "[2026-12-30T07:00:00Z] [BACKUP] Created backup 'inst-regex.tar.gz'".to_string(),
+            "[2026-12-30T07:01:00Z] [RESTART] Restart requested (strategy=blue-green)".to_string(),
+        ];
+        manager.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+        assert_eq!(manager.selected_instance_tab, InstanceTab::AetherLog);
+        let aether_frame = strip_ansi(&manager.render_frame());
+        assert!(aether_frame.contains("AETHER MANAGEMENT LOG (aether.log)"));
+        assert!(aether_frame.contains("[BACKUP]"));
+        assert!(aether_frame.contains("[RESTART]"));
+
+        manager.handle_task_result(TaskResult::InstanceLogsLoaded {
+            title: "api-pod [inst-regex] — Aether Management Log (aether.log)".to_string(),
+            source: LogInspectSource::Aether,
+            result: Ok(manager.aether_log_lines.clone()),
+        });
+        assert_eq!(manager.view_mode, ViewMode::LogInspect);
+        assert_eq!(manager.log_inspect_source, LogInspectSource::Aether);
+        assert!(manager.log_viewer.lines[0].contains("[BACKUP]"));
+
         // Verify CLI regex log filtering helper
         let cli_filtered = crate::filter_log_lines_by_regex(
-            manager.log_viewer.lines.clone(),
+            vec![
+                "2026-11-10 10:00:02 WARN Slow db query".to_string(),
+                "2026-11-10 10:00:03 ERROR Connection timeout".to_string(),
+                "2026-11-10 10:00:05 ERROR Pool exhausted".to_string(),
+            ],
             Some(r"ERROR.*(timeout|exhausted)"),
         );
         assert_eq!(cli_filtered.len(), 2);

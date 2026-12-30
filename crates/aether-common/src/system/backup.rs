@@ -209,6 +209,19 @@ pub fn create_instance_backup(
         let _ = fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o600));
     }
 
+    let archive_name = backup_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("backup.tar.gz");
+    crate::system::container::log_aether_event(
+        instance_id,
+        &format!(
+            "[BACKUP] Created backup '{}' (portable_secrets={})",
+            archive_name,
+            passphrase.is_some()
+        ),
+    );
+
     Ok(BackupCreateResult {
         path: backup_path,
         secrets_omitted,
@@ -570,6 +583,22 @@ pub fn restore_instance_backup(
     } else {
         crate::system::ingress::notify_ingress_reload();
     }
+
+    let archive_name = resolved_backup_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("backup.tar.gz");
+    let restored_ver = restored_entry
+        .as_ref()
+        .map(|e| e.version.as_str())
+        .unwrap_or("-");
+    crate::system::container::log_aether_event(
+        &instance_id,
+        &format!(
+            "[RESTORE] Restored instance from '{}' (version={}, portable_secrets={})",
+            archive_name, restored_ver, meta.has_portable_secrets
+        ),
+    );
 
     Ok(instance_id)
 }
@@ -1676,6 +1705,13 @@ mod tests {
         assert_eq!(removed, 2);
         let remaining = list_managed_backups().unwrap();
         assert_eq!(remaining.len(), 2);
+
+        // Verify [BACKUP] and [RESTORE] management events were written to aether.log without leaking secrets
+        let aether_log = fs::read_to_string(inst_dir.join("aether.log")).unwrap();
+        assert!(aether_log.contains("[BACKUP] Created backup"), "aether.log missing [BACKUP]: {}", aether_log);
+        assert!(aether_log.contains("[RESTORE] Restored instance from"), "aether.log missing [RESTORE]: {}", aether_log);
+        assert!(!aether_log.contains("strong-pass"), "aether.log must never leak backup passphrase");
+        assert!(!aether_log.contains("test-val"), "aether.log must never leak secret values");
 
         set_test_managed_backups_dir(None);
         crate::system::config::set_test_config_path(None);

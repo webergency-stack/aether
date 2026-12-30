@@ -106,10 +106,22 @@ fn build_cli_app() -> CliApp {
             ))
             .with_flag(FlagSpec::boolean(
                 None,
+                "aether",
+                "Show Aether management log (aether.log) instead of process stdout/stderr",
+            ))
+            .with_flag(FlagSpec::value(
+                None,
+                "source",
+                "instance|aether",
+                "Log source: 'instance' (process stdout/stderr) or 'aether' (management events)",
+            ))
+            .with_flag(FlagSpec::boolean(
+                None,
                 "no-color",
                 "Disable colored timestamps and error highlighting",
             ))
             .with_example("aether logs pod-test")
+            .with_example("aether logs pod-test --aether")
             .with_example("aether logs sbkfkv -n 100")
             .with_example("aether logs sbkfkv --grep \"ERROR|WARN\"")
             .with_example("aether logs sbkfkv --replica 0 -f"),
@@ -3196,7 +3208,7 @@ fn handle_subcommands(args: &[String]) -> bool {
             let parsed = CliArgs::parse_from_index(
                 args,
                 3,
-                &["f", "follow", "no-color", "json", "yaml", "q", "quiet"],
+                &["f", "follow", "aether", "no-color", "json", "yaml", "q", "quiet"],
             );
             let fmt = if parsed.output_format() != OutputFormat::Table {
                 parsed.output_format()
@@ -3204,6 +3216,26 @@ fn handle_subcommands(args: &[String]) -> bool {
                 out_fmt
             };
             let follow = parsed.has_flag_or("follow", "f") || top_parsed.has_flag_or("follow", "f");
+            let aether_flag = parsed.has_flag("aether") || top_parsed.has_flag("aether");
+            let raw_source = parsed
+                .flag("source")
+                .or_else(|| top_parsed.flag("source"))
+                .map(|s| s.trim().to_ascii_lowercase());
+            let source = if aether_flag {
+                "aether"
+            } else {
+                match raw_source.as_deref() {
+                    None | Some("") | Some("instance") | Some("process") => "instance",
+                    Some("aether") | Some("management") => "aether",
+                    Some(other) => {
+                        eprintln!(
+                            "Invalid --source '{}': expected 'instance' or 'aether'",
+                            other
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            };
             let lines = parsed
                 .flag_or("lines", "n")
                 .or_else(|| top_parsed.flag_or("lines", "n"))
@@ -3228,18 +3260,19 @@ fn handle_subcommands(args: &[String]) -> bool {
 
             let client = client::DaemonClient::with_token(custom_token);
             if follow {
-                if let Err(e) = client.stream_instance_logs_filtered(
+                if let Err(e) = client.stream_instance_logs_with_source(
                     inst_id,
                     use_color,
                     replica,
                     grep_pattern.as_deref(),
+                    source,
                 ) {
                     eprintln!("Log stream error: {}", e);
                     std::process::exit(1);
                 }
                 std::process::exit(0);
             } else {
-                match client.fetch_instance_logs(inst_id, lines, replica) {
+                match client.fetch_instance_logs_with_source(inst_id, lines, replica, source) {
                     Ok(log_lines) => {
                         let filtered =
                             filter_log_lines_by_regex(log_lines, grep_pattern.as_deref());

@@ -1381,12 +1381,23 @@ impl DaemonClient {
         limit: usize,
         replica: Option<usize>,
     ) -> Result<Vec<String>, String> {
+        self.fetch_instance_logs_with_source(id, limit, replica, "instance")
+    }
+
+    pub fn fetch_instance_logs_with_source(
+        &self,
+        id: &str,
+        limit: usize,
+        replica: Option<usize>,
+        source: &str,
+    ) -> Result<Vec<String>, String> {
         let real_id = self
             .resolve_instance_id(id)
             .unwrap_or_else(|_| id.to_string());
         let mut payload = json!({
             "id": real_id,
-            "limit": limit
+            "limit": limit,
+            "source": source
         });
         if let Some(rep) = replica {
             payload["replica"] = rep.to_json();
@@ -1650,12 +1661,31 @@ impl DaemonClient {
         replica: Option<usize>,
         grep: Option<&str>,
     ) -> Result<(), String> {
+        self.stream_instance_logs_with_source(id, use_color, replica, grep, "instance")
+    }
+
+    pub fn stream_instance_logs_with_source(
+        &self,
+        id: &str,
+        use_color: bool,
+        replica: Option<usize>,
+        grep: Option<&str>,
+        source: &str,
+    ) -> Result<(), String> {
         let real_id = self
             .resolve_instance_id(id)
             .unwrap_or_else(|_| id.to_string());
         let mut path = format!("/api/instance/{}/logs/stream", real_id);
+        let mut qparts = Vec::new();
         if let Some(rep) = replica {
-            path.push_str(&format!("?replica={}", rep));
+            qparts.push(format!("replica={}", rep));
+        }
+        if !source.is_empty() && source != "instance" {
+            qparts.push(format!("source={}", source));
+        }
+        if !qparts.is_empty() {
+            path.push('?');
+            path.push_str(&qparts.join("&"));
         }
         let matcher = grep
             .filter(|g| !g.is_empty())

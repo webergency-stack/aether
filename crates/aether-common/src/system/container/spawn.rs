@@ -501,6 +501,17 @@ pub fn start_pod(instance_id: &str, image: &str, command: &[String]) -> bool {
     let registry = load_instance_registry();
     let entry_opt = registry.get(instance_id).cloned();
     let sb_opt = entry_opt.as_ref().and_then(|e| e.sandbox.as_ref());
+    let mode_label = sb_opt
+        .and_then(|s| s.static_config.as_ref())
+        .map(|sc| sc.mode.as_str())
+        .unwrap_or("dynamic");
+    log_aether_event(
+        instance_id,
+        &format!(
+            "[START] Starting instance '{}' (image={}, mode={})",
+            instance_id, image, mode_label
+        ),
+    );
 
     // Pure static mode: no container, no sandbox — activate release symlink and signal ingress reload directly.
     if let Some(sb) = sb_opt
@@ -520,7 +531,7 @@ pub fn start_pod(instance_id: &str, image: &str, command: &[String]) -> bool {
                 {
                     log_aether_event(
                         instance_id,
-                        &format!("Failed to activate static release '{}': {}", version, err),
+                        &format!("[START] Failed to activate static release '{}': {}", version, err),
                     );
                     return false;
                 }
@@ -529,7 +540,7 @@ pub fn start_pod(instance_id: &str, image: &str, command: &[String]) -> bool {
         if !crate::system::static_assets::static_link_path(instance_id).exists() {
             log_aether_event(
                 instance_id,
-                "Cannot start pure static instance: no staged static release found.",
+                "[START] Cannot start pure static instance: no staged static release found.",
             );
             return false;
         }
@@ -553,7 +564,7 @@ pub fn start_pod(instance_id: &str, image: &str, command: &[String]) -> bool {
         }
         log_aether_event(
             instance_id,
-            &format!("Pure static site active (version {}).", version),
+            &format!("[START] Pure static site active (version {}).", version),
         );
         return true;
     }
@@ -658,7 +669,7 @@ pub fn start_pod(instance_id: &str, image: &str, command: &[String]) -> bool {
     };
 
     if ok {
-        log_aether_event(instance_id, "Pod instance spawned successfully.");
+        log_aether_event(instance_id, "[START] Pod instance spawned successfully.");
         std::thread::sleep(std::time::Duration::from_millis(500));
 
         let mut registry = load_instance_registry();
@@ -697,6 +708,7 @@ pub fn start_pod(instance_id: &str, image: &str, command: &[String]) -> bool {
         }
         true
     } else {
+        log_aether_event(instance_id, "[START] Failed to spawn pod instance.");
         false
     }
 }
@@ -851,11 +863,21 @@ pub fn stop_pod(pid: u32, instance_id: &str) -> bool {
             } else {
                 notify_ingress_reload();
             }
-            log_aether_event(instance_id, "Pure static site stopped (ingress reload signaled).");
+            log_aether_event(
+                instance_id,
+                "[STOP] Pure static site stopped (ingress reload signaled).",
+            );
             return true;
         }
         sb_id = sb.id;
         replica_sbxs = sb.replica_sandboxes.clone();
+    }
+
+    if !instance_id.is_empty() {
+        log_aether_event(
+            instance_id,
+            &format!("[STOP] Stopping instance '{}'...", instance_id),
+        );
     }
 
     let stopped = if !instance_id.is_empty() {
@@ -936,7 +958,7 @@ pub fn stop_pod(pid: u32, instance_id: &str) -> bool {
             notify_instance_service_state(instance_id, &cloned, IngressServiceState::Stopped);
             log_aether_event(
                 instance_id,
-                "Pod instance successfully stopped and cleaned up.",
+                "[STOP] Pod instance successfully stopped and cleaned up.",
             );
         }
     }
