@@ -124,7 +124,9 @@ fn build_cli_app() -> CliApp {
         .with_category("Instance Management")
         .with_description(
             "List all registered instances, container status, health, resource usage, and ports.",
-        ),
+        )
+        .with_example("aether ps")
+        .with_example("aether ps --json"),
     )
     .with_command(
         CommandSpec::new("logs", "View or stream instance stdout/stderr logs")
@@ -441,6 +443,7 @@ fn build_cli_app() -> CliApp {
             "ports",
             "Inspect or live-update exposed container port bindings (zero restart)",
         )
+        .with_aliases(["port"])
         .with_category("Instance Management")
         .with_description(
             "Inspect active and manifest-exposed ports for an instance, or bind/unbind ports live via aether-ingress with zero container restart.",
@@ -532,7 +535,9 @@ fn build_cli_app() -> CliApp {
         .with_arg(ArgSpec::required(
             "id_or_name",
             "Instance ID or pod name (required)",
-        )),
+        ))
+        .with_example("aether allowlist pod-test")
+        .with_example("aether allowlist pod-test --json"),
     )
     .with_command(
         CommandSpec::new(
@@ -706,7 +711,8 @@ fn build_cli_app() -> CliApp {
         .with_flag(FlagSpec::boolean(None, "system", "Install as system-wide service"))
         .with_flag(FlagSpec::boolean(None, "user", "Install as user-scoped service"))
         .with_flag(FlagSpec::value(None, "bin", "path", "Custom daemon binary path"))
-        .with_flag(FlagSpec::boolean(None, "start", "Start service immediately after install")),
+        .with_flag(FlagSpec::boolean(None, "start", "Start service immediately after install"))
+        .with_example("sudo aether install --system --start"),
     )
     .with_command(
         CommandSpec::new(
@@ -726,7 +732,9 @@ fn build_cli_app() -> CliApp {
             Some('y'),
             "yes",
             "Skip confirmation prompt",
-        )),
+        ))
+        .with_example("sudo aether uninstall")
+        .with_example("sudo aether uninstall --purge -y"),
     )
     .with_command(
         CommandSpec::new(
@@ -734,7 +742,21 @@ fn build_cli_app() -> CliApp {
             "Manage multi-tenant users and fine-grained roles/permissions",
         )
         .with_category("Daemon Lifecycle & System")
-        .with_arg(ArgSpec::required("action", "create | list | remove")),
+        .with_description(
+            "Create, list, or remove multi-tenant users and assign roles or explicit capabilities.",
+        )
+        .with_arg(ArgSpec::required("action", "create | list | remove"))
+        .with_arg(ArgSpec::optional("args...", "For create: <name> <role> <password>; for remove: <name>"))
+        .with_flag(FlagSpec::value(None, "tenant", "tenant", "Scope user to a tenant ID"))
+        .with_flag(FlagSpec::value(
+            None,
+            "permissions",
+            "p1,p2",
+            "Comma-separated explicit permissions override",
+        ))
+        .with_example("aether user list")
+        .with_example("aether user create alice operator <password> --tenant acme")
+        .with_example("aether user remove alice"),
     )
     .with_command(
         CommandSpec::new(
@@ -743,14 +765,37 @@ fn build_cli_app() -> CliApp {
         )
         .with_aliases(["apikeys"])
         .with_category("Daemon Lifecycle & System")
-        .with_arg(ArgSpec::required("action", "create | list | revoke")),
+        .with_description(
+            "Create, list, or revoke scoped API keys for CI/CD automation, metrics scraping, or tenant operations.",
+        )
+        .with_arg(ArgSpec::required("action", "create | list | revoke"))
+        .with_arg(ArgSpec::optional("target", "Key name (for create) or key ID/name (for revoke)"))
+        .with_flag(FlagSpec::value(
+            None,
+            "role",
+            "role",
+            "Key role (e.g. readonly, operator, admin)",
+        ))
+        .with_flag(FlagSpec::value(None, "tenant", "tenant", "Scope key to a tenant ID"))
+        .with_flag(FlagSpec::value(
+            None,
+            "permissions",
+            "p1,p2",
+            "Comma-separated explicit permissions override",
+        ))
+        .with_example("aether apikey list")
+        .with_example("aether apikey create ci-bot --role readonly")
+        .with_example("aether apikey revoke <key_id>"),
     )
     .with_command(
         CommandSpec::new(
             "metrics",
             "Fetch tenant-scoped or global pod & host metrics",
         )
-        .with_category("Daemon Lifecycle & System"),
+        .with_category("Daemon Lifecycle & System")
+        .with_description("Fetch Prometheus-formatted host and pod metrics from the daemon.")
+        .with_example("aether metrics")
+        .with_example("aether metrics --json"),
     )
     .with_command(
         CommandSpec::new(
@@ -847,6 +892,7 @@ fn build_cli_app() -> CliApp {
         )
         .with_category("Instance Management")
         .with_arg(ArgSpec::required("id_or_name", "Instance ID or pod name"))
+        .with_arg(ArgSpec::optional("command...", "Command to run inside container (default: sh)"))
         .with_example("aether exec my-api -- bash")
         .with_example("aether exec my-api -- npm test"),
     )
@@ -1158,10 +1204,48 @@ fn build_cli_app() -> CliApp {
         .with_example("aether ingress ca-cert"),
     )
     .with_standard_admin_commands()
+    .with_command(
+        CommandSpec::new("help", "Show general help or detailed usage for a command")
+            .with_category("Help & Information")
+            .with_description(
+                "Show the command overview, detailed usage for a single command, or pass --all to print usage for every command.",
+            )
+            .with_arg(ArgSpec::optional("command", "Specific subcommand to inspect"))
+            .with_flag(FlagSpec::boolean(
+                None,
+                "all",
+                "Print full detailed usage, options, and examples for all commands",
+            ))
+            .with_example("aether help")
+            .with_example("aether help logs")
+            .with_example("aether help --all"),
+    )
+    .with_command(
+        CommandSpec::new("version", "Show Aether CLI version information")
+            .with_category("Help & Information")
+            .with_description("Print the installed Aether CLI version.")
+            .with_example("aether version")
+            .with_example("aether --version"),
+    )
+}
+
+fn render_all_commands_help(app: &CliApp) -> String {
+    let mut out = app.render_general_help();
+    out.push_str("\n=== FULL COMMAND REFERENCE ===\n\n");
+    for cmd in &app.commands {
+        if let Some(detail) = app.render_subcommand_help(&cmd.name) {
+            out.push_str(&detail);
+            out.push_str(
+                "\n--------------------------------------------------------------------------------\n\n",
+            );
+        }
+    }
+    out
 }
 
 fn print_general_help() {
     print!("{}", build_cli_app().render_general_help());
+    println!("Run 'aether help --all' to print full usage and options for every command.");
 }
 
 fn print_subcommand_help(cmd: &str) {
@@ -4643,7 +4727,9 @@ fn handle_subcommands(args: &[String]) -> bool {
             run_aether_uninstall_cli(args);
         }
         "--help" | "-h" | "help" => {
-            if args.len() > 2 {
+            if args.iter().skip(2).any(|a| a == "--all" || a == "-a" || a == "all") {
+                print!("{}", render_all_commands_help(&build_cli_app()));
+            } else if args.len() > 2 {
                 print_subcommand_help(&args[2]);
             } else {
                 print_general_help();
@@ -7996,5 +8082,56 @@ allowedIPs:
         assert!(help.contains("--after"));
         assert!(help.contains("--context"));
         assert!(help.contains("--lines"));
+    }
+
+    #[test]
+    fn test_help_covers_every_dispatched_command_and_alias() {
+        let app = build_cli_app();
+        let general = app.render_general_help();
+        let all_commands = [
+            "up", "down", "shell", "sh", "dev", "create-custom", "run", "task", "job",
+            "schedule", "usage", "receipts", "mcp", "doctor", "gc", "ingress", "runtime",
+            "exec", "user", "apikey", "apikeys", "metrics", "ps", "list", "logs", "egress",
+            "start", "stop", "restart", "enable", "disable", "remove", "rm", "backups",
+            "backup", "restore", "prune", "update", "ports", "port", "replicas", "replica",
+            "reps", "scale", "allow", "disallow", "deny", "allowlist", "install", "service",
+            "uninstall", "help", "version", "paths", "config", "secrets", "self-update",
+            "completions",
+        ];
+
+        for cmd in all_commands {
+            let sub = app
+                .render_subcommand_help(cmd)
+                .unwrap_or_else(|| panic!("missing subcommand help for '{}'", cmd));
+            let sub_plain = webergency_stack_core::cli::tui::strip_ansi(&sub);
+            assert!(
+                sub_plain.contains("Usage: aether "),
+                "subcommand help for '{}' missing Usage line: {}",
+                cmd,
+                sub_plain
+            );
+            assert!(
+                general.contains(cmd),
+                "general help missing command/alias '{}'",
+                cmd
+            );
+        }
+
+        let full = webergency_stack_core::cli::tui::strip_ansi(&render_all_commands_help(&app));
+        for expected in [
+            "Usage: aether logs",
+            "Usage: aether ports",
+            "Usage: aether service",
+            "Usage: aether user",
+            "Usage: aether apikey",
+            "Usage: aether help",
+            "Usage: aether version",
+        ] {
+            assert!(
+                full.contains(expected),
+                "help --all missing '{}'",
+                expected
+            );
+        }
     }
 }
