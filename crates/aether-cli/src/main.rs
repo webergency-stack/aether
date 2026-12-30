@@ -3584,16 +3584,25 @@ fn handle_subcommands(args: &[String]) -> bool {
                     eprintln!("Usage: aether backup --verify <archive_path>");
                     std::process::exit(1);
                 });
-                match webergency_stack_core::storage::backup::BackupManager::verify_backup(
-                    std::path::Path::new(archive),
-                ) {
-                    Ok(manifest) => {
+                match aether_common::system::verify_instance_backup(std::path::Path::new(archive)) {
+                    Ok(meta) => {
+                        let pkg = meta
+                            .instance_info
+                            .as_ref()
+                            .map(|i| i.package.as_str())
+                            .unwrap_or("-");
+                        let ver = meta
+                            .instance_info
+                            .as_ref()
+                            .map(|i| i.version.as_str())
+                            .unwrap_or("-");
                         println!("Backup verified successfully:");
-                        println!("  App        : {}", manifest.app_name);
-                        println!("  Target ID  : {}", manifest.target_id);
-                        println!("  Version    : {}", manifest.app_version);
-                        println!("  Created At : {}", manifest.created_at);
-                        println!("  Encrypted  : {}", manifest.has_portable_secrets);
+                        println!("  Instance ID: {}", meta.instance_id);
+                        println!("  Package    : {}", pkg);
+                        println!("  Version    : {}", ver);
+                        println!("  Aether Ver : {}", meta.aether_version);
+                        println!("  Created At : {}", meta.created_at);
+                        println!("  Encrypted  : {}", meta.has_portable_secrets);
                         std::process::exit(0);
                     }
                     Err(e) => {
@@ -3604,16 +3613,7 @@ fn handle_subcommands(args: &[String]) -> bool {
             }
             if let Some(pos) = args.iter().position(|a| a == "--prune" || a == "prune") {
                 let keep: usize = args.get(pos + 1).and_then(|s| s.parse().ok()).unwrap_or(5);
-                let system_mode = webergency_stack_core::sys::paths::is_root_user();
-                let paths = webergency_stack_core::sys::paths::AppPaths::for_app_with_mode(
-                    "aether",
-                    system_mode,
-                );
-                let mgr = webergency_stack_core::storage::backup::BackupManager::new(
-                    "aether",
-                    paths.data_dir.join("backups"),
-                );
-                match mgr.prune_backups(keep) {
+                match aether_common::system::prune_managed_backups(keep) {
                     Ok(removed) => {
                         println!(
                             "Pruned {} old backup archive(s) (kept latest {}).",

@@ -539,10 +539,36 @@ pub fn restore_instance_backup(
         let _ = fs::create_dir_all(&target_instance_dir);
     }
 
+    let restored_entry = meta.instance_info.clone();
     if let Some(entry) = meta.instance_info {
         let mut registry = load_instance_registry();
         registry.insert(instance_id.clone(), entry);
         save_instance_registry(&registry);
+    }
+
+    if let Some(ref entry) = restored_entry {
+        let has_static = entry.sandbox.as_ref().is_some_and(|s| s.has_static_assets());
+        let is_pure_static = entry.sandbox.as_ref().is_some_and(|s| s.is_pure_static());
+        if has_static {
+            crate::system::static_assets::activate_static_release(&instance_id, &entry.version)
+                .map_err(|err| {
+                    format!(
+                        "Restored instance '{}', but failed to re-activate static release '{}': {}",
+                        instance_id, entry.version, err
+                    )
+                })?;
+        }
+        if is_pure_static && entry.enabled {
+            crate::system::ingress_ipc::notify_instance_service_state(
+                &instance_id,
+                entry,
+                crate::system::ingress_ipc::IngressServiceState::Ready,
+            );
+        } else {
+            crate::system::ingress::notify_ingress_reload();
+        }
+    } else {
+        crate::system::ingress::notify_ingress_reload();
     }
 
     Ok(instance_id)
@@ -655,6 +681,250 @@ pub fn list_managed_backups() -> Result<Vec<BackupArchiveInfo>, String> {
 
     backups.sort_by(|a, b| b.filename.cmp(&a.filename));
     Ok(backups)
+}
+
+fn read_exact_or_eof<R: std::io::Read>(reader: &mut R, buf: &mut [u8]) -> Result<bool, String> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => {
+                if filled == 0 {
+                    return Ok(false);
+                }
+                return Err("Unexpected EOF inside tar archive".to_string());
+            }
+            Ok(n) => filled += n,
+            Err(e) => return Err(format!("Failed reading tar stream: {}", e)),
+        }
+    }
+    Ok(true)
+}
+
+fn skip_exact_bytes<R: std::io::Read>(reader: &mut R, mut remaining: u64) -> Result<(), String> {
+    let mut scratch = [0u8; 16 * 1024];
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(scratch.len());
+        match reader.read(&mut scratch[..to_read]) {
+            Ok(0) => return Err("Unexpected EOF while skipping tar entry payload".to_string()),
+            Ok(n) => remaining -= n as u64,
+            Err(e) => return Err(format!("Failed reading tar payload: {}", e)),
+        }
+    }
+    Ok(())
+}
+
+fn verify_tar_header_checksum(header: &[u8; 512]) -> Result<(), String> {
+    let raw_chksum = std::str::from_utf8(&header[148..156])
+        .map_err(|_| "Invalid non-UTF8 tar header checksum".to_string())?;
+    let expected = u64::from_str_radix(raw_chksum.trim().trim_matches('\0'), 8)
+        .map_err(|_| format!("Invalid octal tar header checksum '{}'", raw_chksum.trim()))?;
+    let mut sum: u64 = 0;
+    for (idx, &b) in header.iter().enumerate() {
+        if (148..156).contains(&idx) {
+            sum += b' ' as u64;
+        } else {
+            sum += b as u64;
+        }
+    }
+    if sum != expected {
+        return Err(format!(
+            "Tar header checksum mismatch (expected {:o}, computed {:o})",
+            expected, sum
+        ));
+    }
+    Ok(())
+}
+
+fn parse_tar_size(field: &[u8]) -> Result<u64, String> {
+    if !field.is_empty() && (field[0] & 0x80) != 0 {
+        if field.len() != 12 {
+            return Err("Invalid base-256 tar size field".to_string());
+        }
+        let mut val: u128 = (field[0] & 0x7f) as u128;
+        for &b in &field[1..] {
+            val = (val << 8) | (b as u128);
+        }
+        return u64::try_from(val).map_err(|_| "Tar entry size overflows u64".to_string());
+    }
+    let s = std::str::from_utf8(field)
+        .map_err(|_| "Invalid non-UTF8 tar size field".to_string())?
+        .trim()
+        .trim_matches('\0');
+    if s.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(s, 8).map_err(|_| format!("Invalid octal tar size '{}'", s))
+}
+
+fn parse_ustar_name(header: &[u8; 512]) -> String {
+    let name_end = header[..100].iter().position(|&b| b == 0).unwrap_or(100);
+    let name = String::from_utf8_lossy(&header[..name_end]);
+    let prefix_end = header[345..500].iter().position(|&b| b == 0).unwrap_or(155);
+    let prefix = String::from_utf8_lossy(&header[345..345 + prefix_end]);
+    if !prefix.is_empty() && &header[257..263] == b"ustar\0" {
+        format!("{}/{}", prefix, name)
+    } else {
+        name.to_string()
+    }
+}
+
+fn parse_pax_path(pax_bytes: &[u8]) -> Option<String> {
+    let mut pos = 0usize;
+    while pos < pax_bytes.len() {
+        let space = pax_bytes[pos..].iter().position(|&b| b == b' ')?;
+        let len_str = std::str::from_utf8(&pax_bytes[pos..pos + space]).ok()?;
+        let rec_len: usize = len_str.parse().ok()?;
+        if rec_len == 0 || pos + rec_len > pax_bytes.len() {
+            break;
+        }
+        let rec = &pax_bytes[pos + space + 1..pos + rec_len];
+        if let Ok(rec_str) = std::str::from_utf8(rec)
+            && let Some(val) = rec_str.strip_prefix("path=")
+        {
+            return Some(val.trim_end_matches('\n').to_string());
+        }
+        pos += rec_len;
+    }
+    None
+}
+
+/// Verifies an Aether instance backup archive (`.tar.gz`) in a single streaming pass
+/// without extracting files to disk: validates gzip CRC32/ISIZE, tar checksums, rejects
+/// symlinks, checks `meta.json` schema & sandbox fields, and ensures `secrets.backup.enc`
+/// exists when `has_portable_secrets` is true.
+pub fn verify_instance_backup(archive_path: &Path) -> Result<BackupMetadata, String> {
+    use std::io::Read;
+
+    if !archive_path.is_file() {
+        return Err(format!("Backup archive {:?} not found", archive_path));
+    }
+    let file = fs::File::open(archive_path)
+        .map_err(|e| format!("Failed to open backup archive {:?}: {}", archive_path, e))?;
+    let mut gz = GzipDecoder::new(BufReader::new(file));
+
+    let mut header = [0u8; 512];
+    let mut pax_path: Option<String> = None;
+    let mut gnu_longname: Option<String> = None;
+    let mut meta_bytes: Option<Vec<u8>> = None;
+    let mut saw_secrets_enc = false;
+
+    loop {
+        if !read_exact_or_eof(&mut gz, &mut header)? {
+            break;
+        }
+        if header.iter().all(|&b| b == 0) {
+            break;
+        }
+
+        verify_tar_header_checksum(&header)?;
+        let size = parse_tar_size(&header[124..136])?;
+        let pad = (512 - (size % 512)) % 512;
+        let typeflag = header[156];
+
+        if typeflag == b'2' {
+            return Err("Backup archive contains disallowed symlink entry".to_string());
+        }
+        if typeflag == b'x' {
+            if size > 1024 * 1024 {
+                return Err("PAX extended header exceeds maximum allowed size".to_string());
+            }
+            let mut buf = vec![0u8; size as usize];
+            if !read_exact_or_eof(&mut gz, &mut buf)? {
+                return Err("Unexpected EOF reading PAX extended header".to_string());
+            }
+            pax_path = parse_pax_path(&buf);
+            skip_exact_bytes(&mut gz, pad)?;
+            continue;
+        }
+        if typeflag == b'L' {
+            if size > 1024 * 1024 {
+                return Err("GNU longname header exceeds maximum allowed size".to_string());
+            }
+            let mut buf = vec![0u8; size as usize];
+            if !read_exact_or_eof(&mut gz, &mut buf)? {
+                return Err("Unexpected EOF reading GNU longname header".to_string());
+            }
+            let trimmed = buf
+                .iter()
+                .position(|&b| b == 0)
+                .map(|idx| &buf[..idx])
+                .unwrap_or(&buf[..]);
+            gnu_longname = Some(String::from_utf8_lossy(trimmed).to_string());
+            skip_exact_bytes(&mut gz, pad)?;
+            continue;
+        }
+        if typeflag == b'g' {
+            skip_exact_bytes(&mut gz, size + pad)?;
+            continue;
+        }
+
+        let raw_name = pax_path
+            .take()
+            .or_else(|| gnu_longname.take())
+            .unwrap_or_else(|| parse_ustar_name(&header));
+        let norm_name = raw_name.strip_prefix("./").unwrap_or(&raw_name);
+
+        if norm_name == "meta.json" {
+            if size > 16 * 1024 * 1024 {
+                return Err("meta.json exceeds maximum allowed size (16 MiB)".to_string());
+            }
+            let mut buf = vec![0u8; size as usize];
+            if !read_exact_or_eof(&mut gz, &mut buf)? {
+                return Err("Unexpected EOF reading meta.json".to_string());
+            }
+            meta_bytes = Some(buf);
+            skip_exact_bytes(&mut gz, pad)?;
+        } else if norm_name == "secrets.backup.enc" {
+            saw_secrets_enc = true;
+            skip_exact_bytes(&mut gz, size + pad)?;
+        } else {
+            skip_exact_bytes(&mut gz, size + pad)?;
+        }
+    }
+
+    // Drain remaining gzip bytes so trailing CRC32 / ISIZE are verified.
+    let mut drain_buf = [0u8; 16 * 1024];
+    loop {
+        match gz.read(&mut drain_buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => return Err(format!("Gzip integrity check failed: {}", e)),
+        }
+    }
+
+    let raw_meta = meta_bytes.ok_or_else(|| "Backup archive missing meta.json".to_string())?;
+    let meta: BackupMetadata = webergency_stack_core::codec::json::from_slice(&raw_meta)
+        .map_err(|e| format!("Invalid meta.json in backup archive: {}", e))?;
+
+    validate_safe_identifier(&meta.instance_id)
+        .map_err(|e| format!("Invalid instance_id in backup metadata: {}", e))?;
+    if let Some(ref entry) = meta.instance_info {
+        validate_restored_entry(&meta.instance_id, entry)
+            .map_err(|e| format!("Invalid instance_info in backup metadata: {}", e))?;
+    }
+    if meta.has_portable_secrets && !saw_secrets_enc {
+        return Err(
+            "Archive claims portable secrets but secrets.backup.enc was not found".to_string(),
+        );
+    }
+
+    Ok(meta)
+}
+
+/// Removes the oldest managed backup archives in `get_managed_backups_dir()`,
+/// keeping the `keep_last` newest archives (sorted descending by filename).
+pub fn prune_managed_backups(keep_last: usize) -> Result<usize, String> {
+    let backups = list_managed_backups()?;
+    if backups.len() <= keep_last {
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    for b in backups.into_iter().skip(keep_last) {
+        fs::remove_file(&b.path)
+            .map_err(|e| format!("Failed to remove backup archive '{}': {}", b.path, e))?;
+        removed += 1;
+    }
+    Ok(removed)
 }
 
 #[cfg(test)]
@@ -1269,5 +1539,146 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_verify_prune_and_restore_static_symlink() {
+        use crate::system::manifest::{StaticConfig, StaticRouteConfig};
+
+        let _guard = TEST_BACKUP_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let temp_dir = std::env::temp_dir().join(format!(
+            "aether_backup_verify_static_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        set_test_managed_backups_dir(Some(temp_dir.clone()));
+
+        let test_cfg_path = temp_dir.join("aether.yml");
+        crate::system::config::set_test_config_path(Some(test_cfg_path.clone()));
+        let dummy_cfg = format!("instances_path: {:?}\n", temp_dir.join("instances"));
+        crate::system::config::save_daemon_config_raw_to_path(&dummy_cfg, &test_cfg_path).unwrap();
+
+        let inst_id = "static-site";
+        let inst_dir = crate::system::get_instances_path().join(inst_id);
+        let rel_name = "2.0.0-1798572576-1";
+        let rel_dir = inst_dir.join("static-releases").join(rel_name);
+        fs::create_dir_all(&rel_dir).unwrap();
+        fs::write(rel_dir.join("index.html"), b"<h1>hello static</h1>").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            format!("static-releases/{}", rel_name),
+            inst_dir.join("static"),
+        )
+        .unwrap();
+
+        // Save encrypted .env.enc so we can test passphrase-encrypted verify too
+        let mut vars = std::collections::HashMap::new();
+        vars.insert("TEST_KEY".to_string(), "test-val".to_string());
+        crate::system::crypto::save_env_to_dir(&inst_dir, &vars).unwrap();
+
+        let mut registry = load_instance_registry();
+        registry.insert(
+            inst_id.to_string(),
+            InstanceEntry {
+                name: "static-site".to_string(),
+                package: "@ramp-utils/static-site".to_string(),
+                version: "2.0.0".to_string(),
+                enabled: true,
+                events: InstanceEvents {
+                    created: get_current_iso_time(),
+                    updated: get_current_iso_time(),
+                    started: Some(get_current_iso_time()),
+                    stopped: None,
+                },
+                sandbox: Some(SandboxRegistryConfig {
+                    id: 1,
+                    image: None,
+                    command: vec![],
+                    allowed_domains: vec![],
+                    allowed_ips: vec![],
+                    ports: std::collections::HashMap::new(),
+                    mounts: vec![],
+                    workdir: None,
+                    ingress: None,
+                    vpn: None,
+                    limits: None,
+                    health_check: None,
+                    replicas: None,
+                    replica_sandboxes: None,
+                    static_config: Some(StaticConfig {
+                        mode: "static".to_string(),
+                        domain: Some("static.local".to_string()),
+                        spa: true,
+                        routes: vec![StaticRouteConfig {
+                            path: "/".to_string(),
+                            dir: "public".to_string(),
+                            immutable: false,
+                            spa: true,
+                        }],
+                    }),
+                    isolation: None,
+                }),
+                restart_count: None,
+                last_restart_secs: None,
+                restart_policy: None,
+                consecutive_failures: None,
+                backoff_until: None,
+                health_status: Some("HEALTHY".to_string()),
+                replica_health: None,
+                last_exit_code: None,
+                crash_diagnosis: None,
+            },
+        );
+        save_instance_registry(&registry);
+
+        let b_plain = temp_dir.join("static-site_backup_20261230_000001.tar.gz");
+        let b_enc = temp_dir.join("static-site_backup_20261230_000002.tar.gz");
+        let b_new = temp_dir.join("static-site_backup_20261230_000003.tar.gz");
+        create_instance_backup(inst_id, Some(&b_plain), None).unwrap();
+        create_instance_backup(inst_id, Some(&b_enc), Some("strong-pass")).unwrap();
+        create_instance_backup(inst_id, Some(&b_new), None).unwrap();
+
+        let v_plain = verify_instance_backup(&b_plain).unwrap();
+        assert_eq!(v_plain.instance_id, inst_id);
+        assert!(!v_plain.has_portable_secrets);
+
+        let v_enc = verify_instance_backup(&b_enc).unwrap();
+        assert_eq!(v_enc.instance_id, inst_id);
+        assert!(v_enc.has_portable_secrets);
+
+        // Truncated gzip must fail verify_instance_backup
+        let corrupt = temp_dir.join("corrupt.tar.gz");
+        let raw_ok = fs::read(&b_plain).unwrap();
+        fs::write(&corrupt, &raw_ok[..raw_ok.len() / 2]).unwrap();
+        assert!(verify_instance_backup(&corrupt).is_err());
+
+        // Destroy instance and restore from encrypted backup; static symlink must be recreated!
+        fs::remove_dir_all(&inst_dir).unwrap();
+        let mut reg_del = load_instance_registry();
+        reg_del.remove(inst_id);
+        save_instance_registry(&reg_del);
+
+        let restored_id = restore_instance_backup(&b_enc, Some("strong-pass")).unwrap();
+        assert_eq!(restored_id, inst_id);
+        let static_link = inst_dir.join("static");
+        assert!(
+            static_link.symlink_metadata().unwrap().file_type().is_symlink(),
+            "restore must recreate the static symlink"
+        );
+        assert_eq!(
+            fs::read_to_string(static_link.join("index.html")).unwrap(),
+            "<h1>hello static</h1>"
+        );
+
+        // Prune keeping latest 2 (b_new, b_enc remain; b_plain and corrupt removed)
+        let removed = prune_managed_backups(2).unwrap();
+        assert_eq!(removed, 2);
+        let remaining = list_managed_backups().unwrap();
+        assert_eq!(remaining.len(), 2);
+
+        set_test_managed_backups_dir(None);
+        crate::system::config::set_test_config_path(None);
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }
