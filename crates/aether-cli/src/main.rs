@@ -27,17 +27,70 @@ fn print_formatted_value(val: &ConfigValue, format: OutputFormat) {
     }
 }
 
-pub(crate) fn filter_log_lines_by_regex(lines: Vec<String>, grep: Option<&str>) -> Vec<String> {
-    let Some(pattern) = grep else {
-        return lines;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LogSearchOutputLine {
+    Match(String),
+    Context(String),
+    Separator,
+}
+
+pub(crate) fn filter_log_lines_with_context(
+    lines: Vec<String>,
+    pattern: Option<&str>,
+    before: usize,
+    after: usize,
+) -> Vec<LogSearchOutputLine> {
+    let Some(pat) = pattern.filter(|p| !p.is_empty()) else {
+        return lines.into_iter().map(LogSearchOutputLine::Match).collect();
     };
-    if pattern.is_empty() {
-        return lines;
+    if lines.is_empty() {
+        return Vec::new();
     }
-    let matcher = webergency_stack_core::cli::tui::RegexMatcher::new(pattern);
-    lines
+    let matcher = webergency_stack_core::cli::tui::RegexMatcher::new(pat);
+    let len = lines.len();
+    let mut matched = vec![false; len];
+    let mut include = vec![false; len];
+    for (idx, line) in lines.iter().enumerate() {
+        if matcher.is_match(&webergency_stack_core::cli::tui::strip_ansi(line)) {
+            matched[idx] = true;
+            let start = idx.saturating_sub(before);
+            let end = (idx + after).min(len - 1);
+            for slot in &mut include[start..=end] {
+                *slot = true;
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut last_emitted: Option<usize> = None;
+    let show_separators = before > 0 || after > 0;
+    for (idx, line) in lines.into_iter().enumerate() {
+        if !include[idx] {
+            continue;
+        }
+        if show_separators
+            && let Some(prev) = last_emitted
+            && idx > prev + 1
+        {
+            out.push(LogSearchOutputLine::Separator);
+        }
+        if matched[idx] {
+            out.push(LogSearchOutputLine::Match(line));
+        } else {
+            out.push(LogSearchOutputLine::Context(line));
+        }
+        last_emitted = Some(idx);
+    }
+    out
+}
+
+pub(crate) fn filter_log_lines_by_regex(lines: Vec<String>, grep: Option<&str>) -> Vec<String> {
+    filter_log_lines_with_context(lines, grep, 0, 0)
         .into_iter()
-        .filter(|line| matcher.is_match(&webergency_stack_core::cli::tui::strip_ansi(line)))
+        .filter_map(|item| match item {
+            LogSearchOutputLine::Match(s) | LogSearchOutputLine::Context(s) => Some(s),
+            LogSearchOutputLine::Separator => None,
+        })
         .collect()
 }
 
@@ -96,13 +149,37 @@ fn build_cli_app() -> CliApp {
                 Some('n'),
                 "lines",
                 "N",
-                "Number of historical lines to fetch (default: 50)",
+                "Number of latest historical lines to inspect (default: 50, or 20000 with --search)",
+            ))
+            .with_flag(FlagSpec::value(
+                Some('s'),
+                "search",
+                "REGEX",
+                "Search log lines by regular expression",
             ))
             .with_flag(FlagSpec::value(
                 Some('g'),
                 "grep",
                 "REGEX",
-                "Filter log lines by regular expression",
+                "Alias for --search: filter log lines by regular expression",
+            ))
+            .with_flag(FlagSpec::value(
+                Some('B'),
+                "before",
+                "N",
+                "Print N lines of leading context before each search match",
+            ))
+            .with_flag(FlagSpec::value(
+                Some('A'),
+                "after",
+                "N",
+                "Print N lines of trailing context after each search match",
+            ))
+            .with_flag(FlagSpec::value(
+                Some('C'),
+                "context",
+                "N",
+                "Print N lines of context before and after each search match",
             ))
             .with_flag(FlagSpec::boolean(
                 None,
@@ -120,10 +197,10 @@ fn build_cli_app() -> CliApp {
                 "no-color",
                 "Disable colored timestamps and error highlighting",
             ))
-            .with_example("aether logs pod-test")
+            .with_example("aether logs pod-test -n 20")
             .with_example("aether logs pod-test --aether")
-            .with_example("aether logs sbkfkv -n 100")
-            .with_example("aether logs sbkfkv --grep \"ERROR|WARN\"")
+            .with_example("aether logs sbkfkv --search \"ERROR|WARN\" -B 2 -A 3")
+            .with_example("aether logs sbkfkv --aether -s BACKUP -C 2")
             .with_example("aether logs sbkfkv --replica 0 -f"),
     )
     .with_command(
@@ -3200,16 +3277,29 @@ fn handle_subcommands(args: &[String]) -> bool {
             }
             if args.len() < 3 {
                 eprintln!(
-                    "Usage: aether logs <id_or_name> [-f|--follow] [-r|--replica <N>] [-n <lines>] [-g|--grep <REGEX>] [--no-color] [--token <token>]\nRun 'aether help logs' for more details."
+                    "Usage: aether logs <id_or_name> [-n <lines>] [-s|--search <REGEX>] [-B <N>] [-A <N>] [-C <N>] [--aether] [-f|--follow] [-r|--replica <N>] [--no-color] [--token <token>]\nRun 'aether help logs' for more details."
                 );
                 std::process::exit(1);
             }
-            let inst_id = top_parsed.positional(0).unwrap_or(args[2].as_str());
             let parsed = CliArgs::parse_from_index(
                 args,
-                3,
+                2,
                 &["f", "follow", "aether", "no-color", "json", "yaml", "q", "quiet"],
             );
+            let Some(inst_id) = parsed.positional(0) else {
+                eprintln!(
+                    "Usage: aether logs <id_or_name> [-n <lines>] [-s|--search <REGEX>] [-B <N>] [-A <N>] [-C <N>] [--aether] [-f|--follow] [-r|--replica <N>] [--no-color] [--token <token>]\nRun 'aether help logs' for more details."
+                );
+                std::process::exit(1);
+            };
+            let parse_usize_flag = |flag_label: &str, raw: Option<&str>| -> Option<usize> {
+                raw.map(|s| {
+                    s.parse::<usize>().unwrap_or_else(|_| {
+                        eprintln!("Invalid value '{}' for {}: expected non-negative integer", s, flag_label);
+                        std::process::exit(1);
+                    })
+                })
+            };
             let fmt = if parsed.output_format() != OutputFormat::Table {
                 parsed.output_format()
             } else {
@@ -3236,19 +3326,46 @@ fn handle_subcommands(args: &[String]) -> bool {
                     }
                 }
             };
-            let lines = parsed
-                .flag_or("lines", "n")
-                .or_else(|| top_parsed.flag_or("lines", "n"))
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(50);
-            let replica = parsed
-                .flag_or("replica", "r")
-                .or_else(|| top_parsed.flag_or("replica", "r"))
-                .and_then(|s| s.parse::<usize>().ok());
-            let grep_pattern = parsed
-                .flag_or("grep", "g")
+            let search_pattern = parsed
+                .flag_or("search", "s")
+                .or_else(|| parsed.flag_or("grep", "g"))
+                .or_else(|| top_parsed.flag_or("search", "s"))
                 .or_else(|| top_parsed.flag_or("grep", "g"))
                 .map(|s| s.to_string());
+            let explicit_lines = parse_usize_flag(
+                "-n/--lines",
+                parsed
+                    .flag_or("lines", "n")
+                    .or_else(|| top_parsed.flag_or("lines", "n")),
+            );
+            let lines = explicit_lines.unwrap_or(if search_pattern.is_some() { 20000 } else { 50 });
+            let context_default = parse_usize_flag(
+                "-C/--context",
+                parsed
+                    .flag_or("context", "C")
+                    .or_else(|| top_parsed.flag_or("context", "C")),
+            )
+            .unwrap_or(0);
+            let before = parse_usize_flag(
+                "-B/--before",
+                parsed
+                    .flag_or("before", "B")
+                    .or_else(|| top_parsed.flag_or("before", "B")),
+            )
+            .unwrap_or(context_default);
+            let after = parse_usize_flag(
+                "-A/--after",
+                parsed
+                    .flag_or("after", "A")
+                    .or_else(|| top_parsed.flag_or("after", "A")),
+            )
+            .unwrap_or(context_default);
+            let replica = parse_usize_flag(
+                "-r/--replica",
+                parsed
+                    .flag_or("replica", "r")
+                    .or_else(|| top_parsed.flag_or("replica", "r")),
+            );
             let custom_token = parsed
                 .flag_or("token", "t")
                 .or_else(|| top_parsed.flag_or("token", "t"))
@@ -3260,11 +3377,13 @@ fn handle_subcommands(args: &[String]) -> bool {
 
             let client = client::DaemonClient::with_token(custom_token);
             if follow {
-                if let Err(e) = client.stream_instance_logs_with_source(
+                if let Err(e) = client.stream_instance_logs_with_options(
                     inst_id,
                     use_color,
                     replica,
-                    grep_pattern.as_deref(),
+                    search_pattern.as_deref(),
+                    before,
+                    after,
                     source,
                 ) {
                     eprintln!("Log stream error: {}", e);
@@ -3274,27 +3393,59 @@ fn handle_subcommands(args: &[String]) -> bool {
             } else {
                 match client.fetch_instance_logs_with_source(inst_id, lines, replica, source) {
                     Ok(log_lines) => {
-                        let filtered =
-                            filter_log_lines_by_regex(log_lines, grep_pattern.as_deref());
+                        let results = filter_log_lines_with_context(
+                            log_lines,
+                            search_pattern.as_deref(),
+                            before,
+                            after,
+                        );
                         match fmt {
                             OutputFormat::Json | OutputFormat::Yaml => {
-                                let arr: Vec<ConfigValue> =
-                                    filtered.into_iter().map(ConfigValue::String).collect();
+                                let arr: Vec<ConfigValue> = results
+                                    .into_iter()
+                                    .filter_map(|item| match item {
+                                        LogSearchOutputLine::Match(line)
+                                        | LogSearchOutputLine::Context(line) => {
+                                            Some(ConfigValue::String(line))
+                                        }
+                                        LogSearchOutputLine::Separator => None,
+                                    })
+                                    .collect();
                                 print_formatted_value(&ConfigValue::Array(arr), fmt);
                             }
                             OutputFormat::Quiet => {
-                                for line in filtered {
-                                    println!("{}", line);
+                                for item in results {
+                                    match item {
+                                        LogSearchOutputLine::Match(line)
+                                        | LogSearchOutputLine::Context(line) => {
+                                            println!("{}", line);
+                                        }
+                                        LogSearchOutputLine::Separator => {
+                                            println!("--");
+                                        }
+                                    }
                                 }
                             }
                             OutputFormat::Table => {
-                                for line in filtered {
-                                    println!(
-                                        "{}",
-                                        aether_common::system::utils::format_log_line(
-                                            &line, use_color
-                                        )
-                                    );
+                                for item in results {
+                                    match item {
+                                        LogSearchOutputLine::Match(line)
+                                        | LogSearchOutputLine::Context(line) => {
+                                            println!(
+                                                "{}",
+                                                aether_common::system::utils::format_log_line(
+                                                    &line, use_color
+                                                )
+                                            );
+                                        }
+                                        LogSearchOutputLine::Separator => {
+                                            if use_color {
+                                                println!("\x1b[90m--\x1b[0m");
+                                            } else {
+                                                println!("--");
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -7775,5 +7926,75 @@ allowedIPs:
         assert!(help.contains("--tls-passthrough"));
         assert!(help.contains("--cert-mode"));
         assert!(help.contains("ca-cert"));
+    }
+
+    #[test]
+    fn test_logs_cli_search_context_before_after_overlap_and_flags() {
+        let lines: Vec<String> = (0..10).map(|i| format!("line-{}: {}", i, if i == 1 || i == 7 || i == 8 { "HIT" } else { "ok" })).collect();
+
+        // Disjoint + overlapping matches with -B 1 -A 2
+        let out = filter_log_lines_with_context(lines.clone(), Some("HIT"), 1, 2);
+        assert_eq!(
+            out,
+            vec![
+                LogSearchOutputLine::Context("line-0: ok".to_string()),
+                LogSearchOutputLine::Match("line-1: HIT".to_string()),
+                LogSearchOutputLine::Context("line-2: ok".to_string()),
+                LogSearchOutputLine::Context("line-3: ok".to_string()),
+                LogSearchOutputLine::Separator,
+                LogSearchOutputLine::Context("line-6: ok".to_string()),
+                LogSearchOutputLine::Match("line-7: HIT".to_string()),
+                LogSearchOutputLine::Match("line-8: HIT".to_string()),
+                LogSearchOutputLine::Context("line-9: ok".to_string()),
+            ]
+        );
+
+        // Edge indices (0 and last) never panic or underflow
+        let edge = filter_log_lines_with_context(
+            vec!["HIT first".to_string(), "mid".to_string(), "HIT last".to_string()],
+            Some("HIT"),
+            5,
+            5,
+        );
+        assert_eq!(edge.len(), 3);
+
+        // No pattern returns all lines without filtering
+        let all = filter_log_lines_with_context(lines.clone(), None, 2, 2);
+        assert_eq!(all.len(), 10);
+
+        // Flag-before-id order parsing
+        let argv = svec(&[
+            "aether", "logs", "-n", "15", "6hdn27", "--aether", "--search", "BACKUP", "-B", "2", "-A", "3",
+        ]);
+        let parsed = CliArgs::parse_from_index(
+            &argv,
+            2,
+            &["f", "follow", "aether", "no-color", "json", "yaml", "q", "quiet"],
+        );
+        assert_eq!(parsed.positional(0), Some("6hdn27"));
+        assert_eq!(parsed.flag_or("lines", "n"), Some("15"));
+        assert!(parsed.has_flag("aether"));
+        assert_eq!(parsed.flag_or("search", "s"), Some("BACKUP"));
+        assert_eq!(parsed.flag_or("before", "B"), Some("2"));
+        assert_eq!(parsed.flag_or("after", "A"), Some("3"));
+
+        let argv_c = svec(&["aether", "logs", "6hdn27", "-s", "ERROR", "-C", "2"]);
+        let parsed_c = CliArgs::parse_from_index(
+            &argv_c,
+            2,
+            &["f", "follow", "aether", "no-color", "json", "yaml", "q", "quiet"],
+        );
+        assert_eq!(parsed_c.positional(0), Some("6hdn27"));
+        assert_eq!(parsed_c.flag_or("search", "s"), Some("ERROR"));
+        assert_eq!(parsed_c.flag_or("context", "C"), Some("2"));
+
+        let help = build_cli_app()
+            .render_subcommand_help("logs")
+            .expect("logs help");
+        assert!(help.contains("--search"));
+        assert!(help.contains("--before"));
+        assert!(help.contains("--after"));
+        assert!(help.contains("--context"));
+        assert!(help.contains("--lines"));
     }
 }

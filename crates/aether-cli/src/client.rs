@@ -1672,6 +1672,22 @@ impl DaemonClient {
         grep: Option<&str>,
         source: &str,
     ) -> Result<(), String> {
+        self.stream_instance_logs_with_options(id, use_color, replica, grep, 0, 0, source)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_instance_logs_with_options(
+        &self,
+        id: &str,
+        use_color: bool,
+        replica: Option<usize>,
+        search: Option<&str>,
+        before: usize,
+        after: usize,
+        source: &str,
+    ) -> Result<(), String> {
+        use std::collections::VecDeque;
+
         let real_id = self
             .resolve_instance_id(id)
             .unwrap_or_else(|_| id.to_string());
@@ -1687,9 +1703,13 @@ impl DaemonClient {
             path.push('?');
             path.push_str(&qparts.join("&"));
         }
-        let matcher = grep
+        let matcher = search
             .filter(|g| !g.is_empty())
             .map(webergency_stack_core::cli::tui::RegexMatcher::new);
+        let mut before_buf: VecDeque<String> = VecDeque::with_capacity(before);
+        let mut after_remaining: usize = 0;
+        let mut emitted_any = false;
+        let mut saw_gap = false;
 
         self.stream_sse(&path, |data| {
             let data_str = data.trim();
@@ -1704,9 +1724,46 @@ impl DaemonClient {
             };
 
             if let Some(text) = raw_text {
-                if let Some(ref m) = matcher
-                    && !m.is_match(&webergency_stack_core::cli::tui::strip_ansi(&text))
-                {
+                if let Some(ref m) = matcher {
+                    let is_match = m.is_match(&webergency_stack_core::cli::tui::strip_ansi(&text));
+                    if is_match {
+                        if emitted_any && saw_gap && (before > 0 || after > 0) {
+                            if use_color {
+                                println!("\x1b[90m--\x1b[0m");
+                            } else {
+                                println!("--");
+                            }
+                        }
+                        while let Some(ctx_line) = before_buf.pop_front() {
+                            println!(
+                                "{}",
+                                aether_common::system::utils::format_log_line(&ctx_line, use_color)
+                            );
+                        }
+                        println!(
+                            "{}",
+                            aether_common::system::utils::format_log_line(&text, use_color)
+                        );
+                        after_remaining = after;
+                        emitted_any = true;
+                        saw_gap = false;
+                    } else if after_remaining > 0 {
+                        println!(
+                            "{}",
+                            aether_common::system::utils::format_log_line(&text, use_color)
+                        );
+                        after_remaining -= 1;
+                    } else {
+                        if emitted_any {
+                            saw_gap = true;
+                        }
+                        if before > 0 {
+                            if before_buf.len() >= before {
+                                before_buf.pop_front();
+                            }
+                            before_buf.push_back(text);
+                        }
+                    }
                     return true;
                 }
                 println!(
